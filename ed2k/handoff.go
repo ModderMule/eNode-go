@@ -40,12 +40,16 @@ type SessionState struct {
 
 	ConnectedAt time.Time
 	IPv6Capable bool
-	// IPv6Dials and IPv6Probed are tcpClient.v6Dials and v6Probed. A dial-back still
-	// running is not carried: the successor reports the address as held (0x01) until
-	// the client repeats it in OP_IPV6_UPDATE. A state from a build before
-	// OP_IPV6_UPDATE has both zero; applyState then infers the login's dial-back.
-	IPv6Dials  uint8
-	IPv6Probed bool
+	// IPv6Dials, IPv6RefillAt and IPv6Probed are tcpClient.v6Dials, v6RefillAt and
+	// v6Probed. A dial-back still running is not carried: the successor reports the
+	// address as held (0x01) until the client repeats it in OP_IPV6_UPDATE or its
+	// status loop dials it (redialHeldIPv6). A state from a build before
+	// OP_IPV6_UPDATE has both counts zero; applyState then infers the login's
+	// dial-back. One from a build before the refill has IPv6RefillAt zero; applyState
+	// starts the clock at the handover then.
+	IPv6Dials    uint8
+	IPv6RefillAt uint16
+	IPv6Probed   bool
 	// IPv6CallbackOptIn is tcpClient.v6CallbackOptIn: the client opts in once per
 	// session, so the successor must remember it. False in a state from an older
 	// build, which never took the opt-in.
@@ -396,6 +400,8 @@ func (c *tcpClient) exportState() SessionState {
 		IPv6Dials:   c.v6Dials,
 		IPv6Probed:  c.v6Probed,
 
+		IPv6RefillAt: c.v6RefillAt,
+
 		IPv6CallbackOptIn: c.v6CallbackOptIn,
 	}
 	c.infoMu.RUnlock()
@@ -443,6 +449,7 @@ func (c *tcpClient) applyState(st SessionState) {
 	c.nick, c.software, c.mod = st.Nick, st.Software, st.Mod
 	c.ipv6Capable = st.IPv6Capable
 	c.v6Dials, c.v6Probed = st.IPv6Dials, st.IPv6Probed
+	c.v6RefillAt = st.IPv6RefillAt
 	c.v6CallbackOptIn = st.IPv6CallbackOptIn
 	if st.IPv6Dials == 0 && c.v6ProbeRequired(len(st.Info.IPv6)) {
 		// An older build: the login dialled whenever probing was on.
@@ -465,6 +472,14 @@ func (c *tcpClient) applyState(st SessionState) {
 	}
 	if !st.ConnectedAt.IsZero() {
 		c.connectedAt = st.ConnectedAt
+	}
+	if st.IPv6RefillAt == 0 {
+		// A build before the refill: its spent dials start coming back from the
+		// handover rather than all at once. After connectedAt, which the clock
+		// counts from. No other goroutine has the session yet.
+		c.infoMu.Lock()
+		c.v6RefillAt = c.v6DialClock()
+		c.infoMu.Unlock()
 	}
 	c.metaCapable = st.MetaCapable
 	c.noZlib = st.NoZlib

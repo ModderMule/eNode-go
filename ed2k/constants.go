@@ -173,7 +173,7 @@ const OpIPv6CallbackOptIn uint8 = 0x65
 // No reply; the dial-back verdict arrives in a fresh OP_SERVERIDENT (TagIPv6Status).
 // Accepted only from a server that set FlagIPv6Update. A repeat of an address whose
 // dial-back failed dials it again (ed2k-server 0.9.90, andrey23127/ed2k-server#60),
-// within maxIPv6Dials per session. See docs/ipv6-client-implementation-spec.md §2a.
+// within maxIPv6Dials in a burst, one given back every ipv6DialRefill. See docs/ipv6-client-implementation-spec.md §2a.
 const OpIPv6Update uint8 = 0x63
 
 // OpRecheckFirewall is client→server, after login: <tcpPort uint16 LE>, or empty / 0

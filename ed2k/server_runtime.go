@@ -879,8 +879,8 @@ type tcpClient struct {
 	// session dropped, as hardLimitHit does. Kept beside the two bools above so the
 	// three share one word (see TestNatCallbackAddsNoSessionMemory).
 	banlistDropped bool
-	// v6Dials counts this session's IPv6 dial-backs, the login's included (capped at
-	// maxIPv6Dials); v6Probed is set once one finished for the current address, so
+	// v6Dials counts this session's IPv6 dial-backs not yet given back, the login's
+	// included (capped at maxIPv6Dials, refilled by refillV6DialsLocked); v6Probed is set once one finished for the current address, so
 	// info.IPv6Reachable is a dial-back verdict. Under infoMu, in the padding before
 	// offerV1 (docs/ipv6-client-implementation-spec.md §2a).
 	v6Dials  uint8
@@ -913,6 +913,9 @@ type tcpClient struct {
 	// relaySpent is how much of the relay allowance is used (relayAllow); zero is a
 	// full allowance. Own goroutine only; in the padding after loginGateTripped.
 	relaySpent uint8
+	// v6RefillAt is v6Dials' refill clock (refillV6DialsLocked), in v6DialClock
+	// minutes. Under infoMu; in the padding after relaySpent.
+	v6RefillAt uint16
 
 	// releaseOnce makes releaseSession run exactly once. It has two callers: run()'s
 	// defer, and a same-IP re-login that takes this session over (handleLoginRequest)
@@ -1533,6 +1536,7 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 		c.info.IPv6Reachable = reachable
 		if needV6Probe {
 			c.v6Dials, c.v6Probed = 1, true
+			c.v6RefillAt = c.v6DialClock()
 		}
 		c.infoMu.Unlock()
 		logging.Debugf("ipv6 reachability remote=%s ipv6=%s reachable=%t connectedV6=%t",

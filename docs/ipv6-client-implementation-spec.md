@@ -177,9 +177,16 @@ server that set `0x8000`; this server drops it otherwise (with
 - **The same address again** starts nothing while its dial-back runs or after one
   passed. After one **failed**, it is dialled again: send the repeat once when you
   believe a pinhole has opened (a UPnP/PCP mapping, a firewall rule).
-- **At most 4 dial-backs a session**, the login's own included, since each goes
-  where the client points it. Past the cap a new address is stored but neither
-  dialled nor published (status `0x01`), and no ident is sent.
+- **At most 4 dial-backs in a burst**, the login's own included, since each goes
+  where the client points it. One spent dial comes back every 30 minutes, up to 4
+  (as ed2k-server 0.9.91), so a long session can still re-test after its prefix
+  rotates or its pinhole closes and opens again. Past the cap a new address is
+  stored but neither dialled nor published (status `0x01`), and no ident is sent.
+- **A held address is dialled once a dial comes back**, without you sending it
+  again: at the server's next periodic status visit (every
+  `tcp.serverStatusInterval`, 5 minutes by default), or at once if you repeat it.
+  The verdict arrives in a fresh `OP_SERVERIDENT` as usual. An address whose
+  dial-back failed (`0x05`) is not held: it is dialled again only on your repeat.
 - While a dial-back runs, `ST_IPV6_STATUS` in any ident is `0x01` (held).
 - A verdict for an address you have since replaced or withdrawn is dropped.
 
@@ -274,7 +281,7 @@ What the combinations mean:
 | dial-back succeeded | `HAVE\|REACHABLE\|PROBED` | verified — you are reachable as an IPv6 source |
 | dial-back failed | `HAVE\|PROBED` | verified unreachable — your v6 port is firewalled or the address is wrong, you are **not** published as a v6 source, and nobody is asked to call you back over IPv6 |
 | `tcp.probeIPv6` off on the server | `HAVE\|REACHABLE` | assumed, not tested |
-| dial-back running (`OP_IPV6_UPDATE`, §2a), or past the 4-dial cap | `HAVE` | held — not published, no verdict yet |
+| dial-back running (`OP_IPV6_UPDATE`, §2a), or past the 4-dial cap until a dial comes back | `HAVE` | held — not published, no verdict yet |
 | (tag absent) | — | the server has no verdict; assume nothing |
 
 The dial-back runs whichever family your session arrived on. Being connected over

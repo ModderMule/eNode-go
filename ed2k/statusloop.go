@@ -59,7 +59,8 @@ func (s *ServerRuntime) runStatusLoop() {
 }
 
 // statusTick serves one slice: every session drops its expired "More" rows, and the
-// logged-in ones get an OP_SERVERSTATUS.
+// logged-in ones get an OP_SERVERSTATUS and have their IPv6 dials refilled, a held
+// address dialled (redialHeldIPv6).
 func (s *ServerRuntime) statusTick(batch []*tcpClient, now time.Time) {
 	// Not while a handover is parking the sessions: a write now would move the RC4
 	// keystream past the state being handed over.
@@ -71,6 +72,7 @@ func (s *ServerRuntime) statusTick(batch []*tcpClient, now time.Time) {
 			// client that does not read, and must not hold up the rest of the slice.
 			// The goroutine lives only as long as the write.
 			go c.sendServerStatus()
+			c.redialHeldIPv6()
 		}
 	}
 }
