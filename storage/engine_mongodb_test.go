@@ -102,6 +102,24 @@ func TestHoistTextLeaf(t *testing.T) {
 	}
 }
 
+// TestHoistTextLeafShortRun: $text finds whole words, so `1x` there would miss
+// `1x05`. A short run stays out of $text and the leaf stays in the regex filter.
+func TestHoistTextLeafShortRun(t *testing.T) {
+	leaf := textExpr("Instinct m1080p 1x")
+	search, rest, ok := hoistTextLeaf(leaf)
+	t.Logf("output: hoisted=%v search=%q rest=%s", ok, search, describeExpr(rest))
+	if !ok || search != `"Instinct" "m1080p"` || rest != leaf {
+		t.Fatalf("got hoisted=%v search=%q rest=%s", ok, search, describeExpr(rest))
+	}
+	if !MatchSearchExpr(leaf, File{Name: "Instinct.1x05.m1080p.mkv"}) {
+		t.Fatal("regex re-check must take 1x as a substring")
+	}
+	// Nothing long enough for $text: not hoisted, the regex filter answers.
+	if _, _, ok := hoistTextLeaf(textExpr("1x ab")); ok {
+		t.Fatal("a leaf of short runs only must not be hoisted")
+	}
+}
+
 // TestMongoSourceConjunctFilterNeverFatal covers the pushdown pre-filter. It is
 // an optimization, so an expression it cannot handle must yield "no prefilter",
 // never an error that discards the whole query.

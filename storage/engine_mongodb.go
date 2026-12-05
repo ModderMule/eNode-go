@@ -1255,6 +1255,11 @@ func textLeafSearch(expr *SearchExpr) (string, bool) {
 		// One phrase per run: a phrase is matched literally, so `"spider-man"`
 		// would miss `Spider.Man`. A stray quote would unbalance the syntax.
 		for _, run := range termRuns(t) {
+			// $text finds whole words: a short run (`1x`) would miss `1x05`. It
+			// stays with the regex filter (textLeafPartial), as on the meta path.
+			if !wordIndexableRun(run) {
+				continue
+			}
 			if run = strings.ReplaceAll(run, `"`, ""); run != "" {
 				quoted = append(quoted, `"`+run+`"`)
 			}
@@ -1266,6 +1271,27 @@ func textLeafSearch(expr *SearchExpr) (string, bool) {
 	return strings.Join(quoted, " "), true
 }
 
+// textLeafPartial reports whether $text leaves part of a text leaf out: a short
+// run (see textLeafSearch) or a quoted phrase. The leaf then stays in the regex
+// filter as well, which matches every run as a substring.
+func textLeafPartial(expr *SearchExpr) bool {
+	raw := expr.Text
+	if expr.Kind == SearchString {
+		raw = expr.ValueString
+	}
+	if len(textPhrases(raw)) > 0 {
+		return true
+	}
+	for _, t := range splitTerms(raw) {
+		for _, run := range termRuns(t) {
+			if !wordIndexableRun(run) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // removeTextLeaf finds the first text leaf reachable through conjunctions and
 // returns it together with the remaining expression. It descends the left side of
 // AND NOT only: the right side is negated, so a $text there cannot be hoisted.
@@ -1274,9 +1300,9 @@ func removeTextLeaf(expr *SearchExpr) (string, *SearchExpr, bool) {
 		return "", nil, false
 	}
 	if search, ok := textLeafSearch(expr); ok {
-		// $text finds the words only; a leaf with a quoted phrase stays in the
-		// regex filter, which pins their order.
-		if textLeafHasPhrase(expr) {
+		// $text finds the long words only; a leaf with a short run or a quoted
+		// phrase stays in the regex filter, which checks them and pins the order.
+		if textLeafPartial(expr) {
 			return search, expr, true
 		}
 		return search, nil, true
@@ -1303,13 +1329,6 @@ func removeTextLeaf(expr *SearchExpr) (string, *SearchExpr, bool) {
 		// back to regex rather than emitting a $nor-only filter.
 	}
 	return "", nil, false
-}
-
-func textLeafHasPhrase(expr *SearchExpr) bool {
-	if expr.Kind == SearchText {
-		return len(textPhrases(expr.Text)) > 0
-	}
-	return len(textPhrases(expr.ValueString)) > 0
 }
 
 // lookupSources resolves source documents to their clients in a single

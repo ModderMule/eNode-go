@@ -99,6 +99,33 @@ func SearchTerms(text string) []string {
 	return splitTerms(text)
 }
 
+// wordIndexMinRun is the shortest run a word index is asked for. Every engine
+// matches a run as a substring (`1x` finds `1x05`), but a word index without
+// infixes finds whole words only, so `1x` there finds `Show.1x` and misses
+// `Show.1x05`: adding the word returned fewer rows holding it than leaving it
+// out. A shorter run is left to the substring re-check instead. The crawlers'
+// tables deliberately carry no min_infix_len='2': infixes that short blow up
+// the index and slow every lookup, for words that narrow next to nothing.
+const wordIndexMinRun = 3
+
+// WordIndexable reports whether a word index can be trusted with term: some
+// run of it is at least wordIndexMinRun long, or in a continuous script, which
+// the indexes take a character at a time. A term that is not is matched by the
+// substring re-check alone.
+func WordIndexable(term string) bool {
+	for _, run := range alnumRuns(term) {
+		if wordIndexableRun(run) {
+			return true
+		}
+	}
+	return false
+}
+
+func wordIndexableRun(run string) bool {
+	r := []rune(run)
+	return len(r) >= wordIndexMinRun || (len(r) > 0 && isContinuousScript(r[0]))
+}
+
 // NumericConstraint decodes a numeric leaf. Its TagType is the four bytes that follow
 // the value on the wire — operator(1), tag-name length(2, always 1), tag id(1) — read
 // as one little-endian uint32 (srchybrid/SearchResultsWnd.cpp:902-919). ok is false for
