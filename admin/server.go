@@ -66,6 +66,18 @@ type StaticInfo struct {
 	Reload bool
 }
 
+// StorageAlert is one storage backend that is enabled but down.
+type StorageAlert struct {
+	// Name is the backend: MySQL, MongoDB or Manticore.
+	Name string `json:"name"`
+	// Message says what is wrong and what it costs, e.g. that logins are refused.
+	Message string `json:"message"`
+	// Since is when it went down (RFC 3339), "" when unknown.
+	Since string `json:"since,omitempty"`
+	// Error is the last failure, "" when none was recorded.
+	Error string `json:"error,omitempty"`
+}
+
 // LiveStats holds the figures that change over the life of the server. It is
 // produced fresh per request by the snapshot function and served as JSON to the
 // page's polling script — it is never baked into the rendered HTML.
@@ -86,6 +98,9 @@ type LiveStats struct {
 	// then the last known values, held since CountsStaleSince (RFC 3339).
 	CountsError      string `json:"countsError,omitempty"`
 	CountsStaleSince string `json:"countsStaleSince,omitempty"`
+	// StorageAlerts lists the storage backends that are enabled but not answering:
+	// the mysql or mongodb database and the Manticore index. Empty while all answer.
+	StorageAlerts []StorageAlert `json:"storageAlerts,omitempty"`
 
 	// Server-to-server gossip. Known counts every peer in the table whatever its state;
 	// Verified counts the subset advertisable to clients, which excludes parked peers;

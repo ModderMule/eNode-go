@@ -115,3 +115,10 @@ Frequent sheds mean the limit is too low for the load. Raise it, or lower the ca
 string and byte slice. They ignore allocator rounding and strings shared with other
 values. `meta/cachesize_test.go` holds them within 2× of a measured heap; on
 realistic rows they come out within about 1%. A metafile counts its content bytes.
+
+## See also
+
+The memory guard cannot help when memory is held by work that is stuck rather than by
+caches: sessions and workers blocked on a database that stopped answering. That is the
+job of the [storage guard](storage-guard.md), which bounds every database operation and
+refuses work, logins included, while the database is gone.

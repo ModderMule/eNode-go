@@ -822,6 +822,15 @@ storage:
     file: "data/storage.gob"
     intervalMinutes: 15
     compress: true      # gzip the gob; the reader detects either form on load
+  # Fail-fast for the mysql and mongodb engines (the ed3k index and accounts on them
+  # included) and the Manticore index. Without it a database that stops answering
+  # parks every session, search and UDP worker until the process runs out of memory.
+  # See docs/storage-guard.md.
+  guard:
+    opTimeoutMs: 10000       # deadline of one statement (mysql) or call (mongodb), its wait for a pooled connection included
+    maxPending: 256          # operations running or waiting at once; one more fails at once
+    failureThreshold: 5      # timeouts / lost connections in a row that open the circuit
+    openSeconds: 15          # an open circuit refuses all work this long, then lets one probe through
   mysql:
     database: enode
     host: localhost
@@ -872,7 +881,9 @@ storage:
     # restarts). 0 turns the periodic pass off (the first fill of an empty table
     # and the pass after a lost write still run).
     reconcileIntervalMinutes: 1440
-    # Run a search on the database when Manticore fails it; false returns no results.
+    # true: a search runs on the database when Manticore fails it, cannot express it,
+    # or before the index is filled. false: no search ever reaches the database's
+    # full-text index; such a search returns no results.
     fallbackToEngine: true
 
 # Debug-only development aid. When seedFixtures is true, the dummy peers and files in

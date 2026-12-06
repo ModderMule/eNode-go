@@ -65,7 +65,7 @@ func (m *MySQLEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim Ed3
 		return 0, err
 	}
 	var result Ed3kResult
-	err = m.ed3kTx(ctx, "ed3k store source", func(tx *sql.Tx) error {
+	err = m.ed3kTx(ctx, "ed3k store source", func(ctx context.Context, tx *sql.Tx) error {
 		tid, _, err := ed3kLockTarget(ctx, tx, Ed3kKindSource, r.Target, now)
 		if err != nil {
 			return err
@@ -140,7 +140,7 @@ func (m *MySQLEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, lim E
 		return 0, err
 	}
 	var result Ed3kResult
-	err = m.ed3kTx(ctx, "ed3k store keyword", func(tx *sql.Tx) error {
+	err = m.ed3kTx(ctx, "ed3k store keyword", func(ctx context.Context, tx *sql.Tx) error {
 		tid, files, err := ed3kLockTarget(ctx, tx, Ed3kKindKeyword, r.Target, now)
 		if err != nil {
 			return err
@@ -240,7 +240,7 @@ func (m *MySQLEngine) StoreEd3kNote(ctx context.Context, r Ed3kNote, lim Ed3kLim
 		return 0, err
 	}
 	var result Ed3kResult
-	err = m.ed3kTx(ctx, "ed3k store note", func(tx *sql.Tx) error {
+	err = m.ed3kTx(ctx, "ed3k store note", func(ctx context.Context, tx *sql.Tx) error {
 		tid, _, err := ed3kLockTarget(ctx, tx, Ed3kKindNote, r.Target, now)
 		if err != nil {
 			return err
@@ -304,7 +304,7 @@ func (m *MySQLEngine) SearchEd3kSources(ctx context.Context, target [16]byte, of
 	if err := m.ensureDB(); err != nil {
 		return nil, false, err
 	}
-	rows, err := m.db.QueryContext(ctx, `SELECT node_id, peer, host, site, ep4, ed2k_cap, lifetime_end, kept_by
+	rows, err := m.queryContext(ctx, `SELECT node_id, peer, host, site, ep4, ed2k_cap, lifetime_end, kept_by
 		FROM ed3k_sources WHERE target=? AND expires>? ORDER BY page_key LIMIT ? OFFSET ?`,
 		target[:], now.UnixMilli(), limit+1, offset)
 	if err != nil {
@@ -344,7 +344,7 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 		return p, err
 	}
 	var fullAt int64
-	switch err := m.db.QueryRowContext(ctx, `SELECT files, full_at FROM ed3k_targets WHERE kind=? AND target=?`,
+	switch err := m.queryRowContext(ctx, `SELECT files, full_at FROM ed3k_targets WHERE kind=? AND target=?`,
 		Ed3kKindKeyword, target[:]).Scan(&p.Files, &fullAt); {
 	case errors.Is(err, sql.ErrNoRows):
 		return p, nil
@@ -354,7 +354,7 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 	p.Spill = fullAt > 0 && now.Sub(time.UnixMilli(fullAt)) < ed3kFullMemory(Ed3kKindKeyword)
 	where, args := ed3kKeywordWhere(target, q, now)
 	args = append(args, limit+1, offset)
-	rows, err := m.db.QueryContext(ctx, `SELECT root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, ed2k,
+	rows, err := m.queryContext(ctx, `SELECT root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, ed2k,
 		host, site, stored_at, expires FROM ed3k_keywords WHERE `+where+` ORDER BY page_key LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return p, err
@@ -391,7 +391,7 @@ func (m *MySQLEngine) SearchEd3kNotes(ctx context.Context, target [16]byte, offs
 	if err := m.ensureDB(); err != nil {
 		return nil, false, err
 	}
-	rows, err := m.db.QueryContext(ctx, `SELECT pubkey, signed, host, site, expires FROM ed3k_notes
+	rows, err := m.queryContext(ctx, `SELECT pubkey, signed, host, site, expires FROM ed3k_notes
 		WHERE target=? AND expires>? ORDER BY page_key LIMIT ? OFFSET ?`, target[:], now.UnixMilli(), limit+1, offset)
 	if err != nil {
 		return nil, false, err
@@ -425,7 +425,7 @@ func (m *MySQLEngine) KeepEd3kSources(ctx context.Context, keptBy string, until 
 		return err
 	}
 	return m.execRetry("ed3k keep sources", func() error {
-		_, err := m.db.ExecContext(ctx, `UPDATE ed3k_sources SET expires=GREATEST(expires, ?) WHERE kept_by=?`, until.UnixMilli(), keptBy)
+		_, err := m.execContext(ctx, `UPDATE ed3k_sources SET expires=GREATEST(expires, ?) WHERE kept_by=?`, until.UnixMilli(), keptBy)
 		return err
 	})
 }
@@ -436,7 +436,7 @@ func (m *MySQLEngine) ReleaseEd3kSources(ctx context.Context, keptBy string) err
 		return err
 	}
 	return m.execRetry("ed3k release sources", func() error {
-		_, err := m.db.ExecContext(ctx, `UPDATE ed3k_sources SET expires=lifetime_end, kept_by=NULL WHERE kept_by=?`, keptBy)
+		_, err := m.execContext(ctx, `UPDATE ed3k_sources SET expires=lifetime_end, kept_by=NULL WHERE kept_by=?`, keptBy)
 		return err
 	})
 }
@@ -447,7 +447,7 @@ func (m *MySQLEngine) ReleaseEd3kSourcesByPrefix(ctx context.Context, prefix str
 		return err
 	}
 	return m.execRetry("ed3k release sources", func() error {
-		_, err := m.db.ExecContext(ctx, `UPDATE ed3k_sources SET expires=lifetime_end, kept_by=NULL WHERE kept_by LIKE ?`,
+		_, err := m.execContext(ctx, `UPDATE ed3k_sources SET expires=lifetime_end, kept_by=NULL WHERE kept_by LIKE ?`,
 			likePrefix(prefix))
 		return err
 	})
@@ -467,7 +467,7 @@ func (m *MySQLEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, error
 	total := 0
 	for _, table := range []string{"ed3k_sources", "ed3k_notes"} {
 		for {
-			res, err := m.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE expires<=? LIMIT ?`, nowMs, ed3kExpireBatch)
+			res, err := m.execContext(ctx, `DELETE FROM `+table+` WHERE expires<=? LIMIT ?`, nowMs, ed3kExpireBatch)
 			if err != nil {
 				return total, err
 			}
@@ -488,7 +488,7 @@ func (m *MySQLEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, error
 			break
 		}
 	}
-	if _, err := m.db.ExecContext(ctx, `DELETE t FROM ed3k_targets t WHERE t.full_at<? AND (
+	if _, err := m.execContext(ctx, `DELETE t FROM ed3k_targets t WHERE t.full_at<? AND (
 		(t.kind=2 AND t.files=0) OR
 		(t.kind=1 AND NOT EXISTS (SELECT 1 FROM ed3k_sources s WHERE s.target=t.target)) OR
 		(t.kind=3 AND NOT EXISTS (SELECT 1 FROM ed3k_notes n WHERE n.target=t.target)))`,
@@ -511,7 +511,7 @@ func (m *MySQLEngine) Ed3kBridge(ctx context.Context, ed2k [16]byte, limit int, 
 		return nil, err
 	}
 	nowMs := now.UnixMilli()
-	rows, err := m.db.QueryContext(ctx, `SELECT DISTINCT s.node_id, s.ep4 FROM ed3k_keywords k
+	rows, err := m.queryContext(ctx, `SELECT DISTINCT s.node_id, s.ep4 FROM ed3k_keywords k
 		JOIN ed3k_sources s ON s.target=k.root_target AND s.node_id=k.publisher_id
 		WHERE k.ed2k=? AND k.expires>? AND s.expires>? AND s.ed2k_cap=1 AND s.ep4 IS NOT NULL LIMIT ?`,
 		ed2k[:], nowMs, nowMs, limit)
@@ -541,7 +541,7 @@ func (m *MySQLEngine) Ed3kStats(ctx context.Context, now time.Time) (Ed3kStats, 
 	if err := m.ensureDB(); err != nil {
 		return st, err
 	}
-	err := m.db.QueryRowContext(ctx, `SELECT
+	err := m.queryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM ed3k_sources),
 		(SELECT COUNT(*) FROM ed3k_keywords),
 		(SELECT COUNT(*) FROM ed3k_notes),
@@ -555,7 +555,7 @@ func (m *MySQLEngine) Ed3kStats(ctx context.Context, now time.Time) (Ed3kStats, 
 // transactions deadlock on their gap locks.
 func (m *MySQLEngine) ed3kEnsureTarget(ctx context.Context, kind uint8, target [16]byte, now time.Time) error {
 	return m.execRetry("ed3k target row", func() error {
-		_, err := m.db.ExecContext(ctx, `INSERT IGNORE INTO ed3k_targets (kind,target,files,full_at,created_at,updated_at) VALUES (?,?,0,0,?,?)`,
+		_, err := m.execContext(ctx, `INSERT IGNORE INTO ed3k_targets (kind,target,files,full_at,created_at,updated_at) VALUES (?,?,0,0,?,?)`,
 			kind, target[:], now.UTC(), now.UTC())
 		return err
 	})
@@ -563,17 +563,12 @@ func (m *MySQLEngine) ed3kEnsureTarget(ctx context.Context, kind uint8, target [
 
 // ed3kTx runs fn in a transaction and runs it again from the start when InnoDB
 // rolled it back for a deadlock or a lock wait.
-func (m *MySQLEngine) ed3kTx(ctx context.Context, what string, fn func(*sql.Tx) error) error {
+//
+// Each attempt is one guarded operation: fn gets the guarded context, which ends
+// at the guard's deadline, and must pass it to its statements.
+func (m *MySQLEngine) ed3kTx(ctx context.Context, what string, fn func(context.Context, *sql.Tx) error) error {
 	return m.execRetry(what, func() error {
-		tx, err := m.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if err := fn(tx); err != nil {
-			tx.Rollback()
-			return err
-		}
-		return tx.Commit()
+		return m.txContext(ctx, fn)
 	})
 }
 
@@ -586,12 +581,12 @@ func (m *MySQLEngine) ed3kSecret(ctx context.Context, now time.Time, force bool)
 	if !force && st.secret != nil && now.Sub(st.loadedAt) < ed3kSecretReload {
 		return st.secret, nil
 	}
-	if _, err := m.db.ExecContext(ctx, `INSERT IGNORE INTO ed3k_state (id,secret,rotated_at,created_at,updated_at) VALUES (1,?,?,?,?)`,
+	if _, err := m.execContext(ctx, `INSERT IGNORE INTO ed3k_state (id,secret,rotated_at,created_at,updated_at) VALUES (1,?,?,?,?)`,
 		ed3kNewSecret(), now.UnixMilli(), now.UTC(), now.UTC()); err != nil {
 		return nil, err
 	}
 	var secret []byte
-	if err := m.db.QueryRowContext(ctx, `SELECT secret FROM ed3k_state WHERE id=1`).Scan(&secret); err != nil {
+	if err := m.queryRowContext(ctx, `SELECT secret FROM ed3k_state WHERE id=1`).Scan(&secret); err != nil {
 		return nil, err
 	}
 	st.secret, st.loadedAt = secret, now
@@ -608,7 +603,7 @@ func (m *MySQLEngine) ed3kTotal(ctx context.Context, now time.Time) int {
 		return st.total
 	}
 	var n int
-	if err := m.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(TABLE_ROWS),0) FROM information_schema.TABLES
+	if err := m.queryRowContext(ctx, `SELECT COALESCE(SUM(TABLE_ROWS),0) FROM information_schema.TABLES
 		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('ed3k_sources','ed3k_keywords','ed3k_notes')`).Scan(&n); err == nil {
 		st.total, st.totalAt = n, now
 	}
@@ -619,7 +614,7 @@ func (m *MySQLEngine) ed3kTotal(ctx context.Context, now time.Time) int {
 // page keys. Only the instance whose UPDATE wins does the rekeying.
 func (m *MySQLEngine) ed3kRotate(ctx context.Context, now time.Time) error {
 	var rotated int64
-	if err := m.db.QueryRowContext(ctx, `SELECT rotated_at FROM ed3k_state WHERE id=1`).Scan(&rotated); err != nil {
+	if err := m.queryRowContext(ctx, `SELECT rotated_at FROM ed3k_state WHERE id=1`).Scan(&rotated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -629,7 +624,7 @@ func (m *MySQLEngine) ed3kRotate(ctx context.Context, now time.Time) error {
 		return nil
 	}
 	secret := ed3kNewSecret()
-	res, err := m.db.ExecContext(ctx, `UPDATE ed3k_state SET secret=?, rotated_at=?, updated_at=? WHERE id=1 AND rotated_at=?`,
+	res, err := m.execContext(ctx, `UPDATE ed3k_state SET secret=?, rotated_at=?, updated_at=? WHERE id=1 AND rotated_at=?`,
 		secret, now.UnixMilli(), now.UTC(), rotated)
 	if err != nil {
 		return err
@@ -660,7 +655,7 @@ func (m *MySQLEngine) ed3kRekey(ctx context.Context, table, cols string, key fun
 	n := len(strings.Split(cols, ","))
 	var last uint64
 	for {
-		rows, err := m.db.QueryContext(ctx, `SELECT id, `+cols+` FROM `+table+` WHERE id>? ORDER BY id LIMIT 1000`, last)
+		rows, err := m.queryContext(ctx, `SELECT id, `+cols+` FROM `+table+` WHERE id>? ORDER BY id LIMIT 1000`, last)
 		if err != nil {
 			return err
 		}
@@ -686,7 +681,7 @@ func (m *MySQLEngine) ed3kRekey(ctx context.Context, table, cols string, key fun
 			return nil
 		}
 		for _, u := range batch {
-			if _, err := m.db.ExecContext(ctx, `UPDATE `+table+` SET page_key=? WHERE id=?`, u.key[:], u.id); err != nil {
+			if _, err := m.execContext(ctx, `UPDATE `+table+` SET page_key=? WHERE id=?`, u.key[:], u.id); err != nil {
 				return err
 			}
 		}
@@ -699,7 +694,7 @@ func (m *MySQLEngine) ed3kRekey(ctx context.Context, table, cols string, key fun
 // ed3kExpireKeywords deletes one batch of expired keyword records and lowers the
 // file count of each target whose file lost its last record.
 func (m *MySQLEngine) ed3kExpireKeywords(ctx context.Context, nowMs int64) (int, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id, target, root FROM ed3k_keywords WHERE expires<=? LIMIT ?`, nowMs, ed3kExpireBatch)
+	rows, err := m.queryContext(ctx, `SELECT id, target, root FROM ed3k_keywords WHERE expires<=? LIMIT ?`, nowMs, ed3kExpireBatch)
 	if err != nil {
 		return 0, err
 	}
@@ -720,11 +715,11 @@ func (m *MySQLEngine) ed3kExpireKeywords(ctx context.Context, nowMs int64) (int,
 	if len(ids) == 0 {
 		return 0, rows.Err()
 	}
-	if _, err := m.db.ExecContext(ctx, `DELETE FROM ed3k_keywords WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...); err != nil {
+	if _, err := m.execContext(ctx, `DELETE FROM ed3k_keywords WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...); err != nil {
 		return 0, err
 	}
 	for f := range files {
-		err := m.ed3kTx(ctx, "ed3k expire keyword file", func(tx *sql.Tx) error {
+		err := m.ed3kTx(ctx, "ed3k expire keyword file", func(ctx context.Context, tx *sql.Tx) error {
 			var tid uint64
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM ed3k_targets WHERE kind=? AND target=? FOR UPDATE`,
 				Ed3kKindKeyword, []byte(f.target)).Scan(&tid); err != nil {
@@ -861,7 +856,7 @@ func (m *MySQLEngine) ed3kPageSecret(ctx context.Context, now time.Time) ([]byte
 const ed3kMySQLKeywordCols = `target, root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, ed2k, host, site, via_signer, stored_at, expires`
 
 func (m *MySQLEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, root [32]byte) ([]Ed3kKeyword, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT `+ed3kMySQLKeywordCols+` FROM ed3k_keywords WHERE target=? AND root=?`, target[:], root[:])
+	rows, err := m.queryContext(ctx, `SELECT `+ed3kMySQLKeywordCols+` FROM ed3k_keywords WHERE target=? AND root=?`, target[:], root[:])
 	if err != nil {
 		return nil, err
 	}
@@ -880,7 +875,7 @@ func (m *MySQLEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, roo
 func (m *MySQLEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn func(Ed3kKeyword) error) error {
 	var last uint64
 	for {
-		rows, err := m.db.QueryContext(ctx, `SELECT id, `+ed3kMySQLKeywordCols+` FROM ed3k_keywords
+		rows, err := m.queryContext(ctx, `SELECT id, `+ed3kMySQLKeywordCols+` FROM ed3k_keywords
 			WHERE id>? AND expires>? ORDER BY id LIMIT 1000`, last, now.UnixMilli())
 		if err != nil {
 			return err
@@ -913,7 +908,7 @@ func (m *MySQLEngine) Ed3kTarget(ctx context.Context, kind uint8, target [16]byt
 	}
 	var files int
 	var fullAt int64
-	err := m.db.QueryRowContext(ctx, `SELECT files, full_at FROM ed3k_targets WHERE kind=? AND target=?`,
+	err := m.queryRowContext(ctx, `SELECT files, full_at FROM ed3k_targets WHERE kind=? AND target=?`,
 		kind, target[:]).Scan(&files, &fullAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil

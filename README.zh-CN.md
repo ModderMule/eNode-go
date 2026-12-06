@@ -202,6 +202,11 @@ storage:
     file: "data/storage.gob" # 由服务端写入，故置于 data/ 下
     intervalMinutes: 15      # 快照重写间隔
     compress: true           # 对 gob 进行 gzip 压缩；读取时自动识别两种格式
+  guard:                     # mysql、mongodb 与 Manticore 的快速失败（docs/storage-guard.md）
+    opTimeoutMs: 10000       # 单条语句的截止时间，含等待连接池（mysql、mongodb）
+    maxPending: 256          # 同时运行或等待的操作数上限；超出者立即失败
+    failureThreshold: 5      # 连续超时/断连多少次后断路器打开
+    openSeconds: 15          # 断路器打开期间拒绝一切操作（及登录）的时长，之后放行一次探测
   mysql:
     host: localhost          # MySQL 主机
     port: 3306               # MySQL 端口
@@ -253,6 +258,10 @@ storage:
 下载到一个空目录并运行 `bash update.sh`。参数会原样传给 enode，例如 `bash update.sh -daemon`
 在后台启动，或 `bash update.sh -config config.yaml` 使用其他配置文件。
 它会为当前平台安装最新版本，之后再次运行即可更新。
+
+`bash update.sh --autoupdate [小时数] [enode 参数...]` 会让脚本持续在终端中运行：先启动 enode，
+然后每隔指定小时数（默认 24）检查一次新版本，并按下文方式安装。Ctrl+C 会停止更新程序及其启动的
+enode（Linux 和 macOS）。
 
 如果 enode 已在该目录中运行，更新不会断开任何客户端：正在运行的服务器会把所有连接和索引移交给新的程序，由新进程继续服务（Linux 和 macOS）。手动执行 `kill -USR2 <pid>` 效果相同。详见 [docs/server-handoff.md](docs/server-handoff.md)。
 

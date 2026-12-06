@@ -66,6 +66,8 @@ type PeerView struct {
 // BlockStats counts what the runtime itself refused since it started. The access and
 // content filters keep their own counters.
 type BlockStats struct {
+	// StorageLogins is logins refused because the database did not answer.
+	StorageLogins uint64
 	// RateLimited is UDP searches and source requests over the per-address budget.
 	RateLimited uint64
 	// ConnLimit is TCP connections over tcp.maxConnectionsPerIP.
@@ -95,8 +97,10 @@ type blockCounters struct {
 	rateLimited  atomic.Uint64
 	connLimit    atomic.Uint64
 	bannedLogins atomic.Uint64
-	hardLimit    atomic.Uint64
-	bots         atomic.Uint64
+	// storageLogins counts logins refused while the database circuit was open.
+	storageLogins atomic.Uint64
+	hardLimit     atomic.Uint64
+	bots          atomic.Uint64
 	// offerOverBatch and offerPaced are OFFERFILES v1 sessions' packets over the
 	// advertised batch size, and packets that arrived early and were held.
 	offerOverBatch atomic.Uint64
@@ -191,6 +195,7 @@ func (s *ServerRuntime) BlockStats() BlockStats {
 		RateLimited:    s.blocks.rateLimited.Load(),
 		ConnLimit:      s.blocks.connLimit.Load(),
 		BannedLogins:   s.blocks.bannedLogins.Load(),
+		StorageLogins:  s.blocks.storageLogins.Load(),
 		HardLimit:      s.blocks.hardLimit.Load(),
 		OfferOverBatch: s.blocks.offerOverBatch.Load(),
 		OfferPaced:     s.blocks.offerPaced.Load(),

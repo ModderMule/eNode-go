@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/hex"
 	"math"
 	"strings"
 	"unicode"
@@ -35,8 +36,9 @@ const (
 	// SQL engines return no rows for either, and so does this.
 	manticoreEmpty
 	// manticoreUnsupported: Manticore cannot express the tree — a keyword OR-ed
-	// with an attribute, a negated keyword with no keyword to subtract it from, a
-	// term with no letter or digit in it. The caller runs it on the database.
+	// with an attribute, or a negated keyword with no keyword to subtract it from.
+	// The caller runs it on the database when FallbackToEngine is on, and returns
+	// no results otherwise.
 	manticoreUnsupported
 )
 
@@ -135,10 +137,10 @@ func manticoreNode(expr *SearchExpr) mNode {
 			return mNode{filter: "codec = ?", args: []any{expr.ValueString}}
 		}
 		if field, ok := mediaStringField(expr.TagType); ok {
-			// An empty value is LIKE '%%' on the database, which every row meets: a
-			// constraint no MATCH can state.
+			// An empty value is LIKE '%%' on the database, which every row meets:
+			// it constrains nothing, so it is pruned like an unknown tag.
 			if strings.TrimSpace(expr.ValueString) == "" {
-				return mUnsupported
+				return mPruned
 			}
 			return manticoreTextLeaf(field, expr.ValueString)
 		}
@@ -158,8 +160,13 @@ func manticoreNode(expr *SearchExpr) mNode {
 		}
 		return mNode{filter: attr + " " + sqlOperators[op] + " ?", args: []any{clampInt64(expr.ValueUint)}}
 	case SearchHash:
-		// A point lookup the database's hash index answers directly.
-		return mUnsupported
+		// The hex hash the documents carry, and the size when the client sent one,
+		// as the database's hash_size lookup has it.
+		hash := hex.EncodeToString([]byte(expr.ValueString))
+		if expr.ValueUint == 0 {
+			return mNode{filter: "file_hash = ?", args: []any{hash}}
+		}
+		return mNode{filter: "(file_hash = ? AND size = ?)", args: []any{hash, clampInt64(expr.ValueUint)}}
 	case SearchAnd, SearchOr, SearchAndNot:
 		return combineManticoreNodes(expr.Kind, manticoreNode(expr.Left), manticoreNode(expr.Right))
 	default:
@@ -299,7 +306,10 @@ var aggTrue = &aggNode{kind: SearchUInt64, tag: SearchTagSources, op: SearchOpGr
 //
 // A run holds only letters and digits (alnumRuns), so it can carry none of the
 // characters Manticore's query syntax reserves. A term with no run at all — pure
-// punctuation — is matched literally by the other engines and cannot be here.
+// punctuation such as the `&` of `locke & key` — is matched literally by the
+// other engines, but the tokenizer indexes no punctuation, so it is dropped here:
+// the rest of the leaf answers, a little wider than the database would. A leaf
+// that is nothing but punctuation matches nothing, as a search too short to index.
 func manticoreTextLeaf(field, text string) mNode {
 	terms := splitTerms(text)
 	if len(terms) == 0 {
@@ -307,13 +317,12 @@ func manticoreTextLeaf(field, text string) mNode {
 	}
 	var parts []string
 	for _, term := range terms {
-		runs := alnumRuns(term)
-		if len(runs) == 0 {
-			return mUnsupported
-		}
-		for _, run := range runs {
+		for _, run := range alnumRuns(term) {
 			parts = append(parts, manticoreRunTerms(strings.ToLower(run))...)
 		}
+	}
+	if len(parts) == 0 {
+		return mContradiction
 	}
 	for _, ph := range textPhrases(text) {
 		parts = append(parts, manticorePhrase(ph))

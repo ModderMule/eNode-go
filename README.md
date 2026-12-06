@@ -268,6 +268,11 @@ storage:
     file: "data/storage.gob" # Written by the server, hence under data/
     intervalMinutes: 15      # How often the snapshot is rewritten
     compress: true           # gzip the gob; the reader detects either form
+  guard:                     # Fail-fast for mysql, mongodb and Manticore (docs/storage-guard.md)
+    opTimeoutMs: 10000       # Deadline of one statement, pool wait included (mysql, mongodb)
+    maxPending: 256          # Operations running or waiting at once; one more fails at once
+    failureThreshold: 5      # Timeouts / lost connections in a row that open the circuit
+    openSeconds: 15          # Open circuit refuses work (and logins) this long, then probes
   mysql:
     host: localhost          # MySQL host
     port: 3306               # MySQL port
@@ -319,6 +324,10 @@ Download [`update.sh`](https://github.com/ModderMule/eNode-go/releases/latest/do
 into an empty directory and run `bash update.sh`. Arguments are passed on to enode, e.g. `bash update.sh -daemon` to start
 in the background or `bash update.sh -config config.yaml` for another config file.
 It installs the latest release for your platform and updates that install on later runs.
+
+`bash update.sh --autoupdate [HOURS] [enode arguments...]` keeps the script running in the
+terminal: it starts enode, then checks for a new release every HOURS hours (default 24) and
+installs it as below. Ctrl+C stops the updater and the enode it started (Linux and macOS).
 
 When enode is already running from that directory, an update does not disconnect anyone:
 the running server hands every connection and its index to the new binary, which carries

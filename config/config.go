@@ -927,6 +927,28 @@ type StorageConfig struct {
 	// Manticore puts a Manticore Search index in front of the mysql or mongodb
 	// engine's searches. Off by default; see docs/manticore-search.local.md.
 	Manticore ManticoreConfig `yaml:"manticore"`
+	// Guard bounds how the mysql and mongodb engines and Manticore wait for their
+	// servers, and refuses work while one does not answer. See docs/storage-guard.md.
+	Guard StorageGuardConfig `yaml:"guard"`
+}
+
+// StorageGuardConfig is storage.guard. Zero or absent values take the defaults of
+// storage.GuardConfig. Read at startup.
+type StorageGuardConfig struct {
+	OpTimeoutMs      int `yaml:"opTimeoutMs"`
+	MaxPending       int `yaml:"maxPending"`
+	FailureThreshold int `yaml:"failureThreshold"`
+	OpenSeconds      int `yaml:"openSeconds"`
+}
+
+// GuardConfig converts storage.guard for the storage package.
+func (c StorageGuardConfig) GuardConfig() storage.GuardConfig {
+	return storage.GuardConfig{
+		OpTimeout:        time.Duration(c.OpTimeoutMs) * time.Millisecond,
+		MaxPending:       c.MaxPending,
+		FailureThreshold: c.FailureThreshold,
+		OpenFor:          time.Duration(c.OpenSeconds) * time.Second,
+	}
 }
 
 // DefaultCountCacheSeconds is storage.countCacheSeconds when unset.
@@ -1089,8 +1111,9 @@ func (c ManticoreConfig) ReconcileIntervalMinutesOrDefault() int {
 	return max(*c.ReconcileIntervalMinutes, 0)
 }
 
-// FallbackToEngineOrDefault reports whether a failed Manticore search runs on the
-// database, defaulting to true.
+// FallbackToEngineOrDefault reports whether a search Manticore fails, cannot
+// express, or gets before its index is filled runs on the database, defaulting to
+// true. Off, no search reaches the database's full-text index.
 func (c ManticoreConfig) FallbackToEngineOrDefault() bool {
 	return boolOrDefault(c.FallbackToEngine, true)
 }
@@ -1452,6 +1475,11 @@ func (c Config) GossipSeeds() []ServerEntry {
 }
 
 func (c Config) StorageEngineConfig() storage.Config {
+	guard := c.Storage.Guard.GuardConfig()
+	mongoTimeout := guard.OpTimeout
+	if mongoTimeout <= 0 {
+		mongoTimeout = storage.DefaultGuardOpTimeout
+	}
 	mysqlCfg := storage.MySQLConfig{
 		Host:            c.Storage.MySQL.Host,
 		Port:            c.Storage.MySQL.Port,
@@ -1466,6 +1494,7 @@ func (c Config) StorageEngineConfig() storage.Config {
 		DeadlockDelay: time.Duration(c.Storage.MySQL.DeadlockDelay) * time.Millisecond,
 		SchemaFile:    c.Storage.MySQL.SchemaFile,
 		Dialect:       c.Storage.MySQL.Dialect,
+		Guard:         guard,
 	}
 	mongoURI := c.Storage.MongoDB.URI
 	if mongoURI == "" {
@@ -1474,7 +1503,8 @@ func (c Config) StorageEngineConfig() storage.Config {
 	mongoCfg := storage.MongoConfig{
 		URI:      mongoURI,
 		Database: c.Storage.MongoDB.Database,
-		Timeout:  10 * time.Second,
+		Timeout:  mongoTimeout,
+		Guard:    guard,
 	}
 	mc := c.Storage.Manticore
 	manticoreCfg := storage.ManticoreConfig{
@@ -1487,6 +1517,7 @@ func (c Config) StorageEngineConfig() storage.Config {
 		QueueSize:         mc.QueueSize,
 		ReconcileInterval: time.Duration(mc.ReconcileIntervalMinutesOrDefault()) * time.Minute,
 		FallbackToEngine:  mc.FallbackToEngineOrDefault(),
+		Guard:             guard,
 	}
 	return storage.Config{
 		Engine:    c.Storage.Engine,

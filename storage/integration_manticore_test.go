@@ -411,6 +411,10 @@ func manticoreComparable(expr *SearchExpr) bool {
 		text = expr.ValueString
 	}
 	for _, term := range splitTerms(text) {
+		if len(alnumRuns(term)) == 0 {
+			// Dropped by Manticore, matched literally by the memory engine.
+			return false
+		}
 		for _, run := range alnumRuns(term) {
 			if len([]rune(run)) < manticoreMinInfix && !strings.ContainsFunc(run, isContinuousScript) {
 				return false

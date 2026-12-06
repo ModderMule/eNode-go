@@ -210,6 +210,10 @@ func hashSearchScenario(t *testing.T, engine Engine) {
 	// A client sources a hash at one size; another one offers it at a second size.
 	engine.AddFile(File{Hash: hx, Name: "hashlarge.avi", Size: 20, Type: "Video"}, c)
 	engine.AddFile(File{Hash: hy, Name: "keyword.avi", Size: 30, Type: "Video"}, b)
+	if m, ok := engine.(*ManticoreEngine); ok {
+		waitFor(t, "the startup pass", m.ready.Load)
+		waitFor(t, "the offers to reach the index", func() bool { return countDocs(t, m) == 4 })
+	}
 
 	list := func(files []File) []string {
 		out := make([]string, 0, len(files))

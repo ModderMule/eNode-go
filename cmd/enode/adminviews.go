@@ -371,6 +371,7 @@ func (v *adminViews) Blocks() []admin.BlockRow {
 		{Reason: "Connections per address", Count: rt.ConnLimit, What: "TCP connections over tcp.maxConnectionsPerIP"},
 		{Reason: "UDP rate limit", Count: rt.RateLimited, What: "UDP searches and source requests over udp.rateLimitPerIPPerMinute"},
 		{Reason: "Banned login", Count: rt.BannedLogins, What: "logins from a banned user hash or address"},
+		{Reason: "Database unavailable", Count: rt.StorageLogins, What: "logins refused while storage.guard held the database circuit open"},
 		{Reason: "Offer over hard limit", Count: rt.HardLimit, What: "OP_OFFERFILES packets declaring files.hardLimit records or more; the client is disconnected"},
 		{Reason: "Offer over v1 batch", Count: rt.OfferOverBatch, What: "OFFERFILES v1 packets declaring more than files.offerFilesV1.batchMax records; not indexed, the client stays connected"},
 		{Reason: "Offer paced (v1)", Count: rt.OfferPaced, What: "OFFERFILES v1 packets that arrived early and were held until due (observed, not blocked)"},
@@ -526,13 +527,16 @@ func storageFacts(cfg config.Config, engine storage.Engine) []admin.KeyValue {
 		{Key: "OFFERFILES v1", Value: onOff(cfg.Files.OfferFilesV1.EnabledOrDefault(), fmt.Sprintf("%d files every %d ms",
 			cfg.Files.OfferFilesV1.BatchMaxOrDefault(), cfg.Files.OfferFilesV1.MinIntervalMsOrDefault()))},
 	}
-	return append(facts, manticoreFacts(st.Manticore.Enabled, engine)...)
+	if g, ok := storage.UnwrapEngine(engine).(storage.GuardReporter); ok {
+		facts = append(facts, admin.KeyValue{Key: "Database circuit", Value: guardFact(g.GuardStatus())})
+	}
+	return append(facts, manticoreFacts(st.Manticore, engine)...)
 }
 
 // manticoreFacts are the Runtime tab's Manticore rows: whether searches run on
 // it, how full the index is and how the last pass went, and what went wrong.
-func manticoreFacts(enabled bool, engine storage.Engine) []admin.KeyValue {
-	if !enabled {
+func manticoreFacts(mc config.ManticoreConfig, engine storage.Engine) []admin.KeyValue {
+	if !mc.Enabled {
 		return []admin.KeyValue{{Key: "Manticore", Value: "off"}}
 	}
 	m, ok := engine.(*storage.ManticoreEngine)
@@ -543,11 +547,11 @@ func manticoreFacts(enabled bool, engine storage.Engine) []admin.KeyValue {
 	var state string
 	switch {
 	case !st.Up:
-		state = "unreachable, retrying every 30 s; searches run on the database"
+		state = "unreachable, retrying every 30 s; " + manticoreDownSearches(mc)
 	case st.Ready:
 		state = "ready; searches run on Manticore"
 	default:
-		state = "connected, filling; searches run on the database until the first pass finishes"
+		state = "connected, filling; until the first pass finishes, " + manticoreDownSearches(mc)
 	}
 	facts := []admin.KeyValue{{Key: "Manticore", Value: state}}
 	if st.Up {
@@ -579,7 +583,20 @@ func manticoreFacts(enabled bool, engine storage.Engine) []admin.KeyValue {
 		facts = append(facts, admin.KeyValue{Key: "Manticore last error",
 			Value: admin.FormatTime(st.LastErrorAt) + ": " + st.LastError})
 	}
-	return facts
+	return append(facts, admin.KeyValue{Key: "Manticore search circuit", Value: guardFact(st.Guard)})
+}
+
+// guardFact describes a storage guard (docs/storage-guard.md) in one line.
+func guardFact(g storage.GuardStatus) string {
+	text := fmt.Sprintf("%s, %d pending, %s opened, %s refused, %s timed out", g.State, g.Pending,
+		groupDigits(g.Opened), groupDigits(g.Rejected), groupDigits(g.Timeouts))
+	if g.State != storage.GuardClosed {
+		text += ", open since " + admin.FormatTime(g.OpenSince)
+	}
+	if g.LastError != "" {
+		text += "; last failure: " + g.LastError
+	}
+	return text
 }
 
 func fileRows(files []storage.File) []admin.FileRow {
@@ -622,4 +639,73 @@ func groupDigits(n uint64) string {
 		b.WriteRune(d)
 	}
 	return b.String()
+}
+
+// storageAlerts lists the storage backends that are enabled but down, for the
+// warning on the dashboard's Status tab: the database once its circuit opened
+// (logins are refused then) and the Manticore index once it stopped answering or
+// never answered since the start. It asks no backend anything, so it is cheap
+// enough for every poll and cannot hang on a backend that is gone.
+func storageAlerts(mc config.ManticoreConfig, engine storage.Engine) []admin.StorageAlert {
+	var alerts []admin.StorageAlert
+	if g, ok := storage.UnwrapEngine(engine).(storage.GuardReporter); ok {
+		if st := g.GuardStatus(); st.State != storage.GuardClosed {
+			alerts = append(alerts, admin.StorageAlert{Name: guardDisplayName(st.Name),
+				Message: "not answering; logins are refused until it is back",
+				Since:   alertTime(st.OpenSince), Error: st.LastError})
+		}
+	}
+	if !mc.Enabled {
+		return alerts
+	}
+	m, ok := engine.(*storage.ManticoreEngine)
+	if !ok {
+		return alerts
+	}
+	searches := manticoreDownSearches(mc)
+	h := m.Health()
+	switch {
+	case !h.Up:
+		alerts = append(alerts, admin.StorageAlert{Name: "Manticore",
+			Message: "unreachable since the start, retrying every 30 s; " + searches,
+			Error:   h.LastError})
+	case h.Guard.State != storage.GuardClosed:
+		lastError := h.Guard.LastError
+		if lastError == "" {
+			lastError = h.LastError
+		}
+		alerts = append(alerts, admin.StorageAlert{Name: "Manticore",
+			Message: "not answering; " + searches,
+			Since:   alertTime(h.Guard.OpenSince), Error: lastError})
+	}
+	return alerts
+}
+
+// manticoreDownSearches says where searches go while Manticore cannot take them.
+func manticoreDownSearches(mc config.ManticoreConfig) string {
+	if mc.FallbackToEngineOrDefault() {
+		return "searches run on the database"
+	}
+	return "searches return no results (fallbackToEngine: false)"
+}
+
+// guardDisplayName turns a guard's name into the product name the operator knows.
+func guardDisplayName(name string) string {
+	switch name {
+	case "mysql":
+		return "MySQL"
+	case "mongodb":
+		return "MongoDB"
+	case "manticore":
+		return "Manticore"
+	}
+	return name
+}
+
+// alertTime formats t as RFC 3339, or "" for the zero time.
+func alertTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
 }

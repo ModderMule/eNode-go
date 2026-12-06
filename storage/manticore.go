@@ -45,9 +45,13 @@ type ManticoreConfig struct {
 	// across restarts. Zero turns the periodic pass off; the first fill of a table
 	// and the pass after a dropped write still run.
 	ReconcileInterval time.Duration
-	// FallbackToEngine runs a search on the database when Manticore fails it.
-	// Off, such a search returns no results.
+	// FallbackToEngine runs a search on the database when Manticore fails it,
+	// cannot express it, or before the index is filled. Off, such a search returns
+	// no results and no search reaches the database.
 	FallbackToEngine bool
+	// Guard caps the searches waiting on Manticore and skips it while it does not
+	// answer; see GuardConfig. Its OpTimeout is unused: Timeout bounds a search.
+	Guard GuardConfig
 	// Recreate drops and recreates the table at startup and rebuilds it from the
 	// database: what a changed TableOptions or a drifted table needs.
 	Recreate bool
@@ -103,8 +107,9 @@ const (
 type ManticoreEngine struct {
 	Engine
 
-	cfg ManticoreConfig
-	db  *sql.DB
+	cfg   ManticoreConfig
+	db    *sql.DB
+	guard *dbGuard
 	// bumpOnDisconnect mirrors the mongodb engine, which stamps time_offer on the
 	// sources of a client that leaves; mysql keeps the time of the last offer.
 	bumpOnDisconnect bool
@@ -173,6 +178,23 @@ type ManticoreStatus struct {
 	// happened; empty if none.
 	LastError   string
 	LastErrorAt time.Time
+	// Guard is the circuit in front of the searches.
+	Guard GuardStatus
+}
+
+// ManticoreHealth is the part of ManticoreStatus that needs no query, cheap
+// enough for every poll of the admin dashboard.
+type ManticoreHealth struct {
+	// Up is set once Manticore answered and the table was checked.
+	Up bool
+	// Ready is set once searches run on Manticore instead of the database.
+	Ready bool
+	// Guard is the circuit in front of the searches.
+	Guard GuardStatus
+	// LastError is the latest failure, with the DSN taken out, and when it
+	// happened; empty if none.
+	LastError   string
+	LastErrorAt time.Time
 }
 
 // ManticorePass is one finished reconcile pass.
@@ -232,6 +254,7 @@ func NewManticoreEngine(inner Engine, cfg ManticoreConfig) (*ManticoreEngine, er
 		Engine:           inner,
 		cfg:              cfg,
 		db:               db,
+		guard:            newDBGuard("manticore", cfg.Guard, mysqlOutage),
 		bumpOnDisconnect: mongo,
 		queue:            make(chan manticoreOp, cfg.QueueSize),
 		stop:             make(chan struct{}),
@@ -346,28 +369,32 @@ func (m *ManticoreEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions
 	return result, nil
 }
 
-// FindBySearch answers from Manticore once the index is complete, and from the
-// database before that, for a tree Manticore cannot express, and — when
-// FallbackToEngine is on — when Manticore fails.
+// FindBySearch answers from Manticore once the index is complete. Before that,
+// for a tree Manticore cannot express, and when Manticore fails, the search runs
+// on the database only when FallbackToEngine is on; off, it returns no results,
+// so no search ever reaches the database's full-text index.
 func (m *ManticoreEngine) FindBySearch(expr *SearchExpr) []File {
 	if !m.ready.Load() {
-		return m.Engine.FindBySearch(expr)
+		if m.cfg.FallbackToEngine {
+			return m.Engine.FindBySearch(expr)
+		}
+		return nil
 	}
 	// The same guard the database engines apply, so a search does not answer
 	// differently depending on which of them ran it.
 	if SearchNeedsScan(expr, manticoreMinInfix) {
 		return nil
 	}
-	query, outcome := buildManticoreQuery(expr)
-	switch outcome {
-	case manticoreEmpty:
-		return nil
-	case manticoreUnsupported:
+	files, supported, err := m.searchTree(expr)
+	if !supported {
 		m.unsupported.Add(1)
-		logging.Debugf("manticore: search tree not expressible, running it on the database")
-		return m.Engine.FindBySearch(expr)
+		if m.cfg.FallbackToEngine {
+			logging.Debugf("manticore: search tree not expressible, running it on the database")
+			return m.Engine.FindBySearch(expr)
+		}
+		logging.Debugf("manticore: search tree not expressible, no results")
+		return nil
 	}
-	files, err := m.search(query, MaxSearchResults)
 	if err == nil {
 		return files
 	}
@@ -395,6 +422,7 @@ func (m *ManticoreEngine) Status() ManticoreStatus {
 		Dropped:     m.dropped.Load(),
 		Failures:    m.failures.Load(),
 		Unsupported: m.unsupported.Load(),
+		Guard:       m.guard.Status(),
 	}
 	if started := m.passStarted.Load(); started != 0 {
 		st.Filling = true
@@ -414,6 +442,15 @@ func (m *ManticoreEngine) Status() ManticoreStatus {
 		}
 	}
 	return st
+}
+
+// Health reports whether Manticore is up without asking it anything.
+func (m *ManticoreEngine) Health() ManticoreHealth {
+	h := ManticoreHealth{Up: m.up.Load(), Ready: m.ready.Load(), Guard: m.guard.Status()}
+	m.statusMu.Lock()
+	h.LastError, h.LastErrorAt = m.lastError, m.lastErrorAt
+	m.statusMu.Unlock()
+	return h
 }
 
 // withDefaults fills the fields left zero. ReconcileInterval stays zero if it
@@ -789,7 +826,7 @@ func (m *ManticoreEngine) replace(docs []manticoreDoc, pass uint64) error {
 // search runs a rendered tree. One row per file: its sources are grouped, the
 // online one offered last stands for the group, and the counters are counted
 // over all of them, as the database's counter refresh counts them.
-func (m *ManticoreEngine) search(query manticoreQuery, limit int) ([]File, error) {
+func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File, err error) {
 	var where []string
 	var args []any
 	if query.match != "" {
@@ -820,8 +857,11 @@ func (m *ManticoreEngine) search(query manticoreQuery, limit int) ([]File, error
 	fmt.Fprintf(&sb, " ORDER BY w DESC, sources DESC LIMIT %d OPTION max_matches=%d, max_query_time=%d, %s",
 		limit, limit, m.cfg.Timeout.Milliseconds(), manticoreFieldWeights)
 
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout+time.Second)
-	defer cancel()
+	ctx, done, err := m.guard.acquire(m.cfg.Timeout + time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { done(err) }()
 	rows, err := m.db.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, err
@@ -1013,4 +1053,52 @@ func manticoreKey(parts ...[]byte) uint64 {
 		return 1
 	}
 	return key
+}
+
+// searchTree runs a tree on Manticore. A tree one statement cannot state because
+// an OR joins a keyword and an attribute (`ed2k::<hash> OR word`) is run as one
+// statement per side of the top-level ORs and the results merged; anything else
+// Manticore cannot state reports supported false.
+func (m *ManticoreEngine) searchTree(expr *SearchExpr) (files []File, supported bool, err error) {
+	query, outcome := buildManticoreQuery(expr)
+	switch outcome {
+	case manticoreEmpty:
+		return nil, true, nil
+	case manticoreRun:
+		files, err = m.search(query, MaxSearchResults)
+		return files, true, err
+	}
+	if expr.Kind != SearchOr {
+		return nil, false, nil
+	}
+	left, supported, err := m.searchTree(expr.Left)
+	if !supported || err != nil {
+		return nil, supported, err
+	}
+	right, supported, err := m.searchTree(expr.Right)
+	if !supported || err != nil {
+		return nil, supported, err
+	}
+	return mergeFiles(left, right, MaxSearchResults), true, nil
+}
+
+// mergeFiles is a followed by the files of b it does not hold, one per hash and
+// size as a single statement groups them, at most limit.
+func mergeFiles(a, b []File, limit int) []File {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]File, 0, min(len(a)+len(b), limit))
+	for _, list := range [][]File{a, b} {
+		for _, f := range list {
+			if len(out) >= limit {
+				return out
+			}
+			key := fmt.Sprintf("%x/%d", f.Hash, f.Size)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, f)
+		}
+	}
+	return out
 }

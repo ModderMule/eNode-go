@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"enode/admin"
 	"enode/config"
@@ -144,8 +145,8 @@ func TestAdminViewsBansAndBlocks(t *testing.T) {
 
 	blocks := v.Blocks()
 	t.Logf("output: %d block rows, first=%+v", len(blocks), blocks[0])
-	if len(blocks) != 16 {
-		t.Fatalf("block rows = %d, want 16", len(blocks))
+	if len(blocks) != 17 {
+		t.Fatalf("block rows = %d, want 17", len(blocks))
 	}
 	for _, b := range blocks {
 		if b.Reason == "" || b.What == "" || b.Count != 0 {
@@ -315,7 +316,7 @@ func TestManticoreFacts(t *testing.T) {
 		{"not connected yet", true, wrapped, "unreachable"},
 	}
 	for _, tc := range cases {
-		facts := manticoreFacts(tc.enabled, tc.engine)
+		facts := manticoreFacts(config.ManticoreConfig{Enabled: tc.enabled}, tc.engine)
 		t.Logf("input: %s, output: %v", tc.name, facts)
 		if len(facts) == 0 || facts[0].Key != "Manticore" || !strings.HasPrefix(facts[0].Value, tc.want) {
 			t.Fatalf("%s: facts %v, want a first row starting %q", tc.name, facts, tc.want)
@@ -329,6 +330,58 @@ func TestGroupDigits(t *testing.T) {
 		t.Logf("input: %d, output: %s", in, got)
 		if got != want {
 			t.Fatalf("groupDigits(%d) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// guardedEngine is a database engine whose circuit is in the given state.
+type guardedEngine struct {
+	storage.Engine
+	status storage.GuardStatus
+}
+
+func (g guardedEngine) GuardStatus() storage.GuardStatus { return g.status }
+
+func TestStorageAlerts(t *testing.T) {
+	since := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	open := guardedEngine{Engine: storage.NewMemoryEngine(), status: storage.GuardStatus{
+		Name: "mongodb", State: storage.GuardOpen, OpenSince: since, LastError: "context deadline exceeded"}}
+	closed := guardedEngine{Engine: storage.NewMemoryEngine(), status: storage.GuardStatus{Name: "mysql", State: storage.GuardClosed}}
+
+	// Never Init: the engine behaves as one that has not reached Manticore yet.
+	manticore, err := storage.NewManticoreEngine(closed, storage.ManticoreConfig{DSN: "tcp(127.0.0.1:1)/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, on := false, true
+
+	cases := []struct {
+		name   string
+		mc     config.ManticoreConfig
+		engine storage.Engine
+		want   []string
+	}{
+		{"memory engine", config.ManticoreConfig{}, storage.NewMemoryEngine(), nil},
+		{"database answering", config.ManticoreConfig{}, closed, nil},
+		{"database circuit open", config.ManticoreConfig{}, open, []string{"MongoDB|logins are refused|" + since.Format(time.RFC3339)}},
+		{"manticore off", config.ManticoreConfig{Enabled: false}, manticore, nil},
+		{"manticore unreachable, fallback", config.ManticoreConfig{Enabled: true, FallbackToEngine: &on}, manticore,
+			[]string{"Manticore|searches run on the database|"}},
+		{"manticore unreachable, no fallback", config.ManticoreConfig{Enabled: true, FallbackToEngine: &off}, manticore,
+			[]string{"Manticore|searches return no results|"}},
+	}
+	for _, tc := range cases {
+		alerts := storageAlerts(tc.mc, tc.engine)
+		t.Logf("%s: input enabled=%t, output %+v", tc.name, tc.mc.Enabled, alerts)
+		if len(alerts) != len(tc.want) {
+			t.Fatalf("%s: %d alert(s), want %d", tc.name, len(alerts), len(tc.want))
+		}
+		for i, w := range tc.want {
+			parts := strings.Split(w, "|")
+			a := alerts[i]
+			if a.Name != parts[0] || !strings.Contains(a.Message, parts[1]) || a.Since != parts[2] {
+				t.Errorf("%s: alert %+v, want name %q, message with %q, since %q", tc.name, a, parts[0], parts[1], parts[2])
+			}
 		}
 	}
 }

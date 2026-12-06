@@ -114,6 +114,8 @@ func (m *MongoDBEngine) InitAccounts(ctx context.Context) error {
 }
 
 func (m *MongoDBEngine) CreateAccount(ctx context.Context, a *Account) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -135,14 +137,20 @@ func (m *MongoDBEngine) CreateAccount(ctx context.Context, a *Account) error {
 }
 
 func (m *MongoDBEngine) AccountByID(ctx context.Context, id uint64) (Account, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.findAccount(ctx, bson.M{"_id": int64(id)})
 }
 
 func (m *MongoDBEngine) AccountByUsername(ctx context.Context, username string) (Account, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.findAccount(ctx, bson.M{"username": username})
 }
 
 func (m *MongoDBEngine) UpdateAccount(ctx context.Context, a *Account) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -162,6 +170,8 @@ func (m *MongoDBEngine) UpdateAccount(ctx context.Context, a *Account) error {
 }
 
 func (m *MongoDBEngine) CountAccounts(ctx context.Context) (map[AccountState]int, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
@@ -186,6 +196,8 @@ func (m *MongoDBEngine) CountAccounts(ctx context.Context) (map[AccountState]int
 }
 
 func (m *MongoDBEngine) ListAccounts(ctx context.Context, filter AccountFilter, limit, offset int) ([]Account, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
@@ -217,6 +229,8 @@ func (m *MongoDBEngine) ListAccounts(ctx context.Context, filter AccountFilter, 
 }
 
 func (m *MongoDBEngine) AccountSteps(ctx context.Context, accountID uint64) ([]AccountStep, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
@@ -239,6 +253,8 @@ func (m *MongoDBEngine) AccountSteps(ctx context.Context, accountID uint64) ([]A
 }
 
 func (m *MongoDBEngine) UpsertAccountStep(ctx context.Context, st *AccountStep) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -266,6 +282,8 @@ func (m *MongoDBEngine) UpsertAccountStep(ctx context.Context, st *AccountStep) 
 }
 
 func (m *MongoDBEngine) CreatePayment(ctx context.Context, p *Payment) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -288,6 +306,8 @@ func (m *MongoDBEngine) CreatePayment(ctx context.Context, p *Payment) error {
 }
 
 func (m *MongoDBEngine) UpdatePayment(ctx context.Context, p *Payment) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -315,10 +335,14 @@ func (m *MongoDBEngine) UpdatePayment(ctx context.Context, p *Payment) error {
 }
 
 func (m *MongoDBEngine) PaymentByID(ctx context.Context, id uint64) (Payment, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.findPayment(ctx, bson.M{"_id": int64(id)})
 }
 
 func (m *MongoDBEngine) PaymentByExternal(ctx context.Context, provider, externalID string) (Payment, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if externalID == "" {
 		return Payment{}, ErrPaymentNotFound
 	}
@@ -326,16 +350,22 @@ func (m *MongoDBEngine) PaymentByExternal(ctx context.Context, provider, externa
 }
 
 func (m *MongoDBEngine) OpenPayments(ctx context.Context, limit int) ([]Payment, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.findPayments(ctx,
 		bson.M{"status": bson.M{"$in": bson.A{int32(PaymentCreated), int32(PaymentPending)}}},
 		bson.D{{Key: "_id", Value: 1}}, limit)
 }
 
 func (m *MongoDBEngine) PaymentsByAccount(ctx context.Context, accountID uint64, limit int) ([]Payment, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.findPayments(ctx, bson.M{"account_id": int64(accountID)}, bson.D{{Key: "_id", Value: -1}}, limit)
 }
 
 func (m *MongoDBEngine) MarkPaymentCredited(ctx context.Context, id uint64, at time.Time) (bool, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return false, err
 	}
@@ -357,6 +387,8 @@ func (m *MongoDBEngine) MarkPaymentCredited(ctx context.Context, id uint64, at t
 }
 
 func (m *MongoDBEngine) MarkPaymentRevoked(ctx context.Context, id uint64, at time.Time) (bool, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return false, err
 	}
@@ -376,12 +408,16 @@ func (m *MongoDBEngine) MarkPaymentRevoked(ctx context.Context, id uint64, at ti
 }
 
 func (m *MongoDBEngine) CreditedPayments(ctx context.Context, since time.Time, limit int) ([]Payment, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.findPayments(ctx,
 		bson.M{"credited_at": bson.M{"$gte": since.UTC()}, "revoked_at": nil},
 		bson.D{{Key: "credited_at", Value: -1}}, limit)
 }
 
 func (m *MongoDBEngine) CreateSession(ctx context.Context, s *AccountSession) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -400,6 +436,8 @@ func (m *MongoDBEngine) CreateSession(ctx context.Context, s *AccountSession) er
 }
 
 func (m *MongoDBEngine) SessionByTokenHash(ctx context.Context, tokenHash []byte) (AccountSession, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return AccountSession{}, err
 	}
@@ -416,6 +454,8 @@ func (m *MongoDBEngine) SessionByTokenHash(ctx context.Context, tokenHash []byte
 }
 
 func (m *MongoDBEngine) DeleteSession(ctx context.Context, id uint64) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
@@ -424,6 +464,8 @@ func (m *MongoDBEngine) DeleteSession(ctx context.Context, id uint64) error {
 }
 
 func (m *MongoDBEngine) DeleteExpiredSessions(ctx context.Context, now time.Time) (int, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	if err := m.ensureDB(); err != nil {
 		return 0, err
 	}

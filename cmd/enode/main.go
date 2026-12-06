@@ -512,6 +512,7 @@ func run(ctx context.Context, configPath string) error {
 					Files:            files,
 					CountsError:      countsError,
 					CountsStaleSince: countsStaleSince,
+					StorageAlerts:    storageAlerts(cfg.Storage.Manticore, engine),
 					LowIDs:           int(runtime.LowIDs.Count()),
 					// What a client is actually sent, not Storage.ServersCount(): the latter
 					// counts only configured peers and reads 0 for everything gossip learns.

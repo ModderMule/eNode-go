@@ -22,6 +22,7 @@ drops the connections as before.
 | How | What happens |
 |---|---|
 | `scripts/update.sh` | Installs the new release. If an enode from that directory is running, sends it SIGUSR2 and waits for the successor, instead of starting a second server. |
+| `scripts/update.sh --autoupdate [HOURS]` | Stays running and does the above whenever a newer release is published, checking every HOURS hours (default 24). |
 | `kill -USR2 <pid>` | Hands over to whatever binary is now at the path the server was started from, or to the same binary if nothing changed. |
 | systemd `ExecReload` | `systemctl reload enode` with the unit below. |
 

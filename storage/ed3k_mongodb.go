@@ -134,6 +134,8 @@ func (m *MongoDBEngine) InitEd3k(ctx context.Context) error {
 
 // StoreEd3kSource stores or renews a SOURCE record.
 func (m *MongoDBEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim Ed3kLimits, now time.Time) (Ed3kResult, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	lim = lim.WithDefaults()
 	secret, err := m.ed3kSecret(ctx, now, false)
 	if err != nil {
@@ -214,6 +216,8 @@ func (m *MongoDBEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim E
 
 // StoreEd3kKeyword stores a KEYWORD record.
 func (m *MongoDBEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, lim Ed3kLimits, now time.Time, verify func() error) (Ed3kResult, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	lim = lim.WithDefaults()
 	secret, err := m.ed3kSecret(ctx, now, false)
 	if err != nil {
@@ -304,6 +308,8 @@ func (m *MongoDBEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, lim
 
 // StoreEd3kNote stores a NOTE record.
 func (m *MongoDBEngine) StoreEd3kNote(ctx context.Context, r Ed3kNote, lim Ed3kLimits, now time.Time, verify func() error) (Ed3kResult, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	lim = lim.WithDefaults()
 	secret, err := m.ed3kSecret(ctx, now, false)
 	if err != nil {
@@ -371,6 +377,8 @@ func (m *MongoDBEngine) StoreEd3kNote(ctx context.Context, r Ed3kNote, lim Ed3kL
 
 // SearchEd3kSources pages the live sources of a target.
 func (m *MongoDBEngine) SearchEd3kSources(ctx context.Context, target [16]byte, offset, limit int, now time.Time) ([]Ed3kSource, bool, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	cur, err := m.db.Collection(collEd3kSources).Find(ctx,
 		bson.M{"target": target[:], "expires": bson.M{"$gt": now.UnixMilli()}},
 		options.Find().SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
@@ -398,6 +406,8 @@ func (m *MongoDBEngine) SearchEd3kSources(ctx context.Context, target [16]byte, 
 
 // SearchEd3kKeywords pages the records of a keyword target matching q.
 func (m *MongoDBEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q Ed3kQuery, offset, limit int, now time.Time) (Ed3kKeywordPage, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	var p Ed3kKeywordPage
 	var t struct {
 		Files  int   `bson:"files"`
@@ -438,6 +448,8 @@ func (m *MongoDBEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte,
 
 // SearchEd3kNotes pages the notes of a file target.
 func (m *MongoDBEngine) SearchEd3kNotes(ctx context.Context, target [16]byte, offset, limit int, now time.Time) ([]Ed3kNote, bool, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	cur, err := m.db.Collection(collEd3kNotes).Find(ctx,
 		bson.M{"target": target[:], "expires": bson.M{"$gt": now.UnixMilli()}},
 		options.Find().SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
@@ -463,6 +475,8 @@ func (m *MongoDBEngine) SearchEd3kNotes(ctx context.Context, target [16]byte, of
 
 // KeepEd3kSources extends the records kept by a live connection.
 func (m *MongoDBEngine) KeepEd3kSources(ctx context.Context, keptBy string, until time.Time) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	_, err := m.db.Collection(collEd3kSources).UpdateMany(ctx,
 		bson.M{"kept_by": keptBy, "expires": bson.M{"$lt": until.UnixMilli()}},
 		bson.M{"$set": bson.M{"expires": until.UnixMilli()}})
@@ -471,6 +485,8 @@ func (m *MongoDBEngine) KeepEd3kSources(ctx context.Context, keptBy string, unti
 
 // ReleaseEd3kSources ends the keeping of a closed connection.
 func (m *MongoDBEngine) ReleaseEd3kSources(ctx context.Context, keptBy string) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	_, err := m.db.Collection(collEd3kSources).UpdateMany(ctx, bson.M{"kept_by": keptBy},
 		bson.A{bson.M{"$set": bson.M{"expires": "$lifetime_end"}}, bson.M{"$unset": "kept_by"}})
 	return err
@@ -478,6 +494,8 @@ func (m *MongoDBEngine) ReleaseEd3kSources(ctx context.Context, keptBy string) e
 
 // ReleaseEd3kSourcesByPrefix ends the keeping of the connections whose names start with prefix.
 func (m *MongoDBEngine) ReleaseEd3kSourcesByPrefix(ctx context.Context, prefix string) error {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	_, err := m.db.Collection(collEd3kSources).UpdateMany(ctx,
 		bson.M{"kept_by": bson.M{"$regex": "^" + regexp.QuoteMeta(prefix)}},
 		bson.A{bson.M{"$set": bson.M{"expires": "$lifetime_end"}}, bson.M{"$unset": "kept_by"}})
@@ -486,6 +504,8 @@ func (m *MongoDBEngine) ReleaseEd3kSourcesByPrefix(ctx context.Context, prefix s
 
 // ExpireEd3k deletes what has expired and rotates the paging secret.
 func (m *MongoDBEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, error) {
+	ctx, cancel := m.maintenanceContext(ctx)
+	defer cancel()
 	nowMs := now.UnixMilli()
 	total := 0
 	for _, coll := range []string{collEd3kSources, collEd3kNotes} {
@@ -540,6 +560,8 @@ func (m *MongoDBEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, err
 // Ed3kBridge returns live sources of the ed2k hash whose publisher signed a
 // KEYWORD record giving that hash for the file.
 func (m *MongoDBEngine) Ed3kBridge(ctx context.Context, ed2k [16]byte, limit int, now time.Time) ([]Ed3kBridgeSource, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	nowMs := now.UnixMilli()
 	cur, err := m.db.Collection(collEd3kKeywords).Find(ctx, bson.M{"ed2k": ed2k[:], "expires": bson.M{"$gt": nowMs}},
 		options.Find().SetProjection(bson.M{"root_target": 1, "publisher_id": 1}).SetLimit(int64(limit*4)))
@@ -578,6 +600,8 @@ func (m *MongoDBEngine) Ed3kBridge(ctx context.Context, ed2k [16]byte, limit int
 
 // Ed3kStats counts the records.
 func (m *MongoDBEngine) Ed3kStats(ctx context.Context, now time.Time) (Ed3kStats, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	var st Ed3kStats
 	for _, q := range []struct {
 		dst    *int
@@ -619,8 +643,12 @@ func (m *MongoDBEngine) ed3kLock(ctx context.Context, kind uint8, target [16]byt
 				"$setOnInsert": bson.M{"files": 0, "full_at": int64(0)}},
 			options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Decode(&doc)
 		if err == nil {
+			// The release outlives the caller's context, but not the guard: with
+			// the database gone it is refused, and the lease runs out by itself.
 			release := func() {
-				targets.UpdateOne(context.Background(), bson.M{"kind": kind, "target": target[:], "lock_owner": token},
+				rctx, cancel := m.opContext()
+				defer cancel()
+				targets.UpdateOne(rctx, bson.M{"kind": kind, "target": target[:], "lock_owner": token},
 					bson.M{"$set": bson.M{"lock_until": int64(0)}})
 			}
 			return release, doc.Files, nil
@@ -864,10 +892,14 @@ func with(f bson.M, key string, value any) bson.M {
 }
 
 func (m *MongoDBEngine) ed3kPageSecret(ctx context.Context, now time.Time) ([]byte, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	return m.ed3kSecret(ctx, now, false)
 }
 
 func (m *MongoDBEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, root [32]byte) ([]Ed3kKeyword, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	cur, err := m.db.Collection(collEd3kKeywords).Find(ctx, bson.M{"target": target[:], "root": root[:]})
 	if err != nil {
 		return nil, err
@@ -884,6 +916,8 @@ func (m *MongoDBEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, r
 }
 
 func (m *MongoDBEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn func(Ed3kKeyword) error) error {
+	ctx, cancel := m.maintenanceContext(ctx)
+	defer cancel()
 	cur, err := m.db.Collection(collEd3kKeywords).Find(ctx, bson.M{"expires": bson.M{"$gt": now.UnixMilli()}})
 	if err != nil {
 		return err
@@ -903,6 +937,8 @@ func (m *MongoDBEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn f
 
 // Ed3kTarget reports a target's file count (KEYWORD) and spill.
 func (m *MongoDBEngine) Ed3kTarget(ctx context.Context, kind uint8, target [16]byte, now time.Time) (int, bool, error) {
+	ctx, cancel := m.callContext(ctx)
+	defer cancel()
 	var t struct {
 		Files  int   `bson:"files"`
 		FullAt int64 `bson:"full_at"`

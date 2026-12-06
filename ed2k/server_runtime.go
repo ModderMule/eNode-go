@@ -1341,6 +1341,19 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 		return
 	}
 
+	// A database that stopped answering refuses the login here, before the dial-back
+	// and the storage round-trips it would only wait on. The guard in front of the
+	// database decides (docs/storage-guard.md); the client is told and retries later,
+	// rather than holding a session, its goroutine and its buffers for as long as
+	// the database is gone.
+	if !storage.StoreAvailable(c.server.Storage) {
+		c.server.blocks.storageLogins.Add(1)
+		logging.Debugf("login rejected remote=%s: storage unavailable", c.remoteHost())
+		c.sendServerMessage(msgStorageUnavailable)
+		c.closeWithReason("storage-unavailable")
+		return
+	}
+
 	// Reject the new connection when this user hash is already online, rather
 	// than evicting the existing session. The hash is public — it is broadcast in
 	// OP_HELLO and handed out in OP_FOUNDSOURCES_OBFU — so eviction let any peer

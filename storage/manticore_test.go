@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,9 +87,9 @@ func TestOfferDocs(t *testing.T) {
 }
 
 // TestManticoreSearchesDatabaseUntilReady: an index that is still being filled
-// would answer with nothing, so the database answers.
+// would answer with nothing, so the database answers when FallbackToEngine is on.
 func TestManticoreSearchesDatabaseUntilReady(t *testing.T) {
-	m := newTestManticore(t, ManticoreConfig{Enabled: true})
+	m := newTestManticore(t, ManticoreConfig{Enabled: true, FallbackToEngine: true})
 	info := ClientInfo{ID: 1, Port: 4662, Hash: userHash(1)}
 	info.StoreID, _ = m.Engine.Connect(info)
 	m.Engine.AddFile(File{Hash: fileHash(1), Size: 1, Name: "needle.avi"}, info)
@@ -96,6 +97,39 @@ func TestManticoreSearchesDatabaseUntilReady(t *testing.T) {
 	t.Logf("input: needle, output: %d result(s)", len(got))
 	if len(got) != 1 {
 		t.Fatalf("got %d results from the database, want 1", len(got))
+	}
+}
+
+// TestManticoreNeverSearchesDatabaseWithoutFallback: with FallbackToEngine off no
+// search reaches the database, neither before the index is filled nor for a tree
+// Manticore cannot express.
+func TestManticoreNeverSearchesDatabaseWithoutFallback(t *testing.T) {
+	// A keyword OR-ed with an attribute under an AND: not a top-level OR, so it
+	// cannot be split into statements either.
+	unsupported := &SearchExpr{Kind: SearchAnd, Left: textLeaf("needle"),
+		Right: &SearchExpr{Kind: SearchOr, Left: textLeaf("haystack"), Right: extLeaf("avi")}}
+	for _, fallback := range []bool{false, true} {
+		m := newTestManticore(t, ManticoreConfig{Enabled: true, FallbackToEngine: fallback})
+		info := ClientInfo{ID: 1, Port: 4662, Hash: userHash(1)}
+		info.StoreID, _ = m.Engine.Connect(info)
+		m.Engine.AddFile(File{Hash: fileHash(1), Size: 1, Name: "needle.avi"}, info)
+
+		notReady := len(m.FindBySearch(textLeaf("needle")))
+		m.ready.Store(true)
+		inexpressible := len(m.FindBySearch(unsupported))
+		t.Logf("input: fallback=%v, output: not ready %d result(s), inexpressible %d result(s), unsupported counter %d",
+			fallback, notReady, inexpressible, m.unsupported.Load())
+
+		want := 0
+		if fallback {
+			want = 1
+		}
+		if notReady != want || inexpressible != want {
+			t.Fatalf("fallback=%v: got %d and %d results, want %d from the database", fallback, notReady, inexpressible, want)
+		}
+		if m.unsupported.Load() != 1 {
+			t.Fatalf("unsupported counter %d, want 1", m.unsupported.Load())
+		}
 	}
 }
 
@@ -218,5 +252,27 @@ func TestManticoreFirstPassDelay(t *testing.T) {
 				t.Fatalf("got %s %v, want %s %v", delay, sched, tc.wantDelay, tc.wantSched)
 			}
 		})
+	}
+}
+
+// TestMergeFiles: the sides of a split OR are merged one file per hash and size,
+// in order, up to the limit.
+func TestMergeFiles(t *testing.T) {
+	a := []File{{Hash: fileHash(1), Size: 1, Name: "a"}, {Hash: fileHash(2), Size: 2, Name: "b"}}
+	b := []File{{Hash: fileHash(2), Size: 2, Name: "b again"}, {Hash: fileHash(2), Size: 3, Name: "b other size"}, {Hash: fileHash(3), Size: 1, Name: "c"}}
+	names := func(files []File) []string {
+		out := []string{}
+		for _, f := range files {
+			out = append(out, f.Name)
+		}
+		return out
+	}
+	got := names(mergeFiles(a, b, 10))
+	t.Logf("input: %v + %v, output: %v", names(a), names(b), got)
+	if want := []string{"a", "b", "b other size", "c"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := names(mergeFiles(a, b, 3)); len(got) != 3 {
+		t.Fatalf("limit 3: got %v", got)
 	}
 }

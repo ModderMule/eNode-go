@@ -1,9 +1,11 @@
 package storage
 
 import (
+	"bytes"
 	"math"
 	"math/rand/v2"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -68,8 +70,21 @@ func TestBuildManticoreQuery(t *testing.T) {
 			expr: &SearchExpr{Kind: SearchOr, Left: textLeaf("abc"), Right: extLeaf("avi")}, outcome: manticoreUnsupported},
 		{name: "negated keyword with no keyword to subtract from is unsupported",
 			expr: &SearchExpr{Kind: SearchAndNot, Left: extLeaf("avi"), Right: textLeaf("abc")}, outcome: manticoreUnsupported},
-		{name: "punctuation-only term is unsupported", expr: textLeaf("abc ."), outcome: manticoreUnsupported},
-		{name: "empty artist is unsupported", expr: artistLeaf(" "), outcome: manticoreUnsupported},
+		{name: "punctuation-only term is dropped", expr: textLeaf("abc ."), match: "(@name *abc*)"},
+		{name: "ampersand between words is dropped", expr: textLeaf("locke & key 3x06"),
+			match: "(@name *locke* *key* *3x06*)"},
+		{name: "punctuation-only leaf matches nothing", expr: textLeaf(". &"), outcome: manticoreEmpty},
+		{name: "punctuation-only leaf is dropped from an OR", expr: &SearchExpr{Kind: SearchOr, Left: textLeaf("abc"), Right: textLeaf("&")},
+			match: "(@name *abc*)"},
+		{name: "empty artist alone is empty", expr: artistLeaf(" "), outcome: manticoreEmpty},
+		{name: "empty artist is pruned beside a keyword",
+			expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: artistLeaf(" ")}, match: "(@name *abc*)"},
+		{name: "hash is a filter", expr: hashLeaf(bytes.Repeat([]byte{0xab}, 16), 0),
+			filter: "file_hash = ?", args: []any{strings.Repeat("ab", 16)}},
+		{name: "hash with size filters both",
+			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: hashLeaf(bytes.Repeat([]byte{0x01}, 16), 1234)},
+			match: "(@name *abc*)", filter: "(file_hash = ? AND size = ?)",
+			args: []any{strings.Repeat("01", 16), uint64(1234)}},
 		{name: "unsupported pruned by an AND NOT", expr: &SearchExpr{Kind: SearchAndNot, Left: textLeaf("abc"), Right: textLeaf("  ")},
 			match: "(@name *abc*)"},
 		{name: "all-whitespace keyword is empty", expr: textLeaf("   "), outcome: manticoreEmpty},
@@ -77,7 +92,8 @@ func TestBuildManticoreQuery(t *testing.T) {
 		{name: "unknown tag is pruned beside a keyword",
 			expr: &SearchExpr{Kind: SearchAnd, Left: unsupportedLeaf(), Right: textLeaf("abc")}, match: "(@name *abc*)"},
 		{name: "contradiction wins over unsupported under AND",
-			expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf(" "), Right: textLeaf(".")}, outcome: manticoreEmpty},
+			expr:    &SearchExpr{Kind: SearchAnd, Left: textLeaf(" "), Right: &SearchExpr{Kind: SearchOr, Left: textLeaf("abc"), Right: extLeaf("avi")}},
+			outcome: manticoreEmpty},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,7 +165,9 @@ func TestManticorePrunesLikeSQL(t *testing.T) {
 		expr := randomExpr(rng, 4)
 		_, outcome := buildManticoreQuery(expr)
 		counts[outcome]++
-		if outcome == manticoreUnsupported {
+		if outcome == manticoreUnsupported || hasPunctuationOnlyTerm(expr) {
+			// A punctuation-only term is dropped here and matched literally by
+			// the database, on purpose (TestBuildManticoreQuery pins it).
 			continue
 		}
 		where, _ := BuildSearchWhere(expr, DialectMySQL)
@@ -158,4 +176,25 @@ func TestManticorePrunesLikeSQL(t *testing.T) {
 		}
 	}
 	t.Logf("output: run=%d empty=%d unsupported=%d", counts[manticoreRun], counts[manticoreEmpty], counts[manticoreUnsupported])
+}
+
+// hasPunctuationOnlyTerm reports whether a keyword in the tree has a term with no
+// letter or digit, which Manticore drops and the database matches literally.
+func hasPunctuationOnlyTerm(expr *SearchExpr) bool {
+	if expr == nil {
+		return false
+	}
+	text := ""
+	switch {
+	case expr.Kind == SearchText:
+		text = expr.Text
+	case expr.Kind == SearchString && expr.TagType == searchTypeText:
+		text = expr.ValueString
+	}
+	for _, term := range splitTerms(text) {
+		if len(alnumRuns(term)) == 0 {
+			return true
+		}
+	}
+	return hasPunctuationOnlyTerm(expr.Left) || hasPunctuationOnlyTerm(expr.Right)
 }

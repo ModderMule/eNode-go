@@ -48,7 +48,7 @@ func (m *MySQLEngine) CreateAccount(ctx context.Context, a *Account) error {
 		return err
 	}
 	now := time.Now().UTC()
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`INSERT INTO accounts(username,email,password_hash,state,access_until,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`,
 		a.Username, a.Email, a.PasswordHash, a.State, nullTime(a.AccessUntil), now, now)
 	if isDuplicateKey(err) {
@@ -69,14 +69,14 @@ func (m *MySQLEngine) AccountByID(ctx context.Context, id uint64) (Account, erro
 	if err := m.ensureDB(); err != nil {
 		return Account{}, err
 	}
-	return scanAccount(m.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id=?`, id))
+	return scanAccount(m.queryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id=?`, id))
 }
 
 func (m *MySQLEngine) AccountByUsername(ctx context.Context, username string) (Account, error) {
 	if err := m.ensureDB(); err != nil {
 		return Account{}, err
 	}
-	return scanAccount(m.db.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE username=?`, username))
+	return scanAccount(m.queryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE username=?`, username))
 }
 
 func (m *MySQLEngine) UpdateAccount(ctx context.Context, a *Account) error {
@@ -84,7 +84,7 @@ func (m *MySQLEngine) UpdateAccount(ctx context.Context, a *Account) error {
 		return err
 	}
 	now := time.Now().UTC()
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`UPDATE accounts SET email=?,password_hash=?,state=?,access_until=?,updated_at=? WHERE id=?`,
 		a.Email, a.PasswordHash, a.State, nullTime(a.AccessUntil), now, a.ID)
 	if err != nil {
@@ -103,7 +103,7 @@ func (m *MySQLEngine) CountAccounts(ctx context.Context) (map[AccountState]int, 
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
-	rows, err := m.db.QueryContext(ctx, `SELECT state, COUNT(*) FROM accounts GROUP BY state`)
+	rows, err := m.queryContext(ctx, `SELECT state, COUNT(*) FROM accounts GROUP BY state`)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func (m *MySQLEngine) ListAccounts(ctx context.Context, filter AccountFilter, li
 	}
 	query += ` ORDER BY id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, max(offset, 0))
-	rows, err := m.db.QueryContext(ctx, query, args...)
+	rows, err := m.queryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +162,7 @@ func (m *MySQLEngine) AccountSteps(ctx context.Context, accountID uint64) ([]Acc
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
-	rows, err := m.db.QueryContext(ctx,
+	rows, err := m.queryContext(ctx,
 		`SELECT id,account_id,step_id,status,data,completed_at,created_at,updated_at FROM account_steps WHERE account_id=? ORDER BY id`,
 		accountID)
 	if err != nil {
@@ -187,14 +187,14 @@ func (m *MySQLEngine) UpsertAccountStep(ctx context.Context, st *AccountStep) er
 		return err
 	}
 	now := time.Now().UTC()
-	if _, err := m.db.ExecContext(ctx,
+	if _, err := m.execContext(ctx,
 		`INSERT INTO account_steps(account_id,step_id,status,data,completed_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?)
 		 ON DUPLICATE KEY UPDATE status=VALUES(status),data=VALUES(data),completed_at=VALUES(completed_at),updated_at=VALUES(updated_at)`,
 		st.AccountID, st.StepID, st.Status, st.Data, nullTime(st.CompletedAt), now, now); err != nil {
 		return err
 	}
 	// LastInsertId is unreliable on the update path, so read the key back.
-	if err := m.db.QueryRowContext(ctx,
+	if err := m.queryRowContext(ctx,
 		`SELECT id,created_at FROM account_steps WHERE account_id=? AND step_id=?`, st.AccountID, st.StepID,
 	).Scan(&st.ID, &st.CreatedAt); err != nil {
 		return err
@@ -208,7 +208,7 @@ func (m *MySQLEngine) CreatePayment(ctx context.Context, p *Payment) error {
 		return err
 	}
 	now := time.Now().UTC()
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`INSERT INTO payments(account_id,step_id,plan_id,provider,external_id,external_key,status,amount,currency,period_days,credited_at,created_at,updated_at)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		p.AccountID, p.StepID, p.PlanID, p.Provider, nullString(p.ExternalID), p.ExternalKey, p.Status,
@@ -232,7 +232,7 @@ func (m *MySQLEngine) UpdatePayment(ctx context.Context, p *Payment) error {
 		return err
 	}
 	now := time.Now().UTC()
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`UPDATE payments SET external_id=?,external_key=?,status=?,amount=?,currency=?,updated_at=? WHERE id=?`,
 		nullString(p.ExternalID), p.ExternalKey, p.Status, p.Amount, p.Currency, now, p.ID)
 	if isDuplicateKey(err) {
@@ -252,7 +252,7 @@ func (m *MySQLEngine) PaymentByID(ctx context.Context, id uint64) (Payment, erro
 	if err := m.ensureDB(); err != nil {
 		return Payment{}, err
 	}
-	return scanPayment(m.db.QueryRowContext(ctx, `SELECT `+paymentColumns+` FROM payments WHERE id=?`, id))
+	return scanPayment(m.queryRowContext(ctx, `SELECT `+paymentColumns+` FROM payments WHERE id=?`, id))
 }
 
 func (m *MySQLEngine) PaymentByExternal(ctx context.Context, provider, externalID string) (Payment, error) {
@@ -262,7 +262,7 @@ func (m *MySQLEngine) PaymentByExternal(ctx context.Context, provider, externalI
 	if externalID == "" {
 		return Payment{}, ErrPaymentNotFound
 	}
-	return scanPayment(m.db.QueryRowContext(ctx,
+	return scanPayment(m.queryRowContext(ctx,
 		`SELECT `+paymentColumns+` FROM payments WHERE provider=? AND external_id=?`, provider, externalID))
 }
 
@@ -295,7 +295,7 @@ func (m *MySQLEngine) MarkPaymentCredited(ctx context.Context, id uint64, at tim
 	}
 	// The IS NULL predicate is the compare-and-set: of several concurrent callers,
 	// InnoDB's row lock lets exactly one match.
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`UPDATE payments SET credited_at=?,updated_at=? WHERE id=? AND credited_at IS NULL`,
 		at.UTC(), time.Now().UTC(), id)
 	if err != nil {
@@ -317,7 +317,7 @@ func (m *MySQLEngine) MarkPaymentRevoked(ctx context.Context, id uint64, at time
 	if err := m.ensureDB(); err != nil {
 		return false, err
 	}
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`UPDATE payments SET revoked_at=?,updated_at=? WHERE id=? AND credited_at IS NOT NULL AND revoked_at IS NULL`,
 		at.UTC(), time.Now().UTC(), id)
 	if err != nil {
@@ -352,7 +352,7 @@ func (m *MySQLEngine) CreateSession(ctx context.Context, s *AccountSession) erro
 		return err
 	}
 	now := time.Now().UTC()
-	res, err := m.db.ExecContext(ctx,
+	res, err := m.execContext(ctx,
 		`INSERT INTO account_sessions(account_id,token_hash,client,expires_at,created_at,updated_at) VALUES (?,?,?,?,?,?)`,
 		s.AccountID, s.TokenHash, s.Client, s.ExpiresAt.UTC(), now, now)
 	if err != nil {
@@ -371,7 +371,7 @@ func (m *MySQLEngine) SessionByTokenHash(ctx context.Context, tokenHash []byte) 
 		return AccountSession{}, err
 	}
 	var s AccountSession
-	err := m.db.QueryRowContext(ctx,
+	err := m.queryRowContext(ctx,
 		`SELECT id,account_id,token_hash,client,expires_at,created_at,updated_at FROM account_sessions WHERE token_hash=?`,
 		tokenHash,
 	).Scan(&s.ID, &s.AccountID, &s.TokenHash, &s.Client, &s.ExpiresAt, &s.CreatedAt, &s.UpdatedAt)
@@ -385,7 +385,7 @@ func (m *MySQLEngine) DeleteSession(ctx context.Context, id uint64) error {
 	if err := m.ensureDB(); err != nil {
 		return err
 	}
-	_, err := m.db.ExecContext(ctx, `DELETE FROM account_sessions WHERE id=?`, id)
+	_, err := m.execContext(ctx, `DELETE FROM account_sessions WHERE id=?`, id)
 	return err
 }
 
@@ -393,7 +393,7 @@ func (m *MySQLEngine) DeleteExpiredSessions(ctx context.Context, now time.Time) 
 	if err := m.ensureDB(); err != nil {
 		return 0, err
 	}
-	res, err := m.db.ExecContext(ctx, `DELETE FROM account_sessions WHERE expires_at < ?`, now.UTC())
+	res, err := m.execContext(ctx, `DELETE FROM account_sessions WHERE expires_at < ?`, now.UTC())
 	if err != nil {
 		return 0, err
 	}
@@ -402,7 +402,7 @@ func (m *MySQLEngine) DeleteExpiredSessions(ctx context.Context, now time.Time) 
 }
 
 func (m *MySQLEngine) queryPayments(ctx context.Context, query string, args ...any) ([]Payment, error) {
-	rows, err := m.db.QueryContext(ctx, query, args...)
+	rows, err := m.queryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

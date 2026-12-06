@@ -611,3 +611,8 @@ const (
 	// eserver's gate needs the number to lead over UDP; the two cannot be one string.
 	LoginVersionStr = ENodeName + " " + ENodeVersionStr + " (" + GossipCompatVersion + ")"
 )
+
+// msgStorageUnavailable is the server message of a login refused because the
+// database stopped answering (storage.guard). Without it the client sees a server
+// that drops it for no stated reason.
+const msgStorageUnavailable = "ERROR : The server's database is temporarily unavailable. Please try again in a few minutes."

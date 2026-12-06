@@ -27,6 +27,9 @@ type MongoConfig struct {
 	URI      string
 	Database string
 	Timeout  time.Duration
+	// Guard bounds the waiting operations and refuses work while the database is
+	// unreachable; see GuardConfig. Timeout is the deadline of one operation.
+	Guard GuardConfig
 	// KeepOnline skips Init's reset of the previous run's online flags; see
 	// Config.KeepOnline.
 	KeepOnline bool
@@ -34,6 +37,7 @@ type MongoConfig struct {
 
 type MongoDBEngine struct {
 	cfg     MongoConfig
+	guard   *dbGuard
 	client  *mongo.Client
 	db      *mongo.Database
 	servers []Server
@@ -72,7 +76,7 @@ func NewMongoDBEngine(cfg MongoConfig) (*MongoDBEngine, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
-	m := &MongoDBEngine{cfg: cfg, offered: map[string]int{}}
+	m := &MongoDBEngine{cfg: cfg, offered: map[string]int{}, guard: newDBGuard("mongodb", cfg.Guard, nil)}
 	// From the clock, so a token is larger than any an earlier run left behind.
 	m.offerSeq.Store(time.Now().UnixNano())
 	return m, nil
@@ -139,7 +143,7 @@ func (m *MongoDBEngine) Close() error {
 	if m.client == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	return m.client.Disconnect(ctx)
 }
@@ -153,7 +157,7 @@ func (m *MongoDBEngine) ClientsCountChecked() (int, error) {
 	if err := m.ensureDB(); err != nil {
 		return 0, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	n, err := m.db.Collection("clients").CountDocuments(ctx, bson.M{"online": true})
 	if err != nil {
@@ -168,7 +172,7 @@ func (m *MongoDBEngine) ReleaseOrphans(held func(hash []byte) bool) ([][]byte, e
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	cur, err := m.db.Collection("clients").Find(ctx, bson.M{"online": true},
 		options.Find().SetProjection(bson.M{"hash": 1, "id_ed2k": 1, "port": 1}))
 	if err != nil {
@@ -200,7 +204,7 @@ func (m *MongoDBEngine) IsConnected(info ClientInfo) bool {
 	if err := m.ensureDB(); err != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	n, err := m.db.Collection("clients").CountDocuments(ctx, bson.M{"hash": info.Hash, "online": true})
 	return err == nil && n > 0
@@ -211,7 +215,7 @@ func (m *MongoDBEngine) Connect(info ClientInfo) (uint64, error) {
 		return 0, err
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	doc := bson.M{
 		"hash":           info.Hash,
@@ -255,7 +259,7 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 		return
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	// Match on the user hash, not the ed2k ID. An ID is reassigned to a different
 	// user once the address is recycled, so an ID-keyed update could flip the
@@ -334,7 +338,7 @@ func (m *MongoDBEngine) UpdateClient(oldID uint32, oldPort uint16, info ClientIn
 		return nil
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	if _, err := m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
 		bson.M{"$set": bson.M{"id_ed2k": info.ID, "port": info.Port}}); err != nil {
@@ -356,7 +360,7 @@ func (m *MongoDBEngine) UpdateClientIPv6(info ClientInfo) error {
 		return nil
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	_, err := m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
 		bson.M{"$set": bson.M{"ipv6": nullableIPv6(info.IPv6), "ipv6_reachable": info.IPv6Reachable}})
@@ -400,7 +404,7 @@ func (m *MongoDBEngine) FilesCount() int {
 	if err := m.ensureDB(); err != nil {
 		return 0
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	n, err := m.db.Collection("files").CountDocuments(ctx, bson.M{})
 	if err != nil {
@@ -420,7 +424,7 @@ func (m *MongoDBEngine) FilesCountEstimateChecked() (int, error) {
 	if err := m.ensureDB(); err != nil {
 		return 0, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	n, err := m.db.Collection("files").EstimatedDocumentCount(ctx)
 	if err != nil {
@@ -476,7 +480,7 @@ func (m *MongoDBEngine) GetSources(fileHash []byte, fileSize uint64) []Source {
 	if err := m.ensureDB(); err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	return m.getSourcesByFile(ctx, fileHash, fileSize)
 }
@@ -485,7 +489,7 @@ func (m *MongoDBEngine) GetSourcesByHash(fileHash []byte) []Source {
 	if err := m.ensureDB(); err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	return m.lookupSources(ctx, bson.M{"file_hash": fileHash, "online": true})
 }
@@ -505,7 +509,7 @@ func (m *MongoDBEngine) SharedFiles(hashes [][]byte) []File {
 	for i, hash := range hashes {
 		in[i] = hash
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	// From the sources, as the searches are: an online source is what makes a file
 	// shared now, and file_hash leads the {file_hash, file_size} index.
@@ -546,7 +550,7 @@ func (m *MongoDBEngine) RelatedFiles(seeds []FileKey, minClients, maxClients int
 		}
 		or = append(or, bson.M{"file_hash": seed.Hash, "file_size": seed.Size})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	cur, err := m.db.Collection("sources").Aggregate(ctx, mongo.Pipeline{
 		{{Key: "$match", Value: bson.M{"$or": or, "online": true}}},
@@ -614,7 +618,7 @@ func (m *MongoDBEngine) BrowseFiles(cursor []byte, limit int) ([]File, []byte, e
 		return nil, nil, err
 	}
 	limit = browseLimit(limit)
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	// The limit comes before the join, so a page reads limit files and at most one
 	// source each. files.sources counts the sources of clients that have gone too,
@@ -804,7 +808,7 @@ func (m *MongoDBEngine) FindByNameContains(term string) []File {
 	if err := m.ensureDB(); err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 	// One aggregate. This was a find of up to 255 sources followed by a files
 	// FindOne per distinct file — up to 256 round-trips for one call.
@@ -838,7 +842,7 @@ func (m *MongoDBEngine) FindBySearch(expr *SearchExpr) []File {
 	if !ok {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	ctx, cancel := m.opContext()
 	defer cancel()
 
 	// The batch holds every result the pipeline can return, so the reply ends the
@@ -1027,6 +1031,12 @@ func mongoFilterNode(expr *SearchExpr) (filter bson.M, needsFile, prune bool) {
 // denormalized here too (built by a $group in AddFile), so deleting source
 // documents without refreshing it leaves every affected file overstating its
 // source count permanently.
+// GuardStatus reports the guard in front of the database. Its outcomes are the
+// operations' deadlines: an unreachable MongoDB holds server selection until then.
+func (m *MongoDBEngine) GuardStatus() GuardStatus {
+	return m.guard.Status()
+}
+
 func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (CleanupResult, error) {
 	var result CleanupResult
 	if err := m.ensureDB(); err != nil {
@@ -1827,8 +1837,28 @@ func (m *MongoDBEngine) ensureIndexList(ctx context.Context, indexes, obsolete [
 // opContext bounds one database operation by the configured timeout. Per operation,
 // never across a sequence: a deadline shared by several round-trips is really a
 // budget on how far away the database is.
+//
+// The guard bounds it: refused (the database stopped answering, or MaxPending
+// operations are out), the context comes back already cancelled and the operation
+// fails at once.
 func (m *MongoDBEngine) opContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), m.cfg.Timeout)
+	return m.guard.context(m.cfg.Timeout)
+}
+
+// callContext bounds one call of the ed3k index store or of accounts, which take
+// the caller's context, under the guard: refused while the circuit is open, and
+// ended at the earlier of the caller's deadline and the configured timeout. Unlike
+// opContext it spans the call's few round-trips: these calls are small and fixed
+// in size (a store is about a dozen), and their callers wait on them as a whole.
+func (m *MongoDBEngine) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return m.guard.contextFrom(ctx, m.cfg.Timeout)
+}
+
+// maintenanceContext is callContext for a maintenance pass whose length grows with
+// the data (expiry, the mirror rebuild): refused while the circuit is open, but
+// bounded by the caller's deadline alone.
+func (m *MongoDBEngine) maintenanceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return m.guard.contextFrom(ctx, noDeadline)
 }
 
 // bulkFailures splits the result of an unordered BulkWrite.

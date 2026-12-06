@@ -376,8 +376,7 @@ func (m *ManticoreEngine) ed3kReplace(ctx context.Context, secret []byte, recs [
 	return err
 }
 
-func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, target [16]byte, q Ed3kQuery, offset, limit int, now time.Time) (Ed3kKeywordPage, error) {
-	var p Ed3kKeywordPage
+func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, target [16]byte, q Ed3kQuery, offset, limit int, now time.Time) (p Ed3kKeywordPage, err error) {
 	files, spill, err := src.Ed3kTarget(ctx, Ed3kKindKeyword, target, now)
 	if err != nil {
 		return p, err
@@ -417,8 +416,13 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 		where, args = append(where, "codec=?"), append(args, q.Codec)
 	}
 	args = append(args, offset, limit+1, offset+limit+1)
-	sctx, cancel := context.WithTimeout(ctx, m.cfg.Timeout)
-	defer cancel()
+	// The search circuit of the file index: a silent Manticore refuses ed3k
+	// searches as well, and they fall back to the database at once.
+	sctx, done, err := m.guard.acquireFrom(ctx, m.cfg.Timeout+time.Second)
+	if err != nil {
+		return p, err
+	}
+	defer func() { done(err) }()
 	rows, err := m.db.QueryContext(sctx, `SELECT target, root, pubkey, publisher, signed, ext, ed2k, host, site,
 		size, sources, expires, stored_at, via_signer, duration, bitrate, codec FROM `+m.Ed3kTable()+` WHERE `+strings.Join(where, " AND ")+
 		` ORDER BY page_key ASC LIMIT ?,? OPTION max_matches=?`, args...)
