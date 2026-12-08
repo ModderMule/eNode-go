@@ -1,6 +1,7 @@
 package ed2k
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -301,13 +302,18 @@ func (s *ServerRuntime) foreignCallbackEnabled() bool {
 	return s.natCallbackEnabled() && s.udp().UDPFlags&FlagForeignCallback != 0
 }
 
-// udpForeignCallbackRequest handles 0xa6 <target ID 4><0 4>[<crypt 1>] from a client
-// not logged in here. The obfuscation key is derived per source IP, so a decrypted
-// request proves the requester's address. The target is woken with 0x37 (requester
-// ID 0, no hash), or UDP 0xa7 when it sent its own 0xa6 in the window. A target with
-// the extension then gets the requester UDP 0xa7 once its OpNatKeepalive arrives, or
-// after natForeignFallback with its last known port. A Lugdunum-only target dials the
-// requester itself, and the requester gets nothing. Every refusal is silent.
+// udpForeignCallbackRequest handles 0xa6 <target ID 4><0 4>[<crypt 1>[<hash 16>]] from
+// a client not logged in here. The obfuscation key is derived per source IP, so a
+// decrypted request proves the requester's address. The target is woken with 0x37
+// (requester ID 0), or UDP 0xa7 when it sent its own 0xa6 in the window. A target
+// with the extension also gets the requester's user hash, with 0x80 set, when the
+// request carried one and both support the crypt layer and one asks for it (the
+// same-server rule, NatCallbackCrypt): it keys its punches with it, which a target
+// that requires obfuscation needs (eNode-go#4). Otherwise the wake has no hash. A
+// target with the extension then gets the requester UDP 0xa7 once its OpNatKeepalive
+// arrives, or after natForeignFallback with its last known port. A Lugdunum-only
+// target dials the requester itself, and the requester gets nothing. Every refusal is
+// silent.
 // IP-filtered sources never get here (UDPHandler).
 func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, srcIPv4, targetID uint32, module string) {
 	if !s.foreignCallbackEnabled() {
@@ -325,6 +331,9 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 			crypt = c & 0x07
 		}
 	}
+	// Then its user hash (eNode-go#4). A short tail or an all-zero hash counts as
+	// none; bytes after the hash are ignored.
+	requesterHash := foreignRequesterHash(b)
 	key := addressKey(remote.IP)
 	s.observeUDPQuerier(key)
 	cfg := s.udp()
@@ -371,22 +380,29 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 			s.natCallback.after(natForeignFallback, func() { s.foreignFallback(targetID, gen, module) })
 		}
 	}
-	// The wake carries the requester's bits as it sent them, ID 0 and no hash.
+	// The wake carries the requester's bits as it sent them and ID 0. Only a target
+	// with the extension gets the hash: a Lugdunum-only one keeps the 11-byte body.
+	var hash []byte
+	if target.holePunch && requesterHash != nil {
+		if _, withHash, _ := NatCallbackCrypt(crypt, target.crypt); withHash {
+			hash = requesterHash
+		}
+	}
 	if recent, ok := s.natCallback.recentFor(targetID, now); ok && recent.ipv4 == target.ipv4 {
-		notice := BuildNatCallbackNotice(srcIPv4, port, 0, crypt, nil)
+		notice := BuildNatCallbackNotice(srcIPv4, port, 0, crypt, hash)
 		s.sendNatCallbackUDP(conn, recent, notice, module)
-		logging.Debugf("foreign callback 0xa7 wake sent target=%d requester=%s flags=%d", targetID, remote, crypt)
+		logging.Debugf("foreign callback 0xa7 wake sent target=%d requester=%s flags=%d hash=%t", targetID, remote, crypt, hash != nil)
 		return
 	}
 	if s.parking.Load() != nil {
 		return
 	}
-	packet, err := BuildNatCallbackRequestedPacket(srcIPv4, port, 0, crypt, nil)
+	packet, err := BuildNatCallbackRequestedPacket(srcIPv4, port, 0, crypt, hash)
 	if err != nil {
 		return
 	}
 	if err := target.client.writePacket(packet); err == nil {
-		logging.Debugf("foreign callback 0x37 sent target=%d requester=%s flags=%d", targetID, remote, crypt)
+		logging.Debugf("foreign callback 0x37 sent target=%d requester=%s flags=%d hash=%t", targetID, remote, crypt, hash != nil)
 	}
 }
 
@@ -967,4 +983,17 @@ func natProofMAC(token [16]byte, hash []byte, counter uint32) []byte {
 // requires the layer needs the other to support it.
 func natCryptCompatible(a, b byte) bool {
 	return !(a&natCryptRequire != 0 && b&natCryptSupport == 0 || b&natCryptRequire != 0 && a&natCryptSupport == 0)
+}
+
+// foreignRequesterHash reads the optional user hash after a foreign 0xa6's crypt
+// byte. Fewer than 16 bytes or an all-zero hash return nil.
+func foreignRequesterHash(b *Buffer) []byte {
+	if b.Remaining() < 16 {
+		return nil
+	}
+	raw := b.Get(16)
+	if len(raw) != 16 || bytes.Equal(raw, make([]byte, 16)) {
+		return nil
+	}
+	return append([]byte(nil), raw...)
 }

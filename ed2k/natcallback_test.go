@@ -686,6 +686,70 @@ func TestForeignCallbackWakeOverUDP(t *testing.T) {
 	}
 }
 
+// eNode-go#4: a foreign 0xa6 may carry the requester's user hash after the crypt
+// byte. A target with the extension gets it in the 0x37, with 0x80 set, when both
+// support the crypt layer and one asks for it. A short tail, an all-zero hash, a
+// Lugdunum-only target or a pair that does not use the layer gets the 11-byte wake.
+// Bytes after the hash are ignored.
+func TestForeignCallbackForwardsRequesterHash(t *testing.T) {
+	hash := bytes.Repeat([]byte{0x42}, 16)
+	with := func(crypt byte, tail ...byte) []byte { return append([]byte{crypt}, tail...) }
+	cases := []struct {
+		name        string
+		extension   bool
+		targetCrypt byte
+		extra       []byte
+		wantHash    bool
+	}{
+		{"both require", true, 0x07, with(0x07, hash...), true},
+		{"requester requests, target supports", true, 0x01, with(0x03, hash...), true},
+		{"target requests, requester supports", true, 0x03, with(0x01, hash...), true},
+		{"trailing bytes ignored", true, 0x07, append(with(0x07, hash...), 0xEE, 0xEE), true},
+		{"neither requests", true, 0x01, with(0x01, hash...), false},
+		{"requester no crypt", true, 0x01, with(0x00, hash...), false},
+		{"short tail", true, 0x07, with(0x07, hash[:15]...), false},
+		{"zero hash", true, 0x07, with(0x07, make([]byte, 16)...), false},
+		{"lugdunum-only target", false, 0x03, with(0x03, hash...), false},
+	}
+	loop, _ := IPv4ToUint32LE(net.IPv4(127, 0, 0, 1))
+	for _, tc := range cases {
+		f := newForeignRig(t, FlagNatCallback, FlagForeignCallback)
+		f.b.info.CryptOptions = tc.targetCrypt
+		f.b.holePunchExt = tc.extension
+		f.foreign(f.rAddr(), 5, false, tc.extra...)
+		notice := payloadOfOpcode(t, f.bTCP.written(), OpNatCallbackRequested)
+		t.Logf("input: %s, 0xa6 tail % x, output: 0x37 % x", tc.name, tc.extra, notice)
+		var wantHash []byte
+		if tc.wantHash {
+			wantHash = hash
+		}
+		want := BuildNatCallbackNotice(loop, uint16(f.rAddr().Port), 0, tc.extra[0], wantHash)
+		if !bytes.Equal(notice, want) {
+			t.Fatalf("%s: 0x37 % x, want % x", tc.name, notice, want)
+		}
+	}
+}
+
+// The UDP 0xa7 wake carries the requester's hash like the 0x37.
+func TestForeignCallbackWakeOverUDPWithHash(t *testing.T) {
+	f := newForeignRig(t, FlagNatCallback, FlagForeignCallback)
+	f.b.info.CryptOptions = 0x07
+	loop, _ := IPv4ToUint32LE(net.IPv4(127, 0, 0, 1))
+	hash := bytes.Repeat([]byte{0x42}, 16)
+	f.request(f.bUDP, 99, 5, false)
+	f.foreign(f.rAddr(), 5, false, append([]byte{0x07}, hash...)...)
+	raw := readUDP(f.bUDP)
+	if raw == nil {
+		t.Fatal("T got no UDP 0xa7 wake")
+	}
+	pt := decryptServerReply(t, raw, natCallbackKey(net.IPv4(127, 0, 0, 1)))
+	t.Logf("input: 25-byte foreign 0xa6, T sent 0xa6 just before, output: T gets UDP % x", pt)
+	want := append([]byte{PrED2K, OpNatCallbackRequestedUDP}, BuildNatCallbackNotice(loop, uint16(f.rAddr().Port), 0, 0x07, hash)...)
+	if !bytes.Equal(pt, want) || pt[2+10]&natCallbackNoticeFlagHash == 0 {
+		t.Fatalf("0xa7 wake % x, want % x", pt, want)
+	}
+}
+
 // IP-filtered sources are dropped by UDPHandler before any parsing.
 func TestForeignCallbackIPFiltered(t *testing.T) {
 	f := newForeignRig(t, FlagNatCallback, FlagForeignCallback)
