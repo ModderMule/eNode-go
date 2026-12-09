@@ -75,7 +75,15 @@ func NewClient(cfg ClientConfig) metav1connect.ServerSearchClient {
 	if token := strings.TrimSpace(cfg.Token); token != "" {
 		interceptors = append(interceptors, bearerToken(token))
 	}
-	conn := connecthttp.NewTransport(&http.Client{Transport: transport}, strings.TrimRight(cfg.URL, "/"))
+	httpClient := &http.Client{
+		Transport: transport,
+		// Never follow redirects on RPC calls: prevents Bearer token leakage
+		// and DialIP SSRF bypass via hostile peer redirects.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	conn := connecthttp.NewTransport(httpClient, strings.TrimRight(cfg.URL, "/"), connecthttp.WithReadMaxBytes(8<<20))
 	return metav1connect.NewServerSearchClient(connect.NewClient(conn, interceptors...))
 }
 

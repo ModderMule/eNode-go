@@ -21,7 +21,16 @@ import (
 // the internet look local.
 
 // proxyHeaders mark a request that a proxy relayed.
-var proxyHeaders = []string{"X-Forwarded-For", "Forwarded", "X-Real-Ip", "X-Forwarded-Host"}
+var proxyHeaders = []string{
+	"X-Forwarded-For",
+	"Forwarded",
+	"X-Real-Ip",
+	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"CF-Connecting-IP",
+	"True-Client-IP",
+	"Via",
+}
 
 // adminWriteHeader must accompany every state-changing request. A cross-site form
 // cannot set a custom header, and a cross-site script would need a CORS preflight
@@ -40,10 +49,25 @@ func IsLocalRequest(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isPrivileged reports whether a request that already passed guard() is an
+// operator session (loopback or Basic-authenticated) rather than an
+// unauthenticated public dashboard visitor.
+func (s *Server) isPrivileged(r *http.Request) bool {
+	if IsLocalRequest(r) {
+		return true
+	}
+	username, _ := s.credentials()
+	return username != ""
+}
+
 // guard applies the access rules. sensitive routes (accounts) need loopback or
 // credentials; the others need credentials only when some are configured.
 func (s *Server) guard(sensitive bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
 		if !IsLocalRequest(r) {
 			username, password := s.credentials()
 			if !s.authLimit.Allow(ratelimit.PeerIP(r.RemoteAddr)) {

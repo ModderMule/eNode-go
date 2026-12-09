@@ -5,7 +5,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -46,8 +45,11 @@ func TestBuildManticoreQuery(t *testing.T) {
 			match: "(((@name *a1*)) | ((@name *b2*)))"},
 		{name: "AND NOT of a keyword", expr: &SearchExpr{Kind: SearchAndNot, Left: textLeaf("a1"), Right: textLeaf("b2")},
 			match: "(@name *a1*) -((@name *b2*))"},
-		{name: "artist is field limited", expr: artistLeaf("Foo Fighters"), match: "(@artist *foo* *fighters*)"},
-		{name: "type is normalized", expr: typeExpr("Iso"), filter: "type = ?", args: []any{"Pro"}},
+		{name: "artist is field limited", expr: artistLeaf("Foo Fighters"), match: "(@artist foo fighters)"},
+		{name: "type is normalized", expr: typeExpr("Iso"), filter: "type = ?", args: func() []any {
+			code, _ := manticoreFileType("Pro")
+			return []any{code}
+		}()},
 		{name: "keyword AND attributes",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: &SearchExpr{Kind: SearchAnd, Left: extLeaf("avi"), Right: sizeGt}},
 			match: "(@name *abc*)", filter: "(ext = ? AND size > ?)", args: []any{"avi", uint64(100)}},
@@ -60,9 +62,9 @@ func TestBuildManticoreQuery(t *testing.T) {
 		{name: "one counter goes to HAVING",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: sourcesGe},
 			match: "(@name *abc*)", having: "sources >= ?"},
-		{name: "two counters are checked in Go",
+		{name: "two counters push best mandatory leaf to HAVING and post-filter",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: &SearchExpr{Kind: SearchAnd, Left: sourcesGe, Right: completeGe}},
-			match: "(@name *abc*)", postFilter: true},
+			match: "(@name *abc*)", having: "completed >= ?", postFilter: true},
 		{name: "a size above int64 is clamped", expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"),
 			Right: numericLeaf(SearchTagSize, SearchOpLess, math.MaxUint64)},
 			match: "(@name *abc*)", filter: "size < ?", args: []any{uint64(math.MaxInt64)}},
@@ -80,11 +82,17 @@ func TestBuildManticoreQuery(t *testing.T) {
 		{name: "empty artist is pruned beside a keyword",
 			expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: artistLeaf(" ")}, match: "(@name *abc*)"},
 		{name: "hash is a filter", expr: hashLeaf(bytes.Repeat([]byte{0xab}, 16), 0),
-			filter: "file_hash = ?", args: []any{strings.Repeat("ab", 16)}},
+			filter: "(hash_hi = ? AND hash_lo = ?)", args: func() []any {
+				hi, lo, _ := splitHash128(bytes.Repeat([]byte{0xab}, 16))
+				return []any{hi, lo}
+			}()},
 		{name: "hash with size filters both",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: hashLeaf(bytes.Repeat([]byte{0x01}, 16), 1234)},
-			match: "(@name *abc*)", filter: "(file_hash = ? AND size = ?)",
-			args: []any{strings.Repeat("01", 16), uint64(1234)}},
+			match: "(@name *abc*)", filter: "(hash_hi = ? AND hash_lo = ? AND size = ?)",
+			args: func() []any {
+				hi, lo, _ := splitHash128(bytes.Repeat([]byte{0x01}, 16))
+				return []any{hi, lo, uint64(1234)}
+			}()},
 		{name: "unsupported pruned by an AND NOT", expr: &SearchExpr{Kind: SearchAndNot, Left: textLeaf("abc"), Right: textLeaf("  ")},
 			match: "(@name *abc*)"},
 		{name: "all-whitespace keyword is empty", expr: textLeaf("   "), outcome: manticoreEmpty},
@@ -118,7 +126,7 @@ func TestBuildManticoreQuery(t *testing.T) {
 			if having != tc.having {
 				t.Fatalf("having %q, want %q", having, tc.having)
 			}
-			if got := q.agg != nil && having == ""; got != tc.postFilter {
+			if got := q.needsAggPostFilter(); got != tc.postFilter {
 				t.Fatalf("post-filter %v, want %v", got, tc.postFilter)
 			}
 		})

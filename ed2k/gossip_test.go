@@ -468,8 +468,8 @@ func TestNoteRegistrationUsesObservedSourceIP(t *testing.T) {
 	if !snap[0].Addr.IP.Equal(observed) || snap[0].Addr.Port != 4661 {
 		t.Fatalf("peer = %s, want %s:4661", snap[0].Addr, observed)
 	}
-	if snap[0].State != peerVerified {
-		t.Errorf("state = %s, want verified: an obfuscated 0xA0 proves it holds our ServerKey", snap[0].State)
+	if snap[0].State != peerSeen {
+		t.Errorf("state = %s, want seen: inbound 0xA0 alone must not verify before outbound challenge-response", snap[0].State)
 	}
 }
 

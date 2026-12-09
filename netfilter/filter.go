@@ -51,9 +51,13 @@ type Filter struct {
 	ipf atomic.Pointer[IPFilter]
 	// ipfLoaded is when ipf was last replaced, in Unix nanoseconds.
 	ipfLoaded atomic.Int64
-	geo       *GeoIP
-	cfg       Config
-	stats     struct {
+	// ipfModNano and ipfSize track the file stat of the loaded ipfilter so
+	// reloadIPFilterLoop detects in-place edits even when line counts stay equal.
+	ipfModNano atomic.Int64
+	ipfSize    atomic.Int64
+	geo        *GeoIP
+	cfg        Config
+	stats      struct {
 		blockedIP  atomic.Int64
 		blockedGeo atomic.Int64
 	}
@@ -247,29 +251,40 @@ func (f *Filter) reloadIPFilterLoop(ctx context.Context, every time.Duration) {
 	for {
 		select {
 		case <-ticker.C:
-			ipf, err := LoadIPFilter(f.cfg.IPFilterFile, f.cfg.IPFilterMinLevel)
-			if err != nil {
-				logging.Errorf("ipfilter reload failed, keeping the previous list: %v", err)
-				continue
-			}
-			prev := f.ipf.Load()
-			if prev != nil && prev.Len() == ipf.Len() && prev.Parsed == ipf.Parsed {
-				// Almost certainly unchanged. Compared on counts rather than content
-				// because the alternative is hashing a multi-megabyte list every few
-				// minutes to avoid one pointer store, which is not worth it.
-				continue
-			}
-			f.storeIPFilter(ipf)
-			logging.Infof("ipfilter reloaded: %d range(s) parsed, %d blocking, %d merged, %d skipped",
-				ipf.Parsed, ipf.Blocking, ipf.Len(), ipf.Skipped)
+			f.reloadIPFilterOnce()
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
+func (f *Filter) reloadIPFilterOnce() {
+	st, err := os.Stat(f.cfg.IPFilterFile)
+	if err == nil {
+		modNano := st.ModTime().UnixNano()
+		sz := st.Size()
+		if f.ipf.Load() != nil && modNano == f.ipfModNano.Load() && sz == f.ipfSize.Load() {
+			return
+		}
+	}
+	ipf, err := LoadIPFilter(f.cfg.IPFilterFile, f.cfg.IPFilterMinLevel)
+	if err != nil {
+		logging.Errorf("ipfilter reload failed, keeping the previous list: %v", err)
+		return
+	}
+	f.storeIPFilter(ipf)
+	logging.Infof("ipfilter reloaded: %d range(s) parsed, %d blocking, %d merged, %d skipped",
+		ipf.Parsed, ipf.Blocking, ipf.Len(), ipf.Skipped)
+}
+
 // storeIPFilter swaps a freshly read range list in and notes when.
 func (f *Filter) storeIPFilter(ipf *IPFilter) {
 	f.ipf.Store(ipf)
 	f.ipfLoaded.Store(time.Now().UnixNano())
+	if f.cfg.IPFilterFile != "" {
+		if st, err := os.Stat(f.cfg.IPFilterFile); err == nil {
+			f.ipfModNano.Store(st.ModTime().UnixNano())
+			f.ipfSize.Store(st.Size())
+		}
+	}
 }

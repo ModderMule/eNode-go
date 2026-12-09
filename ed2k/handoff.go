@@ -66,6 +66,8 @@ type SessionState struct {
 	// build: such a client keeps its standing PR_NAT registration anyway, because
 	// it only drops it on a server that advertised FlagNatWake at its login.
 	NatWakeCapable bool
+	// HolePunchExt is tcpClient.holePunchExt (SrvCapHolePunchExt 0x2000).
+	HolePunchExt bool
 	// Ed3kID is the CT_ED3K node ID of the login, nil when the client sent none.
 	Ed3kID []byte
 	// PendingResults is the rest of the last search, for OP_QUERY_MORE_RESULT.
@@ -185,6 +187,7 @@ func (s *ServerRuntime) ParkSessions(timeout time.Duration) *ParkedSessions {
 		time.Sleep(parkPoll)
 	}
 	p := &ParkedSessions{rt: s, round: round}
+	lockDeadline := time.Now().Add(max(timeout, 250*time.Millisecond))
 	for _, c := range s.liveSessions() {
 		if !round.isParked(c) {
 			p.Stragglers++
@@ -194,7 +197,19 @@ func (s *ServerRuntime) ParkSessions(timeout time.Duration) *ParkedSessions {
 			c.releaseSession()
 			continue
 		}
-		c.writeMu.Lock()
+		locked := c.writeMu.TryLock()
+		for !locked && time.Now().Before(lockDeadline) {
+			time.Sleep(5 * time.Millisecond)
+			locked = c.writeMu.TryLock()
+		}
+		if !locked {
+			p.Stragglers++
+			info := c.snapshotInfo()
+			logging.Warnf("handoff: session write lock busy past %s, dropping it remote=%s id=%d", timeout, c.remoteHost(), info.ID)
+			c.closeWithReason("handoff-park-timeout")
+			c.releaseSession()
+			continue
+		}
 		p.clients = append(p.clients, c)
 	}
 	return p
@@ -343,6 +358,9 @@ func (s *ServerRuntime) untrackSession(c *tcpClient) {
 	s.liveMu.Lock()
 	defer s.liveMu.Unlock()
 	delete(s.live, c)
+	if int(c.statusSlot) < len(s.statusBuckets) && s.statusBuckets[c.statusSlot] != nil {
+		delete(s.statusBuckets[c.statusSlot], c)
+	}
 }
 
 func (s *ServerRuntime) liveSessions() []*tcpClient {
@@ -363,7 +381,8 @@ func (s *ServerRuntime) liveSessions() []*tcpClient {
 // Like TCPHandler, it keeps its own frame small, since the frame stays on the
 // session's stack under the read loop.
 func (s *ServerRuntime) serveRestored(c *tcpClient) {
-	slot := s.admitRestored(c)
+	var slot string
+	offStack(func() { slot = s.admitRestored(c) })
 	defer s.endTCP(c, slot)
 	c.run()
 }
@@ -425,6 +444,7 @@ func (c *tcpClient) exportState() SessionState {
 	c.infoMu.Lock()
 	st.NattCapable = c.nattCapable
 	st.NatWakeCapable = c.natWakeCapable
+	st.HolePunchExt = c.holePunchExt
 	st.Ed3kID = append([]byte(nil), c.ed3kID...)
 	c.infoMu.Unlock()
 	st.PendingResults = c.pendingRows()
@@ -451,8 +471,8 @@ func (c *tcpClient) applyState(st SessionState) {
 	c.v6Dials, c.v6Probed = st.IPv6Dials, st.IPv6Probed
 	c.v6RefillAt = st.IPv6RefillAt
 	c.v6CallbackOptIn = st.IPv6CallbackOptIn
-	if st.IPv6Dials == 0 && c.v6ProbeRequired(len(st.Info.IPv6)) {
-		// An older build: the login dialled whenever probing was on.
+	if st.IPv6Dials == 0 && st.IPv6RefillAt == 0 && st.Info.IPv6Reachable && c.v6ProbeRequired(len(st.Info.IPv6)) {
+		// An older build: the login dialled whenever probing was on and marked it reachable.
 		c.v6Dials, c.v6Probed = 1, true
 	}
 	if len(st.Ed3kID) == 16 {
@@ -486,6 +506,7 @@ func (c *tcpClient) applyState(st SessionState) {
 	c.infoMu.Lock()
 	c.nattCapable = st.NattCapable
 	c.natWakeCapable = st.NatWakeCapable
+	c.holePunchExt = st.HolePunchExt
 	c.infoMu.Unlock()
 	// The deadline is not handed over; the new process grants a fresh one.
 	c.keepPendingResults(st.PendingResults, time.Now().Add(c.server.tcp().MoreResultsTTL))

@@ -66,14 +66,15 @@ type BotDetection struct {
 // botDetector holds the per-address query windows and the detections.
 type botDetector struct {
 	mu         sync.Mutex
+	epoch      time.Time
 	trackers   map[string]*botTracker
 	detections map[string]*BotDetection
 	lastPrune  time.Time
 	now        func() time.Time
 }
 
-// botTracker is one address's query times inside the window, oldest first, in Unix
-// nanoseconds.
+// botTracker is one address's query times inside the window, oldest first, in
+// monotonic nanoseconds since botDetector.epoch.
 type botTracker struct {
 	times []int64
 }
@@ -98,7 +99,11 @@ func (d *botDetector) record(source string, cfg BotDetectionConfig) bool {
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.pruneLocked(now)
+	if d.epoch.IsZero() {
+		d.epoch = now
+	}
+	monoNs := int64(now.Sub(d.epoch))
+	d.pruneLocked(now, monoNs)
 
 	tr := d.trackers[source]
 	if tr == nil {
@@ -108,13 +113,13 @@ func (d *botDetector) record(source string, cfg BotDetectionConfig) bool {
 		tr = &botTracker{}
 		d.trackers[source] = tr
 	}
-	tr.add(now)
+	tr.add(monoNs)
 
 	n := len(tr.times)
 	if n < botMinSamples {
 		return false
 	}
-	span := time.Duration(now.UnixNano() - tr.times[0]).Seconds()
+	span := time.Duration(monoNs - tr.times[0]).Seconds()
 	qpm := float64(n) / math.Max(span, 0.001) * 60
 	if qpm < minRate {
 		return false
@@ -136,6 +141,9 @@ func (d *botDetector) record(source string, cfg BotDetectionConfig) bool {
 	}
 
 	if existing == nil {
+		if len(d.detections) >= botMaxSources {
+			return false
+		}
 		existing = &BotDetection{Source: source, FirstSeen: now}
 		d.detections[source] = existing
 	}
@@ -168,12 +176,12 @@ func (d *botDetector) snapshot() []BotDetection {
 }
 
 // pruneLocked drops idle windows and expired detections, at most once per window.
-func (d *botDetector) pruneLocked(now time.Time) {
+func (d *botDetector) pruneLocked(now time.Time, monoNs int64) {
 	if now.Sub(d.lastPrune) < botWindow {
 		return
 	}
 	d.lastPrune = now
-	cutoff := now.Add(-botWindow).UnixNano()
+	cutoff := monoNs - int64(botWindow)
 	for source, tr := range d.trackers {
 		if n := len(tr.times); n == 0 || tr.times[n-1] < cutoff {
 			delete(d.trackers, source)
@@ -186,9 +194,9 @@ func (d *botDetector) pruneLocked(now time.Time) {
 	}
 }
 
-// add appends one query time and drops those that left the window.
-func (t *botTracker) add(now time.Time) {
-	cutoff := now.Add(-botWindow).UnixNano()
+// add appends one monotonic query time and drops those that left the window.
+func (t *botTracker) add(monoNs int64) {
+	cutoff := monoNs - int64(botWindow)
 	drop := 0
 	for drop < len(t.times) && t.times[drop] < cutoff {
 		drop++
@@ -199,7 +207,7 @@ func (t *botTracker) add(now time.Time) {
 	if drop > 0 {
 		t.times = append(t.times[:0], t.times[drop:]...)
 	}
-	t.times = append(t.times, now.UnixNano())
+	t.times = append(t.times, monoNs)
 }
 
 // intervalStddevMs is the standard deviation of the gaps between queries.

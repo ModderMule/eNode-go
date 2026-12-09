@@ -214,10 +214,9 @@ func (s *Server) httpHandler() http.Handler {
 }
 
 // handleCaps is GetCaps as plain JSON, for a client bootstrapping without a
-// protobuf stack.
+// protobuf stack. Rate limiting is applied by Server.limitRequests.
 func (s *Server) handleCaps(w http.ResponseWriter, r *http.Request) {
-	caps, _ := s.svc.GetCaps(r.Context(), &metav1.GetCapsRequest{})
-	b, err := protojson.Marshal(caps)
+	b, err := protojson.Marshal(s.svc.Caps())
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return

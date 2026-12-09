@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"enode/storage"
 )
@@ -67,9 +68,34 @@ type Packet struct {
 }
 
 // packetInitialCap is what a packet's buffer starts at. It grows with the bytes that
-// actually arrive: preallocating the declared size let each 6-byte header reserve up
-// to MaxTCPPacketSize, before login and before a single payload byte.
-const packetInitialCap = 64 << 10
+// actually arrive: 4 KiB matches readBufSize so a 6-byte header never preallocates
+// 64 KiB before a single payload byte arrives.
+const packetInitialCap = 4 << 10
+
+var zlibWriterPool = sync.Pool{
+	New: func() any {
+		return zlib.NewWriter(io.Discard)
+	},
+}
+
+var zlibReaderPool sync.Pool
+
+func compressZlib(payload []byte) ([]byte, error) {
+	var compressed bytes.Buffer
+	zw := zlibWriterPool.Get().(*zlib.Writer)
+	zw.Reset(&compressed)
+	_, werr := zw.Write(payload)
+	cerr := zw.Close()
+	zw.Reset(io.Discard)
+	zlibWriterPool.Put(zw)
+	if werr != nil {
+		return nil, werr
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return compressed.Bytes(), nil
+}
 
 func NewPacket() *Packet {
 	return &Packet{
@@ -242,23 +268,19 @@ func MaybeCompressTCPPacket(packet *Buffer, minPayloadLen int) (*Buffer, error) 
 		return packet, nil
 	}
 
-	var compressed bytes.Buffer
-	zw := zlib.NewWriter(&compressed)
-	if _, err := zw.Write(payload); err != nil {
+	compressed, err := compressZlib(payload)
+	if err != nil {
 		return nil, err
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	if compressed.Len() >= len(payload) {
+	if len(compressed) >= len(payload) {
 		return packet, nil
 	}
 
-	out := NewBuffer(6 + compressed.Len())
+	out := NewBuffer(6 + len(compressed))
 	_ = out.PutUInt8(PrZlib)
-	_ = out.PutUInt32LE(uint32(compressed.Len() + 1))
+	_ = out.PutUInt32LE(uint32(len(compressed) + 1))
 	_ = out.PutUInt8(raw[5])
-	out.PutBuffer(compressed.Bytes())
+	out.PutBuffer(compressed)
 	out.Pos(0)
 	return out, nil
 }
@@ -290,23 +312,41 @@ func UnpackTCPPacket(packet *Buffer) (*Buffer, error) {
 }
 
 func InflateZlibPayload(payload []byte) ([]byte, error) {
-	r, err := zlib.NewReader(bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
+	return InflateZlibPayloadMax(payload, MaxTCPPacketSize)
+}
+
+func InflateZlibPayloadMax(payload []byte, maxBytes int64) ([]byte, error) {
+	br := bytes.NewReader(payload)
+	var r io.ReadCloser
+	var err error
+	if pooled := zlibReaderPool.Get(); pooled != nil {
+		r = pooled.(io.ReadCloser)
+		if err = r.(zlib.Resetter).Reset(br, nil); err != nil {
+			zlibReaderPool.Put(r)
+			return nil, err
+		}
+	} else {
+		r, err = zlib.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
 	}
-	defer r.Close()
+	defer func() {
+		_ = r.Close()
+		zlibReaderPool.Put(r)
+	}()
 
 	// Read one byte past the ceiling so an oversized stream can be told apart
-	// from one that merely fills it. Limiting to exactly MaxTCPPacketSize would
+	// from one that merely fills it. Limiting to exactly maxBytes would
 	// truncate a zlib bomb into a well-formed short packet, which is then parsed
 	// as if the peer had sent it — worse than dropping the connection.
 	var out bytes.Buffer
-	n, err := io.Copy(&out, io.LimitReader(r, MaxTCPPacketSize+1))
+	n, err := io.Copy(&out, io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if n > MaxTCPPacketSize {
-		return nil, fmt.Errorf("%w: inflated>%d max=%d", ErrInflatedTooLarge, MaxTCPPacketSize, MaxTCPPacketSize)
+	if n > maxBytes {
+		return nil, fmt.Errorf("%w: inflated>%d max=%d", ErrInflatedTooLarge, maxBytes, maxBytes)
 	}
 	return out.Bytes(), nil
 }

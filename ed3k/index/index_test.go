@@ -72,7 +72,7 @@ func TestLayoutAndKinds(t *testing.T) {
 		{"signer of 31 bytes", &ed3kpb.KadRequest{Target: tgt, Kind: ed3kpb.Kind_KEYWORD, Store: &ed3kpb.Store{Signer: make([]byte, 31)}}, ed3kpb.Error_MALFORMED, false},
 		{"store without a record of the kind", &ed3kpb.KadRequest{Target: tgt, Kind: ed3kpb.Kind_KEYWORD, Store: &ed3kpb.Store{Note: &ed3kpb.Signed{}}}, ed3kpb.Error_MALFORMED, false},
 		// signer is MALFORMED only for a kind that uses it (§10.7).
-		{"kind 14, signer of 64 bytes", &ed3kpb.KadRequest{Target: tgt, Kind: 14, Store: &ed3kpb.Store{Signer: make([]byte, 64)}}, -1, false},
+		{"unknown kind 99, signer of 64 bytes", &ed3kpb.KadRequest{Target: tgt, Kind: 99, Store: &ed3kpb.Store{Signer: make([]byte, 64)}}, -1, false},
 		{"kind NONE, signer of 64 bytes", &ed3kpb.KadRequest{Target: tgt, Kind: ed3kpb.Kind_NONE, Store: &ed3kpb.Store{Signer: make([]byte, 64)}}, -1, false},
 		{"kind HEAD, signer of 64 bytes", &ed3kpb.KadRequest{Target: tgt, Kind: ed3kpb.Kind_HEAD, Store: &ed3kpb.Store{Signer: make([]byte, 64)}}, ed3kpb.Error_MALFORMED, false},
 	}

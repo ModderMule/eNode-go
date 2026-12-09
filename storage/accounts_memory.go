@@ -355,6 +355,9 @@ func (s *memoryAccounts) paymentByExternal(provider, externalID string, except u
 
 // page applies limit and offset to an already sorted slice. limit <= 0 means all.
 func page[T any](in []T, limit, offset int) []T {
+	if offset < 0 {
+		offset = 0
+	}
 	if offset >= len(in) {
 		return nil
 	}

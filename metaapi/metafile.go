@@ -344,14 +344,34 @@ func (f *Fetcher) negative(key string) *FetchError {
 	return e.err
 }
 
+// maxNegEntries hard-caps Fetcher.neg so a flood of distinct missing hashes
+// cannot grow the negative cache without bound inside negTTL.
+const maxNegEntries = 16384
+
 func (f *Fetcher) remember(key string, e *FetchError) {
 	f.negMu.Lock()
 	defer f.negMu.Unlock()
 	now := f.now()
-	if len(f.neg) > 50000 {
+	if _, exists := f.neg[key]; !exists && len(f.neg) >= maxNegEntries {
 		for k, v := range f.neg {
 			if now.After(v.expires) {
 				delete(f.neg, k)
+			}
+		}
+		if len(f.neg) >= maxNegEntries {
+			// Evict oldest ~25% of entries to amortize eviction cost.
+			type item struct {
+				key     string
+				expires time.Time
+			}
+			all := make([]item, 0, len(f.neg))
+			for k, v := range f.neg {
+				all = append(all, item{key: k, expires: v.expires})
+			}
+			slices.SortFunc(all, func(a, b item) int { return a.expires.Compare(b.expires) })
+			drop := max(1, len(all)/4)
+			for _, it := range all[:drop] {
+				delete(f.neg, it.key)
 			}
 		}
 	}

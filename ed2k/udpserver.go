@@ -1,6 +1,7 @@
 package ed2k
 
 import (
+	"errors"
 	"net"
 	"runtime"
 	"strconv"
@@ -165,7 +166,15 @@ func RunUDPServer(cfg UDPServerConfig, handler func([]byte, *net.UDPAddr, UDPRep
 				if cfg.Gate.interrupted(err) {
 					continue
 				}
-				return
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
+				logging.Warnf("udp %s read error (retrying): %v", conn.LocalAddr(), err)
+				time.Sleep(10 * time.Millisecond)
+				continue
 			}
 			var dst net.IP
 			if oobn > 0 {

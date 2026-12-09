@@ -23,6 +23,9 @@ import (
 	"enode/logging"
 )
 
+// maxHelloFrame bounds stream 0's wire frame body before Hello is accepted.
+const maxHelloFrame = 4096
+
 // session is one accepted connection.
 type session struct {
 	n      *Node
@@ -41,8 +44,11 @@ type session struct {
 	helloOnce sync.Once
 	hello     chan struct{} // closed once the peer's Hello is read
 	peerMu    sync.Mutex
-	peer      *ed3kpb.Hello
+	peerED2K  bool
+	peerOpen  bool
 
+	exchWG        sync.WaitGroup
+	closed        atomic.Bool
 	storedSources atomic.Bool
 }
 
@@ -108,8 +114,15 @@ func (s *session) serve() {
 		if err != nil {
 			break
 		}
+		s.exchWG.Add(1)
 		go s.exchange(st)
 	}
+	s.closed.Store(true)
+	s.exchWG.Wait()
+	// Wait for QUIC's run loop to finish sending CONNECTION_CLOSE (ctxCancel runs
+	// after handleCloseError) before releasing the validated obfs address and
+	// zeroing its anti-amplification credit.
+	<-ctx.Done()
 	s.untrack()
 	s.n.relay.release(s)
 	if s.storedSources.Load() {
@@ -121,32 +134,51 @@ func (s *session) serve() {
 	}
 }
 
-// peerHello returns the peer's Hello, or nil before it arrived.
-func (s *session) peerHello() *ed3kpb.Hello {
+// peerFlags returns the capabilities captured from the peer's Hello.
+func (s *session) peerFlags() (ed2k, open bool) {
 	s.peerMu.Lock()
 	defer s.peerMu.Unlock()
-	return s.peer
+	return s.peerED2K, s.peerOpen
 }
 
 // exchange reads one request and answers it (§5.2).
 func (s *session) exchange(st *quic.Stream) {
+	defer s.exchWG.Done()
+	defer st.CancelRead(0)
 	defer st.Close()
 	s.n.exchanges.Add(1)
+
+	isHelloStream := st.StreamID() == 0
+	if !isHelloStream {
+		// Wait for Hello before reading any frame bytes so an unauthenticated peer
+		// cannot pin buffers across 64 concurrent streams before completing stream 0.
+		select {
+		case <-s.hello:
+		case <-s.c.Context().Done():
+			return
+		}
+	}
+
+	br := wire.NewReader(st)
+	defer wire.PutReader(br)
 	st.SetReadDeadline(time.Now().Add(requestTimeout))
-	f, err := wire.ReadFrame(wire.NewReader(st))
+	var (
+		f   wire.Frame
+		err error
+	)
+	if isHelloStream {
+		f, err = wire.ReadFrameMax(br, maxHelloFrame)
+	} else {
+		f, err = wire.ReadFrame(br)
+	}
 	if err != nil {
 		s.readFailed(st, err)
 		return
 	}
 	st.SetReadDeadline(time.Time{})
 
-	if st.StreamID() == 0 {
+	if isHelloStream {
 		s.onHello(st, f)
-		return
-	}
-	select {
-	case <-s.hello:
-	case <-s.c.Context().Done():
 		return
 	}
 	switch f.Type {
@@ -178,7 +210,8 @@ func (s *session) onHello(st *quic.Stream, f wire.Frame) {
 		h.Nat = 0
 	}
 	s.peerMu.Lock()
-	s.peer = &h
+	s.peerED2K = h.GetCaps()&CapED2K != 0
+	s.peerOpen = h.GetNat() == 1
 	s.peerMu.Unlock()
 	if err := wire.WriteFrame(st, wire.TypeHello, s.n.helloFor(s.remoteAddr())); err != nil {
 		return
@@ -192,9 +225,9 @@ func (s *session) onKad(st *quic.Stream, body []byte) {
 		s.answerError(st, ed3kpb.Error_MALFORMED)
 		return
 	}
-	h := s.peerHello()
+	ed2kCap, openCap := s.peerFlags()
 	p := index.Peer{ID: s.id, Key: s.key, Remote: s.remoteAddr(), Conn: s.connID,
-		ED2K: h.GetCaps()&CapED2K != 0, Open: h.GetNat() == 1}
+		ED2K: ed2kCap, Open: openCap}
 	ctx, cancel := context.WithTimeout(s.c.Context(), 20*time.Second)
 	defer cancel()
 	ans, e, err := s.n.idx.Handle(ctx, &req, p)

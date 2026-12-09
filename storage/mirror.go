@@ -1,8 +1,40 @@
 package storage
 
 import (
+	"encoding/binary"
 	"slices"
 	"sync"
+)
+
+// mirrorKey is a pointer-free [24]byte key (16-byte hash + 8-byte big-endian size).
+type mirrorKey [fileMapKeyLen]byte
+
+func makeMirrorKey(hash []byte, size uint64) mirrorKey {
+	var k mirrorKey
+	copy(k[:hashLen], hash)
+	binary.BigEndian.PutUint64(k[hashLen:], size)
+	return k
+}
+
+// mirrorRec is a compact mirrored file record: ~80 bytes instead of a full File +
+// slice header per origin reference. Media tags are allocated only when present,
+// and the first origin reference is stored inline so single-origin files allocate
+// zero ref slices.
+type mirrorRec struct {
+	hash      [hashLen]byte
+	size      uint64
+	name      string
+	sources   uint32
+	completed uint32
+	media     *memMedia
+	first     mirrorRef
+	typ       uint8
+	flags     uint8
+}
+
+const (
+	mirrorLive uint8 = 1 << iota
+	mirrorMore       // additional origin refs live in Mirror.moreRefs[id]
 )
 
 // Mirror is a searchable in-memory copy of files that other servers reported:
@@ -21,14 +53,14 @@ type Mirror struct {
 	mu       sync.RWMutex
 	maxFiles int
 
-	files map[string]uint32
+	files map[mirrorKey]uint32
 	// byHash lists the ids of each hash's files, one per size, for hash searches.
-	byHash map[[hashLen]byte][]uint32
-	recs   fileSlab
-	refs   [][]mirrorRef
-	names  nameIndex
-	free   []uint32
-	count  int
+	byHash   map[[hashLen]byte][]uint32
+	recs     slab[mirrorRec]
+	moreRefs map[uint32][]mirrorRef
+	names    nameIndex
+	free     []uint32
+	count    int
 }
 
 // mirrorRef is one origin's claim on a file.
@@ -41,7 +73,13 @@ type mirrorRef struct {
 
 // NewMirror returns a mirror that holds at most maxFiles files.
 func NewMirror(maxFiles int) *Mirror {
-	return &Mirror{maxFiles: maxFiles, files: map[string]uint32{}, byHash: map[[hashLen]byte][]uint32{}, names: newNameIndex()}
+	return &Mirror{
+		maxFiles: maxFiles,
+		files:    map[mirrorKey]uint32{},
+		byHash:   map[[hashLen]byte][]uint32{},
+		moreRefs: map[uint32][]mirrorRef{},
+		names:    newNameIndex(),
+	}
 }
 
 // Put records that origin reported files during walk. It returns how many were
@@ -49,7 +87,7 @@ func NewMirror(maxFiles int) *Mirror {
 // holds is always updated.
 //
 // Only what describes a file is kept. Whatever the caller left in SourceID,
-// SourcePort or Meta is dropped.
+// SourcePort or Meta is dropped, and fields are normalized identically to local offers.
 func (m *Mirror) Put(origin, walk uint32, files []File) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -58,9 +96,13 @@ func (m *Mirror) Put(origin, walk uint32, files []File) int {
 		if len(f.Hash) != hashLen || f.Name == "" {
 			continue
 		}
+		f = NormalizeFile(f)
+		if f.Type == "" {
+			f.Type = GetFileType(f.Name)
+		}
 		f.SourceID, f.SourcePort, f.Meta = 0, 0, nil
 		ref := mirrorRef{origin: origin, walk: walk, sources: f.Sources, completed: f.Completed}
-		key := fileMapKey(f.Hash, f.Size)
+		key := makeMirrorKey(f.Hash, f.Size)
 		id, ok := m.files[key]
 		if !ok {
 			if m.count >= m.maxFiles {
@@ -71,21 +113,21 @@ func (m *Mirror) Put(origin, walk uint32, files []File) int {
 			hk := hashArray(f.Hash)
 			m.byHash[hk] = append(m.byHash[hk], id)
 			m.count++
-			f.Hash = append([]byte(nil), f.Hash...)
-			*m.recs.at(id) = f
-			m.names.indexName(id, f.Name)
-			m.refs[id] = append(m.refs[id][:0], ref)
+			rec := m.recs.at(id)
+			setMirrorRecLocked(rec, f)
+			rec.first = ref
+			rec.sources = ref.sources
+			rec.completed = ref.completed
+			m.names.indexName(id, rec.name)
 			taken++
 			continue
 		}
-		m.setRefLocked(id, ref)
 		rec := m.recs.at(id)
-		if rec.Name != f.Name {
-			m.names.renameFile(id, rec.Name, f.Name)
+		if rec.name != f.Name {
+			m.names.renameFile(id, rec.name, f.Name)
 		}
-		hash := rec.Hash
-		*rec = f
-		rec.Hash = hash
+		setMirrorRecLocked(rec, f)
+		m.setRefLocked(id, ref)
 		m.countLocked(id)
 		taken++
 	}
@@ -115,8 +157,13 @@ func (m *Mirror) Search(expr *SearchExpr, limit int) []File {
 	defer m.mu.RUnlock()
 	var out []File
 	match := func(id uint32) bool {
-		f := *m.recs.at(id)
-		if f.Hash != nil && MatchSearchExpr(expr, f) {
+		rec := m.recs.at(id)
+		if rec.flags&mirrorLive == 0 {
+			return false
+		}
+		f := rec.file(false)
+		if MatchSearchExpr(expr, f) {
+			f.Hash = append([]byte(nil), rec.hash[:]...)
 			out = append(out, f)
 		}
 		return len(out) >= limit
@@ -150,11 +197,22 @@ func (m *Mirror) OriginFiles(origin uint32) int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n := 0
-	for id := range m.recs.len() {
-		for _, r := range m.refs[id] {
-			if r.origin == origin {
-				n++
-				break
+	for i := range m.recs.len() {
+		id := uint32(i)
+		rec := m.recs.at(id)
+		if rec.flags&mirrorLive == 0 {
+			continue
+		}
+		if rec.first.origin == origin {
+			n++
+			continue
+		}
+		if rec.flags&mirrorMore != 0 {
+			for _, r := range m.moreRefs[id] {
+				if r.origin == origin {
+					n++
+					break
+				}
 			}
 		}
 	}
@@ -168,28 +226,41 @@ func (m *Mirror) allocLocked() uint32 {
 		m.free = m.free[:n-1]
 		return id
 	}
-	m.refs = append(m.refs, nil)
-	return m.recs.push(File{})
+	return m.recs.push(mirrorRec{})
 }
 
 // setRefLocked renews origin's reference to file id, or adds it.
 func (m *Mirror) setRefLocked(id uint32, ref mirrorRef) {
-	for i, r := range m.refs[id] {
-		if r.origin == ref.origin {
-			m.refs[id][i] = ref
-			return
-		}
+	rec := m.recs.at(id)
+	if rec.first.origin == ref.origin {
+		rec.first = ref
+		return
 	}
-	m.refs[id] = append(m.refs[id], ref)
+	if rec.flags&mirrorMore != 0 {
+		more := m.moreRefs[id]
+		for i, r := range more {
+			if r.origin == ref.origin {
+				more[i] = ref
+				return
+			}
+		}
+		m.moreRefs[id] = append(more, ref)
+		return
+	}
+	m.moreRefs[id] = []mirrorRef{ref}
+	rec.flags |= mirrorMore
 }
 
 // countLocked sets file id's counts to the largest its references give.
 func (m *Mirror) countLocked(id uint32) {
 	rec := m.recs.at(id)
-	rec.Sources, rec.Completed = 0, 0
-	for _, r := range m.refs[id] {
-		rec.Sources = max(rec.Sources, r.sources)
-		rec.Completed = max(rec.Completed, r.completed)
+	rec.sources, rec.completed = rec.first.sources, rec.first.completed
+	if rec.flags&mirrorMore == 0 {
+		return
+	}
+	for _, r := range m.moreRefs[id] {
+		rec.sources = max(rec.sources, r.sources)
+		rec.completed = max(rec.completed, r.completed)
 	}
 }
 
@@ -201,30 +272,52 @@ func (m *Mirror) dropRefs(gone func(mirrorRef) bool) int {
 	for i := range m.recs.len() {
 		id := uint32(i)
 		rec := m.recs.at(id)
-		if rec.Hash == nil {
+		if rec.flags&mirrorLive == 0 {
 			continue
 		}
-		kept := m.refs[id][:0]
-		for _, r := range m.refs[id] {
-			if !gone(r) {
-				kept = append(kept, r)
+		firstGone := gone(rec.first)
+		changed := firstGone
+		var more []mirrorRef
+		if rec.flags&mirrorMore != 0 {
+			raw := m.moreRefs[id]
+			kept := raw[:0]
+			for _, r := range raw {
+				if gone(r) {
+					changed = true
+				} else {
+					kept = append(kept, r)
+				}
+			}
+			more = kept
+		}
+		if !changed {
+			continue
+		}
+		if firstGone {
+			if len(more) == 0 {
+				delete(m.files, makeMirrorKey(rec.hash[:], rec.size))
+				m.unlinkHashLocked(rec.hash, id)
+				m.names.removeFile(rec.name)
+				if rec.flags&mirrorMore != 0 {
+					delete(m.moreRefs, id)
+				}
+				*rec = mirrorRec{}
+				m.count--
+				dead = append(dead, id)
+				continue
+			}
+			rec.first = more[0]
+			more = slices.Delete(more, 0, 1)
+		}
+		if rec.flags&mirrorMore != 0 {
+			if len(more) == 0 {
+				delete(m.moreRefs, id)
+				rec.flags &^= mirrorMore
+			} else {
+				m.moreRefs[id] = more
 			}
 		}
-		if len(kept) == len(m.refs[id]) {
-			continue
-		}
-		m.refs[id] = kept
-		if len(kept) > 0 {
-			m.countLocked(id)
-			continue
-		}
-		delete(m.files, fileMapKey(rec.Hash, rec.Size))
-		m.unlinkHashLocked(rec.Hash, id)
-		m.names.removeFile(rec.Name)
-		*rec = File{}
-		m.refs[id] = nil
-		m.count--
-		dead = append(dead, id)
+		m.countLocked(id)
 	}
 	if len(dead) == 0 {
 		return 0
@@ -240,21 +333,40 @@ func (m *Mirror) dropRefs(gone func(mirrorRef) bool) int {
 		return ok
 	})
 	m.free = append(m.free, dead...)
-	if m.names.needsRebuild() {
-		m.reindexLocked()
+	if m.names.needsRebuild() || (len(m.free) > 1024 && len(m.free) > m.recs.len()/4) {
+		m.compactLocked()
 	}
 	return len(dead)
 }
 
-// reindexLocked rebuilds the name index from the names the files hold now, which
-// drops the entries renames left behind.
-func (m *Mirror) reindexLocked() {
-	m.names = newNameIndex()
+// compactLocked densely renumbers live mirror records and rebuilds maps & nameIndex.
+func (m *Mirror) compactLocked() {
+	var recs slab[mirrorRec]
+	files := make(map[mirrorKey]uint32, m.count)
+	byHash := make(map[[hashLen]byte][]uint32, len(m.byHash))
+	moreRefs := make(map[uint32][]mirrorRef, len(m.moreRefs))
+	names := newNameIndex()
+
 	for i := range m.recs.len() {
-		if f := m.recs.at(uint32(i)); f.Hash != nil {
-			m.names.indexName(uint32(i), f.Name)
+		oldID := uint32(i)
+		rec := m.recs.at(oldID)
+		if rec.flags&mirrorLive == 0 {
+			continue
 		}
+		newID := recs.push(*rec)
+		files[makeMirrorKey(rec.hash[:], rec.size)] = newID
+		byHash[rec.hash] = append(byHash[rec.hash], newID)
+		if rec.flags&mirrorMore != 0 {
+			moreRefs[newID] = m.moreRefs[oldID]
+		}
+		names.indexName(newID, rec.name)
 	}
+	m.recs = recs
+	m.files = files
+	m.byHash = byHash
+	m.moreRefs = moreRefs
+	m.names = names
+	m.free = nil
 }
 
 // hashIDsLocked lists the ids of the files of hash, of size or of any size when size
@@ -262,7 +374,7 @@ func (m *Mirror) reindexLocked() {
 func (m *Mirror) hashIDsLocked(hash []byte, size uint64) []uint32 {
 	var ids []uint32
 	for _, id := range m.byHash[hashArray(hash)] {
-		if size == 0 || m.recs.at(id).Size == size {
+		if size == 0 || m.recs.at(id).size == size {
 			ids = append(ids, id)
 		}
 	}
@@ -270,12 +382,61 @@ func (m *Mirror) hashIDsLocked(hash []byte, size uint64) []uint32 {
 }
 
 // unlinkHashLocked removes id from the files listed under hash.
-func (m *Mirror) unlinkHashLocked(hash []byte, id uint32) {
-	hk := hashArray(hash)
+func (m *Mirror) unlinkHashLocked(hk [hashLen]byte, id uint32) {
 	ids := slices.DeleteFunc(m.byHash[hk], func(x uint32) bool { return x == id })
 	if len(ids) == 0 {
 		delete(m.byHash, hk)
 		return
 	}
 	m.byHash[hk] = ids
+}
+
+func setMirrorRecLocked(rec *mirrorRec, file File) {
+	rec.name = file.Name
+	rec.size = file.Size
+	rec.hash = hashArray(file.Hash)
+	rec.flags |= mirrorLive
+	rec.typ = memTypeOther
+	for i, typ := range memFileTypes {
+		if typ == file.Type {
+			rec.typ = uint8(i)
+			break
+		}
+	}
+	md := memMedia{
+		title: file.Title, artist: file.Artist, album: file.Album, codec: file.Codec,
+		runtime: file.Runtime, bitrate: file.Bitrate,
+	}
+	if rec.typ == memTypeOther {
+		md.typ = file.Type
+	}
+	if md == (memMedia{}) {
+		rec.media = nil
+		return
+	}
+	rec.media = &md
+}
+
+func (rec *mirrorRec) file(own bool) File {
+	f := File{
+		Hash:      rec.hash[:],
+		Name:      rec.name,
+		Size:      rec.size,
+		Sources:   rec.sources,
+		Completed: rec.completed,
+	}
+	if own {
+		f.Hash = append([]byte(nil), rec.hash[:]...)
+	}
+	if rec.typ != memTypeOther {
+		f.Type = memFileTypes[rec.typ]
+	}
+	if md := rec.media; md != nil {
+		f.Title, f.Artist, f.Album, f.Codec = md.title, md.artist, md.album, md.codec
+		f.Runtime, f.Bitrate = md.runtime, md.bitrate
+		if rec.typ == memTypeOther {
+			f.Type = md.typ
+		}
+	}
+	return f
 }

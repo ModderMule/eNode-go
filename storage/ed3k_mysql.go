@@ -304,6 +304,12 @@ func (m *MySQLEngine) SearchEd3kSources(ctx context.Context, target [16]byte, of
 	if err := m.ensureDB(); err != nil {
 		return nil, false, err
 	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		return nil, false, nil
+	}
 	rows, err := m.queryContext(ctx, `SELECT node_id, peer, host, site, ep4, ed2k_cap, lifetime_end, kept_by
 		FROM ed3k_sources WHERE target=? AND expires>? ORDER BY page_key LIMIT ? OFFSET ?`,
 		target[:], now.UnixMilli(), limit+1, offset)
@@ -342,6 +348,12 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 	var p Ed3kKeywordPage
 	if err := m.ensureDB(); err != nil {
 		return p, err
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		return p, nil
 	}
 	var fullAt int64
 	switch err := m.queryRowContext(ctx, `SELECT files, full_at FROM ed3k_targets WHERE kind=? AND target=?`,
@@ -390,6 +402,12 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 func (m *MySQLEngine) SearchEd3kNotes(ctx context.Context, target [16]byte, offset, limit int, now time.Time) ([]Ed3kNote, bool, error) {
 	if err := m.ensureDB(); err != nil {
 		return nil, false, err
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		return nil, false, nil
 	}
 	rows, err := m.queryContext(ctx, `SELECT pubkey, signed, host, site, expires FROM ed3k_notes
 		WHERE target=? AND expires>? ORDER BY page_key LIMIT ? OFFSET ?`, target[:], now.UnixMilli(), limit+1, offset)
@@ -676,6 +694,10 @@ func (m *MySQLEngine) ed3kRekey(ctx context.Context, table, cols string, key fun
 			}
 			batch = append(batch, upd{last, key(vals)})
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		rows.Close()
 		if len(batch) == 0 {
 			return nil
@@ -691,52 +713,50 @@ func (m *MySQLEngine) ed3kRekey(ctx context.Context, table, cols string, key fun
 	}
 }
 
-// ed3kExpireKeywords deletes one batch of expired keyword records and lowers the
-// file count of each target whose file lost its last record.
+// ed3kExpireKeywords deletes one batch of expired keyword records and recomputes
+// the exact file count of each affected target under its lock so concurrent stores
+// or multi-instance sweeps cannot drift ed3k_targets.files.
 func (m *MySQLEngine) ed3kExpireKeywords(ctx context.Context, nowMs int64) (int, error) {
-	rows, err := m.queryContext(ctx, `SELECT id, target, root FROM ed3k_keywords WHERE expires<=? LIMIT ?`, nowMs, ed3kExpireBatch)
+	rows, err := m.queryContext(ctx, `SELECT id, target FROM ed3k_keywords WHERE expires<=? LIMIT ?`, nowMs, ed3kExpireBatch)
 	if err != nil {
 		return 0, err
 	}
-	type file struct{ target, root string }
 	var ids []any
-	files := map[file]bool{}
+	targets := map[string]struct{}{}
 	for rows.Next() {
 		var id uint64
-		var target, root []byte
-		if err := rows.Scan(&id, &target, &root); err != nil {
+		var target []byte
+		if err := rows.Scan(&id, &target); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		ids = append(ids, id)
-		files[file{string(target), string(root)}] = true
+		targets[string(target)] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
 	}
 	rows.Close()
 	if len(ids) == 0 {
-		return 0, rows.Err()
+		return 0, nil
 	}
 	if _, err := m.execContext(ctx, `DELETE FROM ed3k_keywords WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...); err != nil {
 		return 0, err
 	}
-	for f := range files {
-		err := m.ed3kTx(ctx, "ed3k expire keyword file", func(ctx context.Context, tx *sql.Tx) error {
+	for t := range targets {
+		tb := []byte(t)
+		err := m.ed3kTx(ctx, "ed3k expire keyword target", func(ctx context.Context, tx *sql.Tx) error {
 			var tid uint64
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM ed3k_targets WHERE kind=? AND target=? FOR UPDATE`,
-				Ed3kKindKeyword, []byte(f.target)).Scan(&tid); err != nil {
+				Ed3kKindKeyword, tb).Scan(&tid); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return nil
 				}
 				return err
 			}
-			var left int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM ed3k_keywords WHERE target=? AND root=?`,
-				[]byte(f.target), []byte(f.root)).Scan(&left); err != nil {
-				return err
-			}
-			if left > 0 {
-				return nil
-			}
-			_, err := tx.ExecContext(ctx, `UPDATE ed3k_targets SET files=GREATEST(files,1)-1 WHERE id=?`, tid)
+			_, err := tx.ExecContext(ctx, `UPDATE ed3k_targets SET files=(SELECT COUNT(DISTINCT root) FROM ed3k_keywords WHERE target=?) WHERE id=?`,
+				tb, tid)
 			return err
 		})
 		if err != nil {

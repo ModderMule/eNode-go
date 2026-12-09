@@ -2,6 +2,7 @@ package ed2k
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -187,6 +188,13 @@ const parkedRetryRounds = 8
 // Anyone can send a crypt-ping, so the map must not grow with the traffic.
 const maxInboundChallenges = 1024
 
+// maxClientIPs and clientIPSweepCooldown bound GossipHandler.NoteClient so heavy
+// TCP accept traffic never triggers an O(N) global-lock scan on every accept.
+const (
+	maxClientIPs          = 65536
+	clientIPSweepCooldown = 30 * time.Second
+)
+
 // GossipHandler owns the peer table and every decision about what enters it.
 type GossipHandler struct {
 	mu    sync.RWMutex
@@ -196,7 +204,8 @@ type GossipHandler struct {
 	// clientIPs tracks addresses that are, or recently were, connected clients. A
 	// client is not a server: admitting one would publish an address that answers no
 	// server protocol, and it is the standard way a peer list gets poisoned.
-	clientIPs map[string]time.Time
+	clientIPs       map[string]time.Time
+	lastClientSweep time.Time
 
 	// localIPs are our own bind addresses, so a peer echoing our address back is
 	// recognised as us even when it is not the configured advertised IP. Re-ingesting
@@ -283,15 +292,28 @@ func (g *GossipHandler) NoteClient(ip net.IP) {
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if _, exists := g.clientIPs[key]; !exists && len(g.clientIPs) >= maxClientIPs {
+		if now.Sub(g.lastClientSweep) >= clientIPSweepCooldown {
+			g.sweepClientIPsLocked(now)
+		}
+		if len(g.clientIPs) >= maxClientIPs {
+			return
+		}
+	}
 	g.clientIPs[key] = now
-	// Opportunistic expiry, so the map cannot grow without bound on a busy server. Only
-	// swept when it is large enough for the scan to be worth it.
-	if len(g.clientIPs) > 4096 {
-		cutoff := now.Add(-recentClientWindow)
-		for k, seen := range g.clientIPs {
-			if seen.Before(cutoff) {
-				delete(g.clientIPs, k)
-			}
+	// Opportunistic expiry with a cooldown so >4096 active clients never turn
+	// every TCP accept into a full O(N) scan under g.mu.
+	if len(g.clientIPs) > 4096 && now.Sub(g.lastClientSweep) >= clientIPSweepCooldown {
+		g.sweepClientIPsLocked(now)
+	}
+}
+
+func (g *GossipHandler) sweepClientIPsLocked(now time.Time) {
+	g.lastClientSweep = now
+	cutoff := now.Add(-recentClientWindow)
+	for k, seen := range g.clientIPs {
+		if seen.Before(cutoff) {
+			delete(g.clientIPs, k)
 		}
 	}
 }
@@ -462,10 +484,13 @@ func (g *GossipHandler) NoteRegistration(from net.IP, announcedPort uint16, obfu
 	}
 	p.LastSeen = time.Now()
 	p.Failures = 0
-	if obfuscated {
-		// Holding a ServerKey we derived for this peer's IP is the proof. Reaching us
-		// obfuscated at all means it does.
-		g.promoteLocked(p, peerVerified)
+	// Do NOT promote directly to peerVerified on inbound 0xA0 alone: any host can
+	// obtain our per-IP ServerKey in one unauthenticated crypt-ping, so an inbound
+	// obfuscated 0xA0 only proves reachability to us, not that the sender runs an
+	// eD2K server on announcedPort. Promotion to peerKeyed/peerDescribed requires
+	// our outbound challenge-response probes (0x97 + 0xA3).
+	if obfuscated && p.State >= advertisableState {
+		p.LastVerified = time.Now()
 	}
 }
 
@@ -555,11 +580,11 @@ func (g *GossipHandler) NoteServerSearch(from net.IP, advert ServerSearchAdvert)
 	if g == nil || from == nil {
 		return
 	}
-	if !validServerSearchAdvert(advert) {
-		advert = ServerSearchAdvert{}
-	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if !validServerSearchAdvertWith(advert, g.cfg.AllowPrivatePeers) {
+		advert = ServerSearchAdvert{}
+	}
 	p := g.findByIPLocked(from)
 	if p == nil || p.ServerSearch == advert {
 		return
@@ -1032,9 +1057,12 @@ func hasControlChars(s string) bool {
 // maxServerSearchURL bounds an advertised search URL.
 const maxServerSearchURL = 255
 
-// validServerSearchAdvert reports whether an advert is usable: an http(s) URL with a
-// host and nothing but a path after it, and a fingerprint of the expected form or none.
+// validServerSearchAdvert reports whether an advert is usable for public peers.
 func validServerSearchAdvert(a ServerSearchAdvert) bool {
+	return validServerSearchAdvertWith(a, false)
+}
+
+func validServerSearchAdvertWith(a ServerSearchAdvert, allowPrivate bool) bool {
 	if a.URL == "" || len(a.URL) > maxServerSearchURL || len(a.Fingerprint) > 64 {
 		return false
 	}
@@ -1043,5 +1071,26 @@ func validServerSearchAdvert(a ServerSearchAdvert) bool {
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
+	if !allowPrivate {
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+			strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+			return false
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ip = ip.Unmap()
+			if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+				ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+				isCGNATAddr(ip) {
+				return false
+			}
+		}
+	}
 	return a.Fingerprint == "" || strings.HasPrefix(a.Fingerprint, "sha256/")
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isCGNATAddr(ip netip.Addr) bool {
+	return ip.Is4() && cgnatPrefix.Contains(ip)
 }

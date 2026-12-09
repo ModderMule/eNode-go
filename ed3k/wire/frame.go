@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"google.golang.org/protobuf/proto"
 )
@@ -44,10 +45,21 @@ type Frame struct {
 	Body []byte
 }
 
-// ReadFrame reads one frame. ErrHeader closes the connection; ErrShort and the
-// errors of Decompress are answered Error{MALFORMED} (ErrNeedDict
-// Error{UNSUPPORTED}).
+// ReadFrame reads one frame up to MaxBody bytes. ErrHeader closes the
+// connection; ErrShort and the errors of Decompress are answered Error{MALFORMED}
+// (ErrNeedDict Error{UNSUPPORTED}).
 func ReadFrame(r io.ByteReader) (Frame, error) {
+	return ReadFrameMax(r, MaxBody)
+}
+
+// ReadFrameMax reads one frame whose wire body is at most maxBody bytes
+// (clamped to MaxBody). The body buffer grows incrementally as bytes arrive
+// instead of pre-allocating the full declared length up front, preventing a
+// 4-byte header from pinning 1 MiB of heap.
+func ReadFrameMax(r io.ByteReader, maxBody int) (Frame, error) {
+	if maxBody <= 0 || maxBody > MaxBody {
+		maxBody = MaxBody
+	}
 	first, err := r.ReadByte()
 	if err != nil {
 		if errors.Is(err, io.EOF) {
@@ -63,32 +75,79 @@ func ReadFrame(r io.ByteReader) (Frame, error) {
 	if err != nil {
 		return Frame{}, headerErr(err)
 	}
-	if n > MaxBody {
+	if n > uint64(maxBody) {
 		return Frame{}, ErrHeader
 	}
-	body := make([]byte, n)
+	compressed := tag&1 == 1
+	prefix := 0
+	if compressed {
+		prefix = len(zstdMagic)
+	}
+	wantTotal := int(n)
+	initCap := prefix + min(wantTotal, 4096)
+	buf := make([]byte, prefix, initCap)
 	if rr, ok := r.(io.Reader); ok {
-		if _, err := io.ReadFull(rr, body); err != nil {
-			return Frame{}, shortErr(err)
-		}
-	} else {
-		for i := range body {
-			if body[i], err = r.ReadByte(); err != nil {
-				return Frame{}, shortErr(err)
+		rem := wantTotal
+		for rem > 0 {
+			if len(buf) == cap(buf) {
+				nextCap := max(cap(buf)*2, prefix+4096)
+				if nextCap > prefix+wantTotal {
+					nextCap = prefix + wantTotal
+				}
+				grown := make([]byte, len(buf), nextCap)
+				copy(grown, buf)
+				buf = grown
+			}
+			chunk := min(rem, cap(buf)-len(buf))
+			got, rerr := rr.Read(buf[len(buf) : len(buf)+chunk])
+			buf = buf[:len(buf)+got]
+			rem -= got
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) && rem == 0 {
+					break
+				}
+				return Frame{}, shortErr(rerr)
 			}
 		}
+	} else {
+		for range wantTotal {
+			b, rerr := r.ReadByte()
+			if rerr != nil {
+				return Frame{}, shortErr(rerr)
+			}
+			buf = append(buf, b)
+		}
 	}
-	f := Frame{Type: tag >> 1, Body: body}
-	if tag&1 == 1 {
-		if f.Body, err = Decompress(body); err != nil {
+	f := Frame{Type: tag >> 1}
+	if compressed {
+		copy(buf[:len(zstdMagic)], zstdMagic)
+		if f.Body, err = decompressFramed(buf); err != nil {
 			return f, err
 		}
+	} else {
+		f.Body = buf
 	}
 	return f, nil
 }
 
-// NewReader wraps a stream for ReadFrame.
-func NewReader(r io.Reader) *bufio.Reader { return bufio.NewReaderSize(r, 4096) }
+var readerPool = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, 4096) }}
+
+// NewReader wraps a stream for ReadFrame using a pooled bufio.Reader. Callers
+// should return it with PutReader when done.
+func NewReader(r io.Reader) *bufio.Reader {
+	br := readerPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+// PutReader returns a bufio.Reader obtained from NewReader to the pool.
+func PutReader(br *bufio.Reader) {
+	if br == nil {
+		return
+	}
+	br.Reset(nil)
+	readerPool.Put(br)
+}
 
 // AppendFrame encodes msg as a frame of typ, compressed when that pays.
 func AppendFrame(dst []byte, typ uint64, msg proto.Message) ([]byte, error) {

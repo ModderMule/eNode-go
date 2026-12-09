@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"reflect"
 	"strings"
 
@@ -86,10 +87,40 @@ func redactValue(v reflect.Value, path string) (*yaml.Node, error) {
 		return seq, nil
 	}
 	node := &yaml.Node{}
+	if v.Kind() == reflect.String {
+		if scrubbed, ok := scrubURLCredentials(v.String()); ok {
+			if err := node.Encode(scrubbed); err != nil {
+				return nil, err
+			}
+			return node, nil
+		}
+	}
 	if err := node.Encode(v.Interface()); err != nil {
 		return nil, err
 	}
 	return node, nil
+}
+
+// scrubURLCredentials replaces any embedded user:pass@ in a URL string with
+// RedactedMark so crawler/filter/peer URLs never leak basic-auth credentials.
+func scrubURLCredentials(raw string) (string, bool) {
+	if !strings.Contains(raw, "://") || !strings.Contains(raw, "@") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return "", false
+	}
+	sep := strings.Index(raw, "://")
+	if sep < 0 {
+		return "", false
+	}
+	rest := raw[sep+3:]
+	at := strings.IndexByte(rest, '@')
+	if at < 0 {
+		return "", false
+	}
+	return raw[:sep+3] + RedactedMark + rest[at:], true
 }
 
 func redactStruct(v reflect.Value, path string) (*yaml.Node, error) {

@@ -253,7 +253,7 @@ func BuildObfPingRequest() (packet []byte, challenge uint32, err error) {
 	if _, err := rand.Read(buf[:]); err != nil {
 		return nil, 0, fmt.Errorf("gossip ping entropy: %w", err)
 	}
-	for IsProtocol(buf[0]) {
+	for IsProtocol(buf[0]) || buf[0] == PrNat {
 		// Redraw only the offending byte; the rest of the challenge stays random.
 		var b [1]byte
 		if _, err := rand.Read(b[:]); err != nil {
@@ -270,7 +270,7 @@ func BuildObfPingRequest() (packet []byte, challenge uint32, err error) {
 	challenge = uint32FromV4(packet[:4])
 	if challenge == 0 {
 		packet[0] |= 0x01
-		if IsProtocol(packet[0]) {
+		if IsProtocol(packet[0]) || packet[0] == PrNat {
 			packet[0] ^= 0x80
 		}
 		challenge = uint32FromV4(packet[:4])

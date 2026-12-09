@@ -54,10 +54,8 @@ func TestParseIPFilterLineForms(t *testing.T) {
 			wantDesc: "One host", wantParsed: true,
 		},
 		{
-			name:   "prefix 0 is everything",
-			line:   "0.0.0.0/0 , 0 , All",
-			wantLo: "0.0.0.0", wantHi: "255.255.255.255", wantLevel: 0,
-			wantDesc: "All", wantParsed: true,
+			name: "prefix 0 rejected to avoid accidental block-all",
+			line: "0.0.0.0/0 , 0 , All",
 		},
 		{
 			name:   "bare single address defaults to level 0",
@@ -212,12 +210,12 @@ func TestIPFilterMergeDoesNotWrapAtBroadcast(t *testing.T) {
 // TestIPFilterIPv6IsOutOfScope documents that ipfilter.dat is an IPv4 format. A v6
 // peer is neither blocked nor allow-listed here; the GeoIP layer covers it.
 func TestIPFilterIPv6IsOutOfScope(t *testing.T) {
-	f, err := ParseIPFilter(strings.NewReader("0.0.0.0/0 , 0 , everything\n"), 100)
+	f, err := ParseIPFilter(strings.NewReader("0.0.0.0 - 255.255.255.255 , 0 , everything\n"), 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	blocked, _ := f.Blocked(net.ParseIP("2001:db8::1"))
-	t.Logf("input: filter blocking 0.0.0.0/0; Blocked(2001:db8::1) = %v", blocked)
+	t.Logf("input: filter blocking 0.0.0.0-255.255.255.255; Blocked(2001:db8::1) = %v", blocked)
 	if blocked {
 		t.Fatal("a v4 catch-all range must not block an IPv6 peer")
 	}

@@ -30,8 +30,13 @@ const minStatusStep = time.Millisecond
 // statusSlotLocked gives a new session its slice and starts the loop if it is not
 // running. Callers hold liveMu.
 func (s *ServerRuntime) statusSlotLocked(c *tcpClient) {
-	c.statusSlot = uint8(s.statusNextSlot % statusSlices)
+	slot := uint8(s.statusNextSlot % statusSlices)
+	c.statusSlot = slot
 	s.statusNextSlot++
+	if s.statusBuckets[slot] == nil {
+		s.statusBuckets[slot] = map[*tcpClient]struct{}{}
+	}
+	s.statusBuckets[slot][c] = struct{}{}
 	if !s.statusLoopOn {
 		s.statusLoopOn = true
 		go s.runStatusLoop()
@@ -59,19 +64,28 @@ func (s *ServerRuntime) runStatusLoop() {
 }
 
 // statusTick serves one slice: every session drops its expired "More" rows, and the
-// logged-in ones get an OP_SERVERSTATUS and have their IPv6 dials refilled, a held
-// address dialled (redialHeldIPv6).
+// logged-in ones get an OP_SERVERSTATUS (built once and shared across the slice) and
+// have their IPv6 dials refilled, a held address dialled (redialHeldIPv6).
 func (s *ServerRuntime) statusTick(batch []*tcpClient, now time.Time) {
 	// Not while a handover is parking the sessions: a write now would move the RC4
 	// keystream past the state being handed over.
 	parking := s.parking.Load() != nil
+	var statusBytes []byte
 	for _, c := range batch {
 		c.dropExpiredResults(now)
 		if !parking && c.isLogged() {
-			// On its own goroutine: the write may block for up to writeTimeout on a
-			// client that does not read, and must not hold up the rest of the slice.
-			// The goroutine lives only as long as the write.
-			go c.sendServerStatus()
+			if statusBytes == nil {
+				clients, files := s.cachedCounts()
+				if pkt, err := BuildServerStatusPacket(s.advertisedUsers(clients), s.advertisedFiles(files)); err == nil {
+					statusBytes = pkt.Bytes()
+				}
+			}
+			if len(statusBytes) > 0 {
+				// On its own goroutine: the write may block for up to writeTimeout on a
+				// client that does not read, and must not hold up the rest of the slice.
+				// writeStatusRaw rechecks s.parking under writeMu before touching the socket.
+				go c.writeStatusRaw(statusBytes)
+			}
 			c.redialHeldIPv6()
 		}
 	}
@@ -96,10 +110,8 @@ func (s *ServerRuntime) statusBatch(batch []*tcpClient, slot uint8) ([]*tcpClien
 		s.statusLoopOn = false
 		return batch, false
 	}
-	for c := range s.live {
-		if c.statusSlot == slot {
-			batch = append(batch, c)
-		}
+	for c := range s.statusBuckets[slot] {
+		batch = append(batch, c)
 	}
 	return batch, true
 }

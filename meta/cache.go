@@ -3,6 +3,7 @@ package meta
 import (
 	"container/list"
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -93,6 +94,13 @@ func NewValueCache[V any](limits CacheLimits, ttl time.Duration, trim func(V) V,
 	}
 }
 
+// Lookup returns the cached value for key without starting or joining a load.
+func (c *Cache[V]) Lookup(key string) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lookupLocked(key)
+}
+
 // Get returns the cached value for key, loading it with load on a miss. A caller that
 // arrives while another is loading the same key waits for that load rather than
 // starting its own, but never past its own ctx. A failed load is not cached.
@@ -116,25 +124,45 @@ func (c *Cache[V]) Get(ctx context.Context, key string, load func() (V, error)) 
 	c.inflight[key] = call
 	c.mu.Unlock()
 
-	value, err := load()
-	if c.trim != nil {
-		value = c.trim(value)
-	}
-	call.value, call.err = value, err
-	var size int64
-	if err == nil && c.size != nil {
-		// Sized outside the lock: a chunk of releases takes a while to walk.
-		size = c.size(value)
-	}
+	go func() {
+		var (
+			value V
+			err   error
+			size  int64
+			ok    bool
+		)
+		defer func() {
+			if r := recover(); r != nil {
+				err = errors.New("meta cache load panic")
+				ok = false
+			}
+			call.value, call.err = value, err
+			c.mu.Lock()
+			delete(c.inflight, key)
+			if ok && err == nil {
+				c.storeLocked(key, value, size)
+			}
+			c.mu.Unlock()
+			close(call.done)
+		}()
+		value, err = load()
+		if c.trim != nil {
+			value = c.trim(value)
+		}
+		if err == nil && c.size != nil {
+			// Sized outside the lock: a chunk of releases takes a while to walk.
+			size = c.size(value)
+		}
+		ok = true
+	}()
 
-	c.mu.Lock()
-	delete(c.inflight, key)
-	if err == nil {
-		c.storeLocked(key, value, size)
+	select {
+	case <-call.done:
+		return call.value, call.err
+	case <-ctx.Done():
+		var zero V
+		return zero, ctx.Err()
 	}
-	c.mu.Unlock()
-	close(call.done)
-	return value, err
 }
 
 // Len reports how many queries are cached.

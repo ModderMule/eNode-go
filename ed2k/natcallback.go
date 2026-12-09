@@ -112,9 +112,9 @@ type natCallbackState struct {
 	keepalives   map[uint32]natCallbackRecent
 	foreignSweep time.Time
 	// sessions is the 0x9F state of the sessions that have one: those given a token
-	// at login, or that sent an obfuscated 0x9F. Kept here rather than on tcpClient
-	// so an idle session pays nothing; dropped when the session is released.
-	sessions map[*tcpClient]*natSessionState
+	// at login, or that sent an obfuscated 0x9F. Stored by value (no per-session
+	// heap allocation) and dropped when the session is released.
+	sessions map[*tcpClient]natSessionState
 	// afterFunc arms the fallback timer and resendFunc the 0xa7 resends; nil is
 	// time.AfterFunc. Tests replace them.
 	afterFunc  func(time.Duration, func())
@@ -157,6 +157,7 @@ type natSessionState struct {
 	token      [16]byte
 	hasToken   bool
 	counter    uint32
+	hasCounter bool
 	obfuscated bool
 }
 
@@ -260,7 +261,12 @@ func (s *ServerRuntime) udpNatCallbackRequest(b *Buffer, remote *net.UDPAddr, co
 		return
 	}
 	now := time.Now()
-	s.natCallback.remember(requesterID, natCallbackRecent{ipv4: srcIPv4, port: uint16(remote.Port), at: now})
+	s.natCallback.remember(requesterID, natCallbackRecent{
+		ipv4:  srcIPv4,
+		port:  uint16(remote.Port),
+		at:    now,
+		owner: requester.client,
+	})
 
 	if targetID == requesterID {
 		return
@@ -279,7 +285,7 @@ func (s *ServerRuntime) udpNatCallbackRequest(b *Buffer, remote *net.UDPAddr, co
 	if withHash {
 		hash = requester.hash
 	}
-	if recent, ok := s.natCallback.recentFor(targetID, now); ok && recent.ipv4 == target.ipv4 {
+	if recent, ok := s.natCallback.recentFor(targetID, now); ok && recent.ipv4 == target.ipv4 && (recent.owner == nil || recent.owner == target.client) {
 		notice := BuildNatCallbackNotice(srcIPv4, uint16(remote.Port), requesterID, flags, hash)
 		s.sendNatCallbackUDP(conn, recent, notice, module)
 		return
@@ -291,9 +297,9 @@ func (s *ServerRuntime) udpNatCallbackRequest(b *Buffer, remote *net.UDPAddr, co
 	if err != nil {
 		return
 	}
-	// Sent at once: eserver holds 0x37 up to 12 s to batch notices, which only
-	// slows the callback down and would need a buffer per session.
-	_ = target.client.writePacket(packet)
+	// Dispatched asynchronously on a bounded pool so a stalled TCP target cannot
+	// hold a UDP worker for writeTimeout (30s) and freeze UDP server-wide.
+	s.enqueueUDPTCPWrite(target.client, packet)
 }
 
 // foreignCallbackEnabled reports whether this server takes the foreign 0xa6
@@ -319,11 +325,6 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 	if !s.foreignCallbackEnabled() {
 		return
 	}
-	// A client connected here uses the normal request with its own ID.
-	if s.hasConnectionFrom(remote.IP) {
-		logging.Debugf("foreign callback from a connected address ignored remote=%s", remote)
-		return
-	}
 	// The requester's crypt bits; absent means 0, as on ed2k-server.
 	var crypt byte
 	if b.Remaining() > 0 {
@@ -334,6 +335,19 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 	// Then its user hash (eNode-go#4). A short tail or an all-zero hash counts as
 	// none; bytes after the hash are ignored.
 	requesterHash := foreignRequesterHash(b)
+	// A client connected here uses the normal request with its own ID. When the
+	// requester supplied its user hash, check by hash so CGNAT neighbors sharing
+	// an IP with a local client are not falsely blocked; without a hash, fall back
+	// to the source IP check.
+	if requesterHash != nil {
+		if s.sessionByHash(requesterHash) != nil {
+			logging.Debugf("foreign callback from a connected user ignored remote=%s", remote)
+			return
+		}
+	} else if s.hasConnectionFrom(remote.IP) {
+		logging.Debugf("foreign callback from a connected address ignored remote=%s", remote)
+		return
+	}
 	key := addressKey(remote.IP)
 	s.observeUDPQuerier(key)
 	cfg := s.udp()
@@ -388,7 +402,7 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 			hash = requesterHash
 		}
 	}
-	if recent, ok := s.natCallback.recentFor(targetID, now); ok && recent.ipv4 == target.ipv4 {
+	if recent, ok := s.natCallback.recentFor(targetID, now); ok && recent.ipv4 == target.ipv4 && (recent.owner == nil || recent.owner == target.client) {
 		notice := BuildNatCallbackNotice(srcIPv4, port, 0, crypt, hash)
 		s.sendNatCallbackUDP(conn, recent, notice, module)
 		logging.Debugf("foreign callback 0xa7 wake sent target=%d requester=%s flags=%d hash=%t", targetID, remote, crypt, hash != nil)
@@ -401,8 +415,8 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 	if err != nil {
 		return
 	}
-	if err := target.client.writePacket(packet); err == nil {
-		logging.Debugf("foreign callback 0x37 sent target=%d requester=%s flags=%d hash=%t", targetID, remote, crypt, hash != nil)
+	if s.enqueueUDPTCPWrite(target.client, packet) {
+		logging.Debugf("foreign callback 0x37 queued target=%d requester=%s flags=%d hash=%t", targetID, remote, crypt, hash != nil)
 	}
 }
 
@@ -878,17 +892,17 @@ func (n *natCallbackState) setToken(c *tcpClient, token [16]byte) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.sessions == nil {
-		n.sessions = map[*tcpClient]*natSessionState{}
+		n.sessions = map[*tcpClient]natSessionState{}
 	}
-	n.sessions[c] = &natSessionState{token: token, hasToken: true}
+	n.sessions[c] = natSessionState{token: token, hasToken: true}
 }
 
 // token returns a session's NAT-T token, or nil when it has none.
 func (n *natCallbackState) token(c *tcpClient) []byte {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	st := n.sessions[c]
-	if st == nil || !st.hasToken {
+	st, ok := n.sessions[c]
+	if !ok || !st.hasToken {
 		return nil
 	}
 	return append([]byte(nil), st.token[:]...)
@@ -929,42 +943,42 @@ func (n *natCallbackState) dropSession(c *tcpClient) {
 func (n *natCallbackState) checkKeepalive(c *tcpClient, hash, rest []byte, obfuscated, sameIP bool) (accepted, proven bool, why string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	st := n.sessions[c]
+	st, exists := n.sessions[c]
 	proofOK := false
 	var counter uint32
 	if 16+len(rest) == natProofLen {
-		if st == nil || !st.hasToken {
+		if !exists || !st.hasToken {
 			return false, false, "proof-without-token"
 		}
 		counter = binary.LittleEndian.Uint32(rest[0:4])
 		if !hmac.Equal(natProofMAC(st.token, hash, counter), rest[4:20]) {
 			return false, false, "proof-bad"
 		}
-		if counter <= st.counter {
+		if st.hasCounter && counter <= st.counter {
 			return false, false, "proof-replay"
 		}
 		proofOK = true
 	}
-	if !obfuscated && !proofOK && st != nil && st.obfuscated {
+	if !obfuscated && !proofOK && exists && st.obfuscated {
 		return false, false, "plain-after-obfuscated"
 	}
 	if !sameIP && !proofOK {
 		return false, false, "wrong-address"
 	}
-	if st == nil {
+	if !exists {
 		if !obfuscated {
 			return true, false, ""
 		}
 		if n.sessions == nil {
-			n.sessions = map[*tcpClient]*natSessionState{}
+			n.sessions = map[*tcpClient]natSessionState{}
 		}
-		st = &natSessionState{}
-		n.sessions[c] = st
 	}
 	if proofOK {
 		st.counter = counter
+		st.hasCounter = true
 	}
 	st.obfuscated = st.obfuscated || obfuscated
+	n.sessions[c] = st
 	return true, proofOK && !sameIP, ""
 }
 

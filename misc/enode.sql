@@ -73,7 +73,10 @@ CREATE TABLE IF NOT EXISTS `files` (
   -- lookup, OP_GLOBGETSOURCES, shared-now); a separate KEY hash only cost writes.
   UNIQUE KEY `hash_size` (`hash`,`size`),
   KEY `size` (`size`),
-  KEY `time_creation` (`time_creation`)
+  -- Supports result-source updates/clears by address without scanning sources.
+  KEY `source_addr` (`source_id`,`source_port`),
+  -- Covers deleteZeroSourceFiles (`WHERE sources = 0 AND time_offer < ?`).
+  KEY `sources_time_offer` (`sources`,`time_offer`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -100,16 +103,21 @@ CREATE TABLE IF NOT EXISTS `sources` (
   `online` tinyint(1) NOT NULL DEFAULT '0',
   `complete` tinyint(1) NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
-  -- `id_file` leads, so this also serves every per-file lookup, the counter
-  -- refresh and the sources_ibfk_1 foreign key; no separate KEY id_file.
+  -- `id_file` leads, so this also serves every per-file lookup and the
+  -- sources_ibfk_1 foreign key; no separate KEY id_file.
   UNIQUE KEY `id_file+id_client` (`id_file`,`id_client`),
-  KEY `id_client` (`id_client`),
-  KEY `time_offer` (`time_offer`),
+  -- `id_client` leads so this satisfies sources_ibfk_2 FK, HasOffered,
+  -- RelatedFiles, and avoids O(N^2) scans during chunked Disconnect.
+  KEY `id_client_online` (`id_client`,`online`),
+  -- Serves GetSources (`WHERE id_file=? AND online=1 ORDER BY time_offer DESC LIMIT 255`)
+  -- without a filesort on popular files.
+  KEY `id_file_online_time` (`id_file`,`online`,`time_offer`),
+  -- Covering index for refreshFileCounters (`SELECT id_file, COUNT(*), SUM(complete)`).
+  KEY `id_file_complete` (`id_file`,`complete`),
   -- Composite rather than a bare (online): `online` leads, so the startup reset's
   -- `WHERE online = 1` still gets its range scan, and the sweep's
   -- `online = 0 AND time_offer < ?` is covered too.
   KEY `online_time_offer` (`online`,`time_offer`),
-  KEY `complete` (`complete`),
   KEY `ext` (`ext`),
   KEY `type` (`type`),
   -- Full-text index backing name search, so OP_SEARCHREQUEST uses an index

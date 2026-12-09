@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,23 +26,33 @@ import (
 // (ed3k has no substring match, §10.3). Searches without words, and every
 // search while the mirror is not ready, run on the database.
 //
-// After a STORED keyword record the kept records of that file are read back
-// from the database and written over the file's documents, so records that
-// gave their place go at once. Expired documents go with the database sweep,
-// and the whole table is rebuilt at startup and when the paging secret changes.
+// Display-only blobs (root, pubkey, base64 signed) are stored in Manticore's
+// disk-backed docstore (`text stored`) rather than RAM string attributes, while
+// target_hi/target_lo/file_key are compact bigints, saving ~80-90% of RAM.
 
 // ed3kManticoreSyncLimit is the size up to which InitEd3k fills the table before
 // it returns; a larger store is filled in the background.
 const ed3kManticoreSyncLimit = 50000
 
+// ed3kManticoreMaxMatches caps OPTION max_matches so a peer-supplied huge offset
+// cannot trigger a massive Manticore allocation; deeper pages fall back to DB.
+const ed3kManticoreMaxMatches = 10000
+
 // ed3kManticore is the mirror's state inside a ManticoreEngine.
 type ed3kManticore struct {
-	ready      atomic.Bool
-	rebuilding atomic.Bool
-	mu         sync.Mutex
-	secret     []byte // the paging secret the documents were written with
-	matched    atomic.Uint64
-	fallback   atomic.Uint64
+	enabled      atomic.Bool
+	tableReady   atomic.Bool
+	ready        atomic.Bool
+	rebuilding   atomic.Bool
+	rebuildDirty atomic.Bool
+
+	mu       sync.Mutex
+	src      ed3kMirrorSource
+	secret   []byte // the paging secret the documents were written with
+	fileGate hashGate
+
+	matched  atomic.Uint64
+	fallback atomic.Uint64
 }
 
 // Ed3kTable is the name of the ed3k keyword table beside the eD2K one.
@@ -62,11 +73,17 @@ func (m *ManticoreEngine) InitEd3k(ctx context.Context) error {
 	if err := inner.InitEd3k(ctx); err != nil {
 		return err
 	}
+	m.ed3k.mu.Lock()
+	m.ed3k.src = src
+	m.ed3k.mu.Unlock()
+	m.ed3k.enabled.Store(true)
+
 	if err := m.ed3kCreateTable(ctx); err != nil {
 		m.setError(err)
-		logging.Warnf("manticore: %v; ed3k keyword searches run on the database", err)
+		logging.Warnf("manticore: %v; ed3k keyword searches run on the database until Manticore recovers", err)
 		return nil
 	}
+	m.ed3k.tableReady.Store(true)
 	st, err := inner.Ed3kStats(ctx, time.Now())
 	if err == nil && st.Keywords <= ed3kManticoreSyncLimit {
 		if err := m.ed3kRebuild(ctx, src); err != nil {
@@ -74,8 +91,32 @@ func (m *ManticoreEngine) InitEd3k(ctx context.Context) error {
 		}
 		return nil
 	}
-	go m.ed3kRebuildBackground(src)
+	m.spawnEd3kRebuild(src)
 	return nil
+}
+
+// ed3kOnSetup retries ed3k mirror initialization once Manticore recovers after a
+// startup outage.
+func (m *ManticoreEngine) ed3kOnSetup() {
+	if !m.ed3k.enabled.Load() || m.ed3k.tableReady.Load() {
+		return
+	}
+	m.ed3k.mu.Lock()
+	src := m.ed3k.src
+	m.ed3k.mu.Unlock()
+	if src == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(m.stopCtx, manticoreSetupTimeout)
+	err := m.ed3kCreateTable(ctx)
+	cancel()
+	if err != nil {
+		m.setError(err)
+		logging.Warnf("manticore: %v; ed3k mirror retry deferred", err)
+		return
+	}
+	m.ed3k.tableReady.Store(true)
+	m.spawnEd3kRebuild(src)
 }
 
 // StoreEd3kSource is the database engine's.
@@ -98,14 +139,14 @@ func (m *ManticoreEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, l
 	if err != nil || res != Ed3kStored {
 		return res, err
 	}
-	if !m.up.Load() {
+	if !m.up.Load() || !m.ed3k.tableReady.Load() {
 		return res, nil
 	}
 	if err := m.ed3kSyncFile(ctx, src, r.Target, r.Root); err != nil {
 		// The mirror is behind: searches go to the database until it is rebuilt.
 		m.ed3k.ready.Store(false)
 		m.setError(fmt.Errorf("ed3k mirror write: %w", err))
-		go m.ed3kRebuildBackground(src)
+		m.spawnEd3kRebuild(src)
 	}
 	return res, nil
 }
@@ -135,7 +176,13 @@ func (m *ManticoreEngine) SearchEd3kKeywords(ctx context.Context, target [16]byt
 	if err != nil {
 		return Ed3kKeywordPage{}, err
 	}
-	if len(q.All) == 0 || !m.ed3k.ready.Load() {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		return Ed3kKeywordPage{}, nil
+	}
+	if len(q.All) == 0 || !m.ed3k.ready.Load() || offset+limit+1 > ed3kManticoreMaxMatches {
 		return inner.SearchEd3kKeywords(ctx, target, q, offset, limit, now)
 	}
 	p, err := m.ed3kSearch(ctx, src, target, q, offset, limit, now)
@@ -196,7 +243,7 @@ func (m *ManticoreEngine) ReleaseEd3kSources(ctx context.Context, keptBy string)
 }
 
 // ExpireEd3k sweeps the database engine, drops expired documents, and rebuilds
-// the table when the paging secret changed.
+// the table when the paging secret changed or after a startup outage.
 func (m *ManticoreEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, error) {
 	inner, src, err := m.ed3kInner()
 	if err != nil {
@@ -205,6 +252,10 @@ func (m *ManticoreEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, e
 	n, err := inner.ExpireEd3k(ctx, now)
 	if err != nil || !m.up.Load() {
 		return n, err
+	}
+	if !m.ed3k.tableReady.Load() {
+		m.ed3kOnSetup()
+		return n, nil
 	}
 	if _, err := m.db.ExecContext(ctx, "DELETE FROM "+m.Ed3kTable()+" WHERE expires<=?", now.UnixMilli()); err != nil {
 		m.setError(fmt.Errorf("ed3k mirror expiry: %w", err))
@@ -217,7 +268,7 @@ func (m *ManticoreEngine) ExpireEd3k(ctx context.Context, now time.Time) (int, e
 	changed := !bytes.Equal(secret, m.ed3k.secret)
 	m.ed3k.mu.Unlock()
 	if changed {
-		go m.ed3kRebuildBackground(src)
+		m.spawnEd3kRebuild(src)
 	}
 	return n, nil
 }
@@ -258,12 +309,24 @@ func (m *ManticoreEngine) ed3kCreateTable(ctx context.Context) error {
 			return fmt.Errorf("manticore: dropping %s: %w", m.Ed3kTable(), err)
 		}
 	}
+	// Display-only blobs (root, pubkey, base64 signed) live in Manticore's compressed
+	// docstore (`text stored`), keeping RAM attributes strictly to filter/sort keys.
 	_, err := m.db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+m.Ed3kTable()+` (
-		terms text indexed, target string attribute, root string attribute, pubkey string attribute,
-		publisher string attribute, signed string attribute, page_key string attribute, ext string attribute,
-		ed2k string attribute, host string attribute, site string attribute,
-		size bigint, sources bigint, expires bigint, stored_at bigint, via_signer bool,
-		duration bigint, bitrate bigint, codec string attribute
+		terms text indexed,
+		root text stored,
+		pubkey text stored,
+		signed text stored,
+		target_hi bigint,
+		target_lo bigint,
+		file_key bigint,
+		page_key string attribute,
+		ext string attribute,
+		codec string attribute,
+		size bigint,
+		sources bigint,
+		expires bigint,
+		duration bigint,
+		bitrate bigint
 	) charset_table='0..9, a..z' min_word_len='1'`)
 	if err != nil {
 		return fmt.Errorf("manticore: creating %s: %w", m.Ed3kTable(), err)
@@ -271,12 +334,55 @@ func (m *ManticoreEngine) ed3kCreateTable(ctx context.Context) error {
 	return nil
 }
 
-// ed3kRebuild empties the table and writes every live record again.
+// spawnEd3kRebuild schedules a tracked background rebuild, ensuring dirty rebuild
+// requests arriving mid-rebuild are never dropped and Close() waits cleanly.
+func (m *ManticoreEngine) spawnEd3kRebuild(src ed3kMirrorSource) {
+	m.ed3k.rebuildDirty.Store(true)
+	if m.stopCtx.Err() != nil {
+		return
+	}
+	if !m.ed3k.rebuilding.CompareAndSwap(false, true) {
+		return
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer m.ed3k.rebuilding.Store(false)
+		for m.ed3k.rebuildDirty.Swap(false) {
+			if m.stopCtx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(m.stopCtx, time.Hour)
+			err := m.ed3kRebuildLocked(ctx, src)
+			cancel()
+			if err != nil {
+				if m.stopCtx.Err() != nil {
+					return
+				}
+				m.setError(fmt.Errorf("ed3k mirror rebuild: %w", err))
+				m.warn("manticore: rebuilding %s: %v", m.Ed3kTable(), err)
+				return
+			}
+		}
+	}()
+}
+
+// ed3kRebuild empties the table and writes every live record again synchronously.
 func (m *ManticoreEngine) ed3kRebuild(ctx context.Context, src ed3kMirrorSource) error {
+	m.ed3k.rebuildDirty.Store(true)
 	if !m.ed3k.rebuilding.CompareAndSwap(false, true) {
 		return nil
 	}
 	defer m.ed3k.rebuilding.Store(false)
+	for m.ed3k.rebuildDirty.Swap(false) {
+		if err := m.ed3kRebuildLocked(ctx, src); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *ManticoreEngine) ed3kRebuildLocked(ctx context.Context, src ed3kMirrorSource) error {
 	m.ed3k.ready.Store(false)
 	now := time.Now()
 	secret, err := src.ed3kPageSecret(ctx, now)
@@ -316,17 +422,14 @@ func (m *ManticoreEngine) ed3kRebuild(ctx context.Context, src ed3kMirrorSource)
 	return nil
 }
 
-func (m *ManticoreEngine) ed3kRebuildBackground(src ed3kMirrorSource) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-	defer cancel()
-	if err := m.ed3kRebuild(ctx, src); err != nil {
-		m.setError(fmt.Errorf("ed3k mirror rebuild: %w", err))
-		m.warn("manticore: rebuilding %s: %v", m.Ed3kTable(), err)
-	}
-}
-
-// ed3kSyncFile writes the kept records of one file over its documents.
+// ed3kSyncFile writes the kept records of one file over its documents, serialized
+// per (target, root) so concurrent stores cannot race their DELETE NOT IN.
 func (m *ManticoreEngine) ed3kSyncFile(ctx context.Context, src ed3kMirrorSource, target [16]byte, root [32]byte) error {
+	var gateKey [48]byte
+	copy(gateKey[:16], target[:])
+	copy(gateKey[16:], root[:])
+	defer m.ed3k.fileGate.lock(gateKey[:])()
+
 	recs, err := src.ed3kFileKeywords(ctx, target, root)
 	if err != nil {
 		return err
@@ -344,31 +447,48 @@ func (m *ManticoreEngine) ed3kSyncFile(ctx context.Context, src ed3kMirrorSource
 	}
 	keep := make([]string, 0, len(recs))
 	for _, r := range recs {
-		keep = append(keep, fmt.Sprint(ed3kDocID(r)))
+		keep = append(keep, fmt.Sprint(m.ed3kDocID(r)))
 	}
-	q := "DELETE FROM " + m.Ed3kTable() + " WHERE target=? AND root=?"
+	tHi, tLo, _ := splitHash128(target[:])
+	fKey := m.ed3kFileKey(target, root)
+	q := "DELETE FROM " + m.Ed3kTable() + " WHERE target_hi=? AND target_lo=? AND file_key=?"
 	if len(keep) > 0 {
 		q += " AND id NOT IN (" + strings.Join(keep, ",") + ")"
 	}
-	_, err = m.db.ExecContext(ctx, q, hex.EncodeToString(target[:]), hex.EncodeToString(root[:]))
+	_, err = m.db.ExecContext(ctx, q, tHi, tLo, fKey)
 	return err
 }
 
 func (m *ManticoreEngine) ed3kReplace(ctx context.Context, secret []byte, recs []Ed3kKeyword) error {
 	var b strings.Builder
-	args := make([]any, 0, len(recs)*20)
-	b.WriteString("REPLACE INTO " + m.Ed3kTable() + ` (id, terms, target, root, pubkey, publisher, signed, page_key, ext,
-		ed2k, host, site, size, sources, expires, stored_at, via_signer, duration, bitrate, codec) VALUES `)
+	args := make([]any, 0, len(recs)*16)
+	b.WriteString("REPLACE INTO " + m.Ed3kTable() + ` (id, terms, root, pubkey, signed, target_hi, target_lo, file_key,
+		page_key, ext, codec, size, sources, expires, duration, bitrate) VALUES `)
 	for i, r := range recs {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+		b.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 		page := Ed3kPageKey(secret, r.Root[:], r.PubKey[:])
-		args = append(args, ed3kDocID(r), ed3kTerms(r.Words), hex.EncodeToString(r.Target[:]), hex.EncodeToString(r.Root[:]),
-			hex.EncodeToString(r.PubKey[:]), hex.EncodeToString(r.PublisherID[:]), hex.EncodeToString(r.Signed),
-			hex.EncodeToString(page[:]), r.Ext, hex.EncodeToString(r.ED2K), r.Host, r.Site, int64(r.Size), int64(r.Sources),
-			r.Expires.UnixMilli(), r.StoredAt.UnixMilli(), r.ViaSigner, int64(r.Duration), int64(r.Bitrate), r.Codec)
+		tHi, tLo, _ := splitHash128(r.Target[:])
+		args = append(args,
+			m.ed3kDocID(r),
+			ed3kTerms(r.Words),
+			hex.EncodeToString(r.Root[:]),
+			hex.EncodeToString(r.PubKey[:]),
+			base64.RawStdEncoding.EncodeToString(r.Signed),
+			tHi,
+			tLo,
+			m.ed3kFileKey(r.Target, r.Root),
+			hex.EncodeToString(page[:]),
+			r.Ext,
+			r.Codec,
+			int64(clampInt64(r.Size)),
+			int64(r.Sources),
+			r.Expires.UnixMilli(),
+			int64(r.Duration),
+			int64(r.Bitrate),
+		)
 	}
 	wctx, cancel := context.WithTimeout(ctx, manticoreWriteTimeout)
 	defer cancel()
@@ -389,13 +509,14 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 	for _, w := range q.None {
 		match = append(match, "-"+ed3kTerm(w))
 	}
-	where := []string{"MATCH(?)", "target=?", "expires>?"}
-	args := []any{strings.Join(match, " "), hex.EncodeToString(target[:]), now.UnixMilli()}
+	tHi, tLo, _ := splitHash128(target[:])
+	where := []string{"MATCH(?)", "target_hi=?", "target_lo=?", "expires>?"}
+	args := []any{strings.Join(match, " "), tHi, tLo, now.UnixMilli()}
 	if q.MinSize > 0 {
-		where, args = append(where, "size>=?"), append(args, int64(q.MinSize))
+		where, args = append(where, "size>=?"), append(args, int64(clampInt64(q.MinSize)))
 	}
 	if q.MaxSize > 0 {
-		where, args = append(where, "size<=?"), append(args, int64(q.MaxSize))
+		where, args = append(where, "size<=?"), append(args, int64(clampInt64(q.MaxSize)))
 	}
 	if q.MinSources > 0 {
 		where, args = append(where, "sources>=?"), append(args, int64(q.MinSources))
@@ -415,7 +536,7 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 	if q.Codec != "" {
 		where, args = append(where, "codec=?"), append(args, q.Codec)
 	}
-	args = append(args, offset, limit+1, offset+limit+1)
+	args = append(args, offset, limit+1, offset+limit+1, m.cfg.Timeout.Milliseconds())
 	// The search circuit of the file index: a silent Manticore refuses ed3k
 	// searches as well, and they fall back to the database at once.
 	sctx, done, err := m.guard.acquireFrom(ctx, m.cfg.Timeout+time.Second)
@@ -423,36 +544,33 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 		return p, err
 	}
 	defer func() { done(err) }()
-	rows, err := m.db.QueryContext(sctx, `SELECT target, root, pubkey, publisher, signed, ext, ed2k, host, site,
-		size, sources, expires, stored_at, via_signer, duration, bitrate, codec FROM `+m.Ed3kTable()+` WHERE `+strings.Join(where, " AND ")+
-		` ORDER BY page_key ASC LIMIT ?,? OPTION max_matches=?`, args...)
+	rows, err := m.db.QueryContext(sctx, `SELECT root, pubkey, signed, ext, codec,
+		size, sources, expires, duration, bitrate FROM `+m.Ed3kTable()+` WHERE `+strings.Join(where, " AND ")+
+		` ORDER BY page_key ASC LIMIT ?,? OPTION max_matches=?, max_query_time=?`, args...)
 	if err != nil {
 		return p, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var t, root, pub, pid, signed, ed2k string
-		var size, sources, exp, stored, duration, bitrate int64
-		var r Ed3kKeyword
-		if err := rows.Scan(&t, &root, &pub, &pid, &signed, &r.Ext, &ed2k, &r.Host, &r.Site,
-			&size, &sources, &exp, &stored, &r.ViaSigner, &duration, &bitrate, &r.Codec); err != nil {
+		var root, pub, signedB64 string
+		var size, sources, exp, duration, bitrate int64
+		r := Ed3kKeyword{Target: target}
+		if err := rows.Scan(&root, &pub, &signedB64, &r.Ext, &r.Codec,
+			&size, &sources, &exp, &duration, &bitrate); err != nil {
 			return p, err
 		}
-		if err := ed3kUnhex(r.Target[:], t); err != nil {
+		if err := ed3kUnhex(r.Root[:], root); err != nil {
 			return p, err
 		}
-		ed3kUnhex(r.Root[:], root)
-		ed3kUnhex(r.PubKey[:], pub)
-		ed3kUnhex(r.PublisherID[:], pid)
-		if r.Signed, err = hex.DecodeString(signed); err != nil {
+		if err := ed3kUnhex(r.PubKey[:], pub); err != nil {
 			return p, err
 		}
-		if ed2k != "" {
-			r.ED2K, _ = hex.DecodeString(ed2k)
+		if r.Signed, err = base64.RawStdEncoding.DecodeString(signedB64); err != nil {
+			return p, err
 		}
 		r.Size, r.Sources = uint64(size), uint32(sources)
 		r.Duration, r.Bitrate = uint32(duration), uint32(bitrate)
-		r.Expires, r.StoredAt = time.UnixMilli(exp), time.UnixMilli(stored)
+		r.Expires = time.UnixMilli(exp)
 		p.Records = append(p.Records, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -464,8 +582,15 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 	return p, nil
 }
 
-// ed3kDocID is a record's document id: one per (target, file, publisher).
-func ed3kDocID(r Ed3kKeyword) uint64 { return manticoreKey(r.Target[:], r.Root[:], r.PubKey[:]) }
+// ed3kDocID is a record's keyed document id: one per (target, file, publisher).
+func (m *ManticoreEngine) ed3kDocID(r Ed3kKeyword) uint64 {
+	return m.key([]byte("ed3k_doc"), r.Target[:], r.Root[:], r.PubKey[:])
+}
+
+// ed3kFileKey is a keyed grouping key for (target, root) used by ed3kSyncFile.
+func (m *ManticoreEngine) ed3kFileKey(target [16]byte, root [32]byte) uint64 {
+	return m.key([]byte("ed3k_file"), target[:], root[:])
+}
 
 // ed3kTerms is the indexed field: one token per distinct word.
 func ed3kTerms(words []string) string {
@@ -496,8 +621,8 @@ func ed3kUnhex(dst []byte, s string) error {
 	return nil
 }
 
-// ed3kOldTable reports a mirror table of an older build, one without the media
-// columns of Query (§10.3). The mirror is refilled at start, so it is recreated.
+// ed3kOldTable reports a mirror table of an older build (before compact docstore
+// columns target_hi/file_key). The mirror is refilled at start, so it is recreated.
 func (m *ManticoreEngine) ed3kOldTable(ctx context.Context) bool {
 	rows, err := m.db.QueryContext(ctx, "DESCRIBE "+m.Ed3kTable())
 	if err != nil {
@@ -511,14 +636,19 @@ func (m *ManticoreEngine) ed3kOldTable(ctx context.Context) bool {
 		dest[i] = &vals[i]
 	}
 	seen := false
+	hasTargetHi := false
+	hasFileKey := false
 	for rows.Next() {
 		if rows.Scan(dest...) != nil {
 			return false
 		}
 		seen = true
-		if string(vals[0]) == "codec" {
-			return false
+		switch string(vals[0]) {
+		case "target_hi":
+			hasTargetHi = true
+		case "file_key":
+			hasFileKey = true
 		}
 	}
-	return seen
+	return seen && !(hasTargetHi && hasFileKey)
 }

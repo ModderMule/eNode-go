@@ -468,34 +468,40 @@ func TestMongoEnsureIndexesCreatesOnce(t *testing.T) {
 			t.Fatalf("second run created %q, want nothing", second)
 		}
 
-		if err := engine.db.Collection("sources").Indexes().DropOne(ctx, "client_hash_1"); err != nil {
+		if err := engine.db.Collection("sources").Indexes().DropOne(ctx, "client_hash_1_online_1"); err != nil {
 			t.Fatal(err)
 		}
 		third, _, err := engine.ensureIndexes(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("input: dropped sources.client_hash_1")
+		t.Logf("input: dropped sources.client_hash_1_online_1")
 		t.Logf("output: third=%q", third)
-		if strings.Join(third, ",") != "sources.client_hash_1" {
-			t.Fatalf("after the drop created %q, want exactly sources.client_hash_1", third)
+		if strings.Join(third, ",") != "sources.client_hash_1_online_1" {
+			t.Fatalf("after the drop created %q, want exactly sources.client_hash_1_online_1", third)
 		}
 	})
 
 	t.Run("database from before explicit names", func(t *testing.T) {
 		engine.db = engine.client.Database("enode_indexes_legacy")
-		// The index set of commit 8d0bde6: without the two indexes added since, and
-		// with file_hash_1_file_size_1, which the source lookup index replaced.
+		// Legacy database: missing the two newest composite indexes and carrying
+		// obsolete single-field / old composite indexes that must be dropped.
 		var legacy []mongoIndex
 		for _, idx := range mongoIndexes {
 			switch idx.name {
-			case "client_hash_1", "file_hash_1_file_size_1_online_1_time_offer_-1":
+			case "client_hash_1_online_1", "file_hash_1_file_size_1_online_1_time_offer_-1":
 				continue
 			}
 			legacy = append(legacy, idx)
 		}
-		legacy = append(legacy, mongoIndex{collection: "sources", name: "file_hash_1_file_size_1",
-			keys: bson.D{{Key: "file_hash", Value: 1}, {Key: "file_size", Value: 1}}})
+		legacy = append(legacy,
+			mongoIndex{collection: "sources", name: "file_hash_1_file_size_1",
+				keys: bson.D{{Key: "file_hash", Value: 1}, {Key: "file_size", Value: 1}}},
+			mongoIndex{collection: "sources", name: "client_hash_1",
+				keys: bson.D{{Key: "client_hash", Value: 1}}},
+			mongoIndex{collection: "sources", name: "name_1",
+				keys: bson.D{{Key: "name", Value: 1}}},
+		)
 		for _, idx := range legacy {
 			model := mongo.IndexModel{Keys: idx.keys}
 			if idx.unique {
@@ -511,20 +517,21 @@ func TestMongoEnsureIndexesCreatesOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "sources.file_hash_1_file_size_1_online_1_time_offer_-1,sources.client_hash_1"
+		want := "sources.file_hash_1_file_size_1_online_1_time_offer_-1,sources.client_hash_1_online_1"
 		if strings.Join(created, ",") != want {
 			t.Fatalf("created %q, want only the two new indexes %s — an explicit name differs from the generated one", created, want)
 		}
-		if strings.Join(dropped, ",") != "sources.file_hash_1_file_size_1" {
-			t.Fatalf("dropped %q, want exactly the obsolete sources.file_hash_1_file_size_1", dropped)
+		wantDropped := "sources.file_hash_1_file_size_1,sources.name_1,sources.client_hash_1"
+		if strings.Join(dropped, ",") != wantDropped {
+			t.Fatalf("dropped %q, want %q", dropped, wantDropped)
 		}
 		specs, err := engine.db.Collection("sources").Indexes().ListSpecifications(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, spec := range specs {
-			if spec.Name == "file_hash_1_file_size_1" {
-				t.Fatalf("sources.file_hash_1_file_size_1 still present after ensureIndexes")
+			if spec.Name == "file_hash_1_file_size_1" || spec.Name == "name_1" || spec.Name == "client_hash_1" {
+				t.Fatalf("sources.%s still present after ensureIndexes", spec.Name)
 			}
 		}
 
@@ -576,8 +583,8 @@ func TestMongoClientHashIndexUsed(t *testing.T) {
 		if strings.Contains(winning, "COLLSCAN") {
 			t.Errorf("%s: collection scan", tc.label)
 		}
-		if !strings.Contains(winning, `"client_hash_1"`) {
-			t.Errorf("%s: plan does not use client_hash_1", tc.label)
+		if !strings.Contains(winning, `"client_hash_1_online_1"`) && !strings.Contains(winning, `"client_hash_1"`) {
+			t.Errorf("%s: plan does not use client_hash_1_online_1 or client_hash_1", tc.label)
 		}
 	}
 }

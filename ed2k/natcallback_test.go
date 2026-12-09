@@ -337,6 +337,7 @@ func (r *natRig) request(from *net.UDPConn, target, requester uint32, plain bool
 		data = encryptClientToServer(payload, deriveUDPKey(LegacyUDPSecret(0x12345678), net.IPv4(127, 0, 0, 1)))
 	}
 	r.handler(data, from.LocalAddr().(*net.UDPAddr), r.server)
+	r.rt.drainUDPTCPWrites()
 }
 
 func readUDP(conn *net.UDPConn) []byte {
@@ -524,6 +525,7 @@ func (f *foreignRig) foreign(remote *net.UDPAddr, target uint32, plain bool, ext
 		data = encryptClientToServer(payload, natCallbackKey(remote.IP))
 	}
 	f.handler(data, remote, f.server)
+	f.rt.drainUDPTCPWrites()
 }
 
 // keepalive sends OpNatKeepalive <hash> from conn, obfuscated unless plain.
@@ -541,7 +543,7 @@ func (f *foreignRig) keepalive(conn *net.UDPConn, hash []byte, plain bool) {
 func (f *foreignRig) proof(remote *net.UDPAddr, counter uint32, good bool) {
 	var token [16]byte
 	f.rt.natCallback.mu.Lock()
-	if st := f.rt.natCallback.sessions[f.b]; st != nil {
+	if st, ok := f.rt.natCallback.sessions[f.b]; ok {
 		token = st.token
 	}
 	f.rt.natCallback.mu.Unlock()
@@ -1173,8 +1175,8 @@ func TestNatKeepaliveIPv6(t *testing.T) {
 	obfuscated := func() bool {
 		f.rt.natCallback.mu.Lock()
 		defer f.rt.natCallback.mu.Unlock()
-		st := f.rt.natCallback.sessions[f.b]
-		return st != nil && st.obfuscated
+		st, ok := f.rt.natCallback.sessions[f.b]
+		return ok && st.obfuscated
 	}
 	f.foreign(f.rAddr(), 5, false)
 	send("2001:db8::2")

@@ -51,6 +51,12 @@ type TCPServerConfig struct {
 	// Connections to any other local IPv4 are closed: they were meant for another
 	// server on this host. nil accepts all.
 	PinIPv4 net.IP
+	// ActiveConns, when non-nil, is shared across plain + obfuscated TCP listeners
+	// (and restored sessions) so MaxConnections is enforced globally rather than per listener.
+	ActiveConns *atomic.Int64
+	// MaxConnectionsFunc, when non-nil, overrides static MaxConnections so config
+	// reloads apply live.
+	MaxConnectionsFunc func() int
 }
 
 // BuildTCPFlags builds the SRV_TCPFLG_* capability word sent in OP_IDCHANGE and
@@ -139,7 +145,16 @@ func logAccept(conn net.Conn) {
 // after a pause instead of ending the loop: at 10k+ sockets a moment at the fd
 // limit is normal, and the loop used to stop accepting for good on the first one.
 func acceptTCP(ln net.Listener, cfg TCPServerConfig, handler func(net.Conn)) {
-	var active atomic.Int64
+	active := cfg.ActiveConns
+	if active == nil {
+		active = &atomic.Int64{}
+	}
+	maxConns := func() int {
+		if cfg.MaxConnectionsFunc != nil {
+			return cfg.MaxConnectionsFunc()
+		}
+		return cfg.MaxConnections
+	}
 	var delay time.Duration
 	for {
 		cfg.Gate.wait()
@@ -166,17 +181,19 @@ func acceptTCP(ln net.Listener, cfg TCPServerConfig, handler func(net.Conn)) {
 			_ = conn.Close()
 			continue
 		}
-		if cfg.MaxConnections > 0 && active.Add(1) > int64(cfg.MaxConnections) {
+		limit := maxConns()
+		if limit > 0 && active.Add(1) > int64(limit) {
 			active.Add(-1)
 			logging.Warnf("tcp connection refused remote=%s: at maxConnections=%d",
-				conn.RemoteAddr(), cfg.MaxConnections)
+				conn.RemoteAddr(), limit)
 			_ = conn.Close()
 			continue
 		}
 		// The goroutine's own frame stays under the session for its whole life, so
 		// it holds nothing but the call; see tcpClient.run on the 2 KiB stack.
+		counted := limit > 0
 		go func() {
-			if cfg.MaxConnections > 0 {
+			if counted {
 				defer active.Add(-1)
 			}
 			logAccept(conn)

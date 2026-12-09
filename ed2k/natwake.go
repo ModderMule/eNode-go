@@ -60,7 +60,7 @@ func (s *ServerRuntime) wakeNatSession(hash [16]byte, families byte) bool {
 	if err != nil {
 		return false
 	}
-	return c.writePacket(packet) == nil
+	return s.enqueueUDPTCPWrite(c, packet)
 }
 
 // wakeTarget asks the woken-target path to handle a SYNC2 whose target has no candidate
@@ -105,14 +105,15 @@ func (h *NATTraversalHandler) wakeTarget(src natClientEntry, dstHash [16]byte, c
 	h.mu.Lock()
 	if p, ok := h.pending[dstHash]; ok {
 		// Already woken: a repeated SYNC2, or a second requester, joins the wait. Only
-		// families not asked for yet need another wake.
+		// families not asked for yet need another wake, and only when the waiter joined.
 		joined := p.addWaiter(waiter)
+		if !joined {
+			h.mu.Unlock()
+			return false
+		}
 		extra := families &^ p.families
 		p.families |= families
 		h.mu.Unlock()
-		if !joined {
-			return false
-		}
 		if extra != 0 {
 			wake(dstHash, extra)
 		}
@@ -122,25 +123,25 @@ func (h *NATTraversalHandler) wakeTarget(src natClientEntry, dstHash [16]byte, c
 		h.mu.Unlock()
 		return false
 	}
+	// Insert into h.pending BEFORE sending the TCP wake so a fast target REGISTER
+	// arriving immediately after wake() never misses the pending entry.
+	p := &natWakePending{families: families, waiters: []natWakeWaiter{waiter}}
+	p.timer = time.AfterFunc(natWakeTimeout, func() { h.expireWake(dstHash, p) })
+	h.pending[dstHash] = p
 	h.mu.Unlock()
 
 	// The TCP write runs outside the NAT lock, as touchSession does.
 	if !wake(dstHash, families) {
+		h.mu.Lock()
+		if cur, ok := h.pending[dstHash]; ok && cur == p {
+			delete(h.pending, dstHash)
+			p.timer.Stop()
+		}
+		h.mu.Unlock()
 		return false
 	}
 	logging.Debugf("[module=nat] dir=send, opcode=OP_NAT_WAKE(0x%02x), target=%x, families=0x%02x, requester=%x",
 		OpNatWake, dstHash[:], families, src.hash[:])
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if p, ok := h.pending[dstHash]; ok {
-		// Another SYNC2 woke the same target meanwhile.
-		p.families |= families
-		return p.addWaiter(waiter)
-	}
-	p := &natWakePending{families: families, waiters: []natWakeWaiter{waiter}}
-	p.timer = time.AfterFunc(natWakeTimeout, func() { h.expireWake(dstHash, p) })
-	h.pending[dstHash] = p
 	return true
 }
 

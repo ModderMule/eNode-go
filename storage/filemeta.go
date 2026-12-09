@@ -36,11 +36,19 @@ var ed2kTypeAliases = map[string]string{
 	"Iso": "Pro",
 }
 
+var canonicalFileTypes = [...]string{"Image", "Audio", "Video", "Pro", "Doc"}
+
 // NormalizeSearchFileType maps a file-type search value onto the type offers are
 // stored under. MFC sends Arc and Iso searches as "Pro" already
 // (SearchResultsWnd.cpp), but eMuleQt and others send them as they are, which found
-// nothing because no stored file carries those types.
+// nothing because no stored file carries those types. Canonical enum members are
+// also folded case-insensitively so MongoDB and Manticore match MySQL and Memory.
 func NormalizeSearchFileType(typ string) string {
+	for _, canonical := range canonicalFileTypes {
+		if strings.EqualFold(typ, canonical) {
+			return canonical
+		}
+	}
 	for alias, mapped := range ed2kTypeAliases {
 		if strings.EqualFold(typ, alias) {
 			return mapped
@@ -96,46 +104,42 @@ func Ext(name string) string {
 	return strings.ToLower(strings.TrimPrefix(ext, "."))
 }
 
+// extFileType maps lower-case extensions to their eD2K ENUM type. Built once at
+// package init so GetFileType does not allocate four maps per call.
+// Video precedes Audio for shared extensions ("ogg", "asf") to preserve prior precedence.
+var extFileType = map[string]string{
+	// Video
+	"3gp": "Video", "aaf": "Video", "asf": "Video", "avchd": "Video", "avi": "Video",
+	"fla": "Video", "flv": "Video", "m1v": "Video", "m2v": "Video", "m4v": "Video",
+	"mp4": "Video", "mpg": "Video", "mpe": "Video", "mpeg": "Video", "mov": "Video",
+	"mkv": "Video", "ogg": "Video", "rm": "Video", "svi": "Video",
+	// Audio
+	"aiff": "Audio", "au": "Audio", "wav": "Audio", "flac": "Audio", "la": "Audio",
+	"pac": "Audio", "m4a": "Audio", "ape": "Audio", "rka": "Audio", "shn": "Audio",
+	"tta": "Audio", "wv": "Audio", "wma": "Audio", "brstm": "Audio", "amr": "Audio",
+	"mp2": "Audio", "mp3": "Audio", "aac": "Audio", "mpc": "Audio", "ra": "Audio",
+	"ots": "Audio", "vox": "Audio", "voc": "Audio", "mid": "Audio", "mod": "Audio",
+	"s3m": "Audio", "xm": "Audio", "it": "Audio",
+	// Image
+	"cr2": "Image", "pdn": "Image", "pgm": "Image", "pict": "Image", "bmp": "Image",
+	"png": "Image", "dib": "Image", "djvu": "Image", "gif": "Image", "psd": "Image",
+	"pdd": "Image", "icns": "Image", "ico": "Image", "rle": "Image", "tga": "Image",
+	"jpeg": "Image", "jpg": "Image", "tiff": "Image", "tif": "Image", "jp2": "Image",
+	"jps": "Image", "mng": "Image", "xbm": "Image", "xcf": "Image", "pcx": "Image",
+	// Pro
+	"7z": "Pro", "ace": "Pro", "arc": "Pro", "arj": "Pro", "bzip2": "Pro",
+	"cab": "Pro", "gzip": "Pro", "rar": "Pro", "tar": "Pro", "zip": "Pro",
+	"iso": "Pro", "nrg": "Pro", "img": "Pro", "adf": "Pro", "dmg": "Pro",
+	"cue": "Pro", "bin": "Pro", "cif": "Pro", "ccd": "Pro", "sub": "Pro",
+	"raw": "Pro",
+}
+
 func GetFileType(name string) string {
 	ext := Ext(name)
 	if ext == "" {
 		return ""
 	}
-	video := map[string]struct{}{
-		"3gp": {}, "aaf": {}, "asf": {}, "avchd": {}, "avi": {}, "fla": {}, "flv": {},
-		"m1v": {}, "m2v": {}, "m4v": {}, "mp4": {}, "mpg": {}, "mpe": {}, "mpeg": {},
-		"mov": {}, "mkv": {}, "ogg": {}, "rm": {}, "svi": {},
-	}
-	audio := map[string]struct{}{
-		"aiff": {}, "au": {}, "wav": {}, "flac": {}, "la": {}, "pac": {}, "m4a": {}, "ape": {},
-		"rka": {}, "shn": {}, "tta": {}, "wv": {}, "wma": {}, "brstm": {}, "amr": {}, "mp2": {},
-		"mp3": {}, "ogg": {}, "aac": {}, "mpc": {}, "ra": {}, "ots": {}, "vox": {}, "voc": {},
-		"mid": {}, "mod": {}, "s3m": {}, "xm": {}, "it": {}, "asf": {},
-	}
-	image := map[string]struct{}{
-		"cr2": {}, "pdn": {}, "pgm": {}, "pict": {}, "bmp": {}, "png": {}, "dib": {}, "djvu": {},
-		"gif": {}, "psd": {}, "pdd": {}, "icns": {}, "ico": {}, "rle": {}, "tga": {}, "jpeg": {},
-		"jpg": {}, "tiff": {}, "tif": {}, "jp2": {}, "jps": {}, "mng": {}, "xbm": {}, "xcf": {},
-		"pcx": {},
-	}
-	pro := map[string]struct{}{
-		"7z": {}, "ace": {}, "arc": {}, "arj": {}, "bzip2": {}, "cab": {}, "gzip": {}, "rar": {},
-		"tar": {}, "zip": {}, "iso": {}, "nrg": {}, "img": {}, "adf": {}, "dmg": {}, "cue": {},
-		"bin": {}, "cif": {}, "ccd": {}, "sub": {}, "raw": {},
-	}
-	if _, ok := video[ext]; ok {
-		return "Video"
-	}
-	if _, ok := audio[ext]; ok {
-		return "Audio"
-	}
-	if _, ok := image[ext]; ok {
-		return "Image"
-	}
-	if _, ok := pro[ext]; ok {
-		return "Pro"
-	}
-	return ""
+	return extFileType[ext]
 }
 
 func normalizeFileType(typ, name string) string {

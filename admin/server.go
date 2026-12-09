@@ -473,9 +473,63 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := json.NewEncoder(w).Encode(s.snapshot()); err != nil {
+	stats := s.snapshot()
+	if !s.isPrivileged(r) {
+		stats = scrubPublicStats(stats)
+	}
+	if err := json.NewEncoder(w).Encode(stats); err != nil {
 		logging.Warnf("admin dashboard stats encode error: %v", err)
 	}
+}
+
+// scrubPublicStats strips internal daemon/peer URLs and raw DB/Manticore error
+// messages from unauthenticated public /stats.json responses.
+func scrubPublicStats(st LiveStats) LiveStats {
+	if st.CountsError != "" {
+		st.CountsError = "unavailable"
+	}
+	if len(st.StorageAlerts) > 0 {
+		alerts := make([]StorageAlert, len(st.StorageAlerts))
+		copy(alerts, st.StorageAlerts)
+		for i := range alerts {
+			alerts[i].Error = ""
+		}
+		st.StorageAlerts = alerts
+	}
+	if len(st.Meta) > 0 {
+		meta := make([]MetaNetworkStats, len(st.Meta))
+		copy(meta, st.Meta)
+		for i := range meta {
+			meta[i].URL = ""
+			if meta[i].LastError != "" {
+				meta[i].LastError = "unavailable"
+			}
+		}
+		st.Meta = meta
+	}
+	if st.ServerSearch != nil {
+		ss := *st.ServerSearch
+		if len(ss.Peers) > 0 {
+			peers := make([]ServerSearchPeerStats, len(ss.Peers))
+			copy(peers, ss.Peers)
+			for i := range peers {
+				peers[i].URL = ""
+				if peers[i].LastError != "" {
+					peers[i].LastError = "unavailable"
+				}
+			}
+			ss.Peers = peers
+		}
+		st.ServerSearch = &ss
+	}
+	if st.ContentFilter != nil {
+		cf := *st.ContentFilter
+		if !cf.LastUpdateOK && cf.LastUpdateMessage != "" {
+			cf.LastUpdateMessage = "update failed"
+		}
+		st.ContentFilter = &cf
+	}
+	return st
 }
 
 // pageData gathers what the page template renders.

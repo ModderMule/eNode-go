@@ -340,7 +340,12 @@ func (m *MemoryEngine) LoadSnapshot(path string) (SnapshotStats, error) {
 			path, header.Version, snapshotVersion)
 	}
 
-	files := make(map[string]File, header.Files)
+	// Stream batches directly into a fresh MemoryEngine rather than staging a
+	// duplicate map[string]File, capping any pre-allocation hint from the header.
+	tmp := NewMemoryEngine()
+	if hint := min(header.Files, 1<<20); hint > 0 {
+		tmp.files = make(map[[hashLen]byte]uint32, hint)
+	}
 	for {
 		var batch SnapshotBatch
 		if err := dec.Decode(&batch); err != nil {
@@ -352,7 +357,7 @@ func (m *MemoryEngine) LoadSnapshot(path string) (SnapshotStats, error) {
 			// index. Anything else is a real decode failure and is reported.
 			if errors.Is(err, io.ErrUnexpectedEOF) {
 				logging.Warnf("storage snapshot: %s ends mid-batch, keeping the %d file(s) read so far",
-					path, len(files))
+					path, tmp.count)
 				break
 			}
 			return SnapshotStats{}, fmt.Errorf("%s: %w", path, err)
@@ -361,7 +366,8 @@ func (m *MemoryEngine) LoadSnapshot(path string) (SnapshotStats, error) {
 			if len(file.Hash) != snapshotHashLen {
 				continue
 			}
-			files[fileMapKey(file.Hash, file.Size)] = file
+			file.Sources, file.Completed, file.SourceID, file.SourcePort = 0, 0, 0, 0
+			tmp.storeFileLocked(file)
 		}
 		// Counted for the log line, then dropped: restoring them would advertise
 		// peers that are not connected. See the parity note above.
@@ -370,17 +376,26 @@ func (m *MemoryEngine) LoadSnapshot(path string) (SnapshotStats, error) {
 		}
 		stats.Clients += len(batch.Clients)
 	}
-	stats.Files = len(files)
+	stats.Files = tmp.count
 
 	m.mu.Lock()
-	// The name index is rebuilt with the records. A load runs at startup, before any
-	// session can search, so holding the lock for it costs nobody.
+	// The name index was built with the records in tmp. A load runs at startup,
+	// before any session can search, so swapping under the lock costs nobody.
 	//
 	// The files come back without sources rather than merged with what the file
 	// held, matching `online = 0`, and nextClientID keeps climbing so a restored
 	// StoreID can never be reissued to a live session — the memory-engine equivalent
 	// of clients.id AUTO_INCREMENT.
-	m.installFilesLocked(files)
+	m.files = tmp.files
+	m.more = map[uint32][]memSource{}
+	m.recs = tmp.recs
+	m.names = tmp.names
+	m.dead, m.free = nil, nil
+	m.count = tmp.count
+	m.layout++
+	for _, client := range m.clients {
+		client.offered = nil
+	}
 	if header.NextClientID > m.nextClientID {
 		m.nextClientID = header.NextClientID
 	}

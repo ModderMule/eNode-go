@@ -2,6 +2,7 @@ package memguard
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -10,7 +11,7 @@ import (
 // v1 reports a page-rounded MaxInt64 instead of "max".
 const noCgroupLimit = 1 << 62
 
-// cgroupFiles are read in order: cgroup v2, then v1.
+// cgroupFiles are read as fallback when /proc/self/cgroup does not name a v2 path.
 var cgroupFiles = []string{
 	"/sys/fs/cgroup/memory.max",
 	"/sys/fs/cgroup/memory/memory.limit_in_bytes",
@@ -28,6 +29,42 @@ func ParseCgroupLimit(content string) int64 {
 		return 0
 	}
 	return n
+}
+
+// readCgroupV2Limit parses /proc/self/cgroup content for the unified v2 entry
+// ("0::<path>"), walks from that cgroup up to cgroupRoot reading memory.max at
+// each ancestor, and returns the tightest (lowest positive) limit found.
+func readCgroupV2Limit(procCgroupContent, cgroupRoot string) int64 {
+	var rel string
+	for _, line := range strings.Split(procCgroupContent, "\n") {
+		line = strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(line, "0::"); ok {
+			rel = strings.TrimSpace(rest)
+			break
+		}
+	}
+	if rel == "" {
+		return 0
+	}
+	rel = filepath.Clean("/" + rel)
+	var tightest int64
+	for cur := rel; ; {
+		p := filepath.Join(cgroupRoot, strings.TrimPrefix(cur, "/"), "memory.max")
+		if b, err := os.ReadFile(p); err == nil {
+			if n := ParseCgroupLimit(string(b)); n > 0 && (tightest == 0 || n < tightest) {
+				tightest = n
+			}
+		}
+		if cur == "/" || cur == "." || cur == "" {
+			break
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return tightest
 }
 
 // readCgroupLimit is the first cgroup limit found among files, 0 when none is set.

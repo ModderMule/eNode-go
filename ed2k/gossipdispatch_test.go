@@ -63,8 +63,10 @@ func feed(t *testing.T, rt *ServerRuntime, conn *net.UDPConn, from string, packe
 	rt.UDPHandler(true)(packet, remote, conn)
 }
 
-// TestDispatchObfuscatedRegistrationVerifies covers the happy path through the
-// dispatcher: an obfuscated 0xA0 both admits and verifies the sender.
+// TestDispatchObfuscatedRegistrationAdmitsHint covers an inbound obfuscated 0xA0
+// through the dispatcher: it admits the sender as a hint without incrementing
+// RejectedPlaintext, while requiring outbound challenge-response probes before
+// promotion to peerVerified.
 func TestDispatchObfuscatedRegistrationVerifies(t *testing.T) {
 	rt, g := dispatchRuntime(t, true, nil)
 	conn := dispatchConn(t)
@@ -75,10 +77,14 @@ func TestDispatchObfuscatedRegistrationVerifies(t *testing.T) {
 	feed(t, rt, conn, "203.0.113.5", pkt.Bytes(), true)
 
 	p, ok := g.PeerByIP(net.ParseIP("203.0.113.5"))
+	stats := g.Stats()
 	t.Logf("input: obfuscated 0xA0 from 203.0.113.5 announcing port 4661")
-	t.Logf("output: known=%v state=%s verified=%d", ok, p.State, len(g.Verified()))
-	if !ok || p.State != peerVerified {
-		t.Fatalf("expected a verified peer, got known=%v state=%s", ok, p.State)
+	t.Logf("output: known=%v state=%s verified=%d rejectedPlaintext=%d", ok, p.State, len(g.Verified()), stats.RejectedPlaintext)
+	if !ok || p.State != peerSeen {
+		t.Fatalf("expected admitted hint (peerSeen), got known=%v state=%s", ok, p.State)
+	}
+	if stats.RejectedPlaintext != 0 {
+		t.Errorf("RejectedPlaintext = %d, want 0 for obfuscated 0xA0", stats.RejectedPlaintext)
 	}
 	if p.Addr.Port != 4661 {
 		t.Errorf("port = %d, want the announced 4661", p.Addr.Port)

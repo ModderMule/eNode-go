@@ -518,7 +518,7 @@ func (c *Conn) preSetup() {
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
 	c.initialStream = newInitialCryptoStream(c.perspective == protocol.PerspectiveClient)
 	c.handshakeStream = newCryptoStream()
-	c.sendQueue = newSendQueue(c.conn)
+	c.sendQueue = newSendQueue(c.conn, c.destroyImpl)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
@@ -562,7 +562,9 @@ func (c *Conn) preSetup() {
 
 	c.receivedPacketHandler = *ackhandler.NewReceivedPacketHandler(c.logger)
 
-	c.datagramQueue = newDatagramQueue(c.scheduleSending, c.logger, c.qlogger)
+	if c.config.EnableDatagrams {
+		c.datagramQueue = newDatagramQueue(c.scheduleSending, c.logger, c.qlogger)
+	}
 	c.connState.Version = c.version
 }
 
@@ -590,11 +592,6 @@ func (c *Conn) run() (err error) {
 	if err := c.handleHandshakeEvents(monotime.Now()); err != nil {
 		return err
 	}
-	go func() {
-		if err := c.sendQueue.Run(); err != nil {
-			c.destroyImpl(err)
-		}
-	}()
 
 	if c.perspective == protocol.PerspectiveClient {
 		c.scheduleSending() // so the ClientHello actually gets sent
@@ -936,12 +933,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		c.mtuDiscoverer.Start(now)
 	}
 	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(c.conn)
-	go func() {
-		if err := c.sendQueue.Run(); err != nil {
-			c.destroyImpl(err)
-		}
-	}()
+	c.sendQueue = newSendQueue(c.conn, c.destroyImpl)
 }
 
 func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
@@ -1312,10 +1304,10 @@ func (c *Conn) handleShortHeaderPacket(
 	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
 		c.mtuDiscoverer.Start(p.rcvTime)
 	}
+	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
 	if c.config.OnPathSwitch != nil {
 		c.config.OnPathSwitch(c, p.remoteAddr)
 	}
-	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
 	return true, nil
 }
 
@@ -2165,7 +2157,9 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 			ErrorMessage: "DATAGRAM frame too large",
 		}
 	}
-	c.datagramQueue.HandleDatagramFrame(f)
+	if c.datagramQueue != nil {
+		c.datagramQueue.HandleDatagramFrame(f)
+	}
 	return nil
 }
 

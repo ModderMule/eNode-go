@@ -27,6 +27,13 @@ type MongoConfig struct {
 	URI      string
 	Database string
 	Timeout  time.Duration
+	// MinPoolSize keeps warm connections open to remote MongoDB hosts. Zero defaults to 4.
+	MinPoolSize uint64
+	// MaxConnIdleTime closes idle connections before NAT/firewall idle timeouts. Zero defaults to 2m.
+	MaxConnIdleTime time.Duration
+	// SkipFullTextIndex omits/drops sources.name_text when Manticore serves all searches
+	// (fallbackToEngine: false), saving WiredTiger RAM and offer write overhead.
+	SkipFullTextIndex bool
 	// Guard bounds the waiting operations and refuses work while the database is
 	// unreachable; see GuardConfig. Timeout is the deadline of one operation.
 	Guard GuardConfig
@@ -36,11 +43,12 @@ type MongoConfig struct {
 }
 
 type MongoDBEngine struct {
-	cfg     MongoConfig
-	guard   *dbGuard
-	client  *mongo.Client
-	db      *mongo.Database
-	servers []Server
+	cfg       MongoConfig
+	guard     *dbGuard
+	client    *mongo.Client
+	db        *mongo.Database
+	serversMu sync.RWMutex
+	servers   []Server
 
 	// offered counts, per user hash of a connected session, the files it sources
 	// now: what OfferedCount answers without a round-trip. Connect starts it,
@@ -76,7 +84,13 @@ func NewMongoDBEngine(cfg MongoConfig) (*MongoDBEngine, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
-	m := &MongoDBEngine{cfg: cfg, offered: map[string]int{}, guard: newDBGuard("mongodb", cfg.Guard, nil)}
+	if cfg.MinPoolSize == 0 {
+		cfg.MinPoolSize = 4
+	}
+	if cfg.MaxConnIdleTime <= 0 {
+		cfg.MaxConnIdleTime = 2 * time.Minute
+	}
+	m := &MongoDBEngine{cfg: cfg, offered: map[string]int{}, guard: newDBGuard("mongodb", cfg.Guard, mongoOutage)}
 	// From the clock, so a token is larger than any an earlier run left behind.
 	m.offerSeq.Store(time.Now().UnixNano())
 	return m, nil
@@ -90,14 +104,23 @@ func (m *MongoDBEngine) ensureDB() error {
 }
 
 func (m *MongoDBEngine) Init() error {
-	client, err := mongo.Connect(options.Client().ApplyURI(m.cfg.URI))
+	// Set compression, pool warm-up, and timeout defaults before ApplyURI so any
+	// explicit query parameters in the operator's URI still win.
+	clientOpts := options.Client().
+		SetCompressors([]string{"zstd", "snappy", "zlib"}).
+		SetMinPoolSize(m.cfg.MinPoolSize).
+		SetMaxConnIdleTime(m.cfg.MaxConnIdleTime).
+		SetConnectTimeout(5 * time.Second).
+		SetServerSelectionTimeout(m.cfg.Timeout).
+		ApplyURI(m.cfg.URI)
+	client, err := mongo.Connect(clientOpts)
 	if err != nil {
 		return err
 	}
 	// The connect gets the configured deadline to itself: an unreachable database
 	// should fail the start quickly. The resets below are bounded by
 	// startupResetTimeout instead, because they scale with the collections.
-	pingCtx, pingCancel := m.opContext()
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
 	err = client.Ping(pingCtx, nil)
 	pingCancel()
 	if err != nil {
@@ -124,7 +147,7 @@ func (m *MongoDBEngine) Init() error {
 
 	// Its own deadline: one listIndexes per collection, plus a create or drop only
 	// where the database differs from mongoIndexes.
-	indexCtx, indexCancel := m.opContext()
+	indexCtx, indexCancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
 	created, dropped, err := m.ensureIndexes(indexCtx)
 	indexCancel()
 	if len(created) > 0 {
@@ -143,7 +166,7 @@ func (m *MongoDBEngine) Close() error {
 	if m.client == nil {
 		return nil
 	}
-	ctx, cancel := m.opContext()
+	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
 	defer cancel()
 	return m.client.Disconnect(ctx)
 }
@@ -157,9 +180,12 @@ func (m *MongoDBEngine) ClientsCountChecked() (int, error) {
 	if err := m.ensureDB(); err != nil {
 		return 0, err
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return 0, err
+	}
 	n, err := m.db.Collection("clients").CountDocuments(ctx, bson.M{"online": true})
+	done(err)
 	if err != nil {
 		return 0, err
 	}
@@ -172,11 +198,14 @@ func (m *MongoDBEngine) ReleaseOrphans(held func(hash []byte) bool) ([][]byte, e
 	if err := m.ensureDB(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := m.opContext()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil, err
+	}
 	cur, err := m.db.Collection("clients").Find(ctx, bson.M{"online": true},
 		options.Find().SetProjection(bson.M{"hash": 1, "id_ed2k": 1, "port": 1}))
 	if err != nil {
-		cancel()
+		done(err)
 		return nil, err
 	}
 	var docs []struct {
@@ -185,7 +214,7 @@ func (m *MongoDBEngine) ReleaseOrphans(held func(hash []byte) bool) ([][]byte, e
 		Port   uint16 `bson:"port"`
 	}
 	err = cur.All(ctx, &docs)
-	cancel()
+	done(err)
 	if err != nil {
 		return nil, err
 	}
@@ -204,9 +233,12 @@ func (m *MongoDBEngine) IsConnected(info ClientInfo) bool {
 	if err := m.ensureDB(); err != nil {
 		return false
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return false
+	}
 	n, err := m.db.Collection("clients").CountDocuments(ctx, bson.M{"hash": info.Hash, "online": true})
+	done(err)
 	return err == nil && n > 0
 }
 
@@ -215,8 +247,10 @@ func (m *MongoDBEngine) Connect(info ClientInfo) (uint64, error) {
 		return 0, err
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return 0, err
+	}
 	doc := bson.M{
 		"hash":           info.Hash,
 		"id_ed2k":        info.ID,
@@ -228,19 +262,14 @@ func (m *MongoDBEngine) Connect(info ClientInfo) (uint64, error) {
 		"online":         true,
 		"time_login":     time.Now(),
 	}
-	_, err := m.db.Collection("clients").UpdateOne(
+	_, err = m.db.Collection("clients").UpdateOne(
 		ctx,
 		bson.M{"hash": info.Hash},
 		bson.M{"$set": doc},
 		options.UpdateOne().SetUpsert(true),
 	)
+	done(err)
 	if err != nil {
-		return 0, err
-	}
-	var got struct {
-		IDEd2K uint32 `bson:"id_ed2k"`
-	}
-	if err := m.db.Collection("clients").FindOne(ctx, bson.M{"hash": info.Hash}).Decode(&got); err != nil {
 		return 0, err
 	}
 	// A client's sources outlive its session, offline. None is online at this
@@ -251,7 +280,7 @@ func (m *MongoDBEngine) Connect(info ClientInfo) (uint64, error) {
 	}
 	m.offered[string(info.Hash)] = 0
 	m.offeredMu.Unlock()
-	return uint64(got.IDEd2K), nil
+	return uint64(info.ID), nil
 }
 
 func (m *MongoDBEngine) Disconnect(info ClientInfo) {
@@ -259,8 +288,6 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 		return
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := m.opContext()
-	defer cancel()
 	// Match on the user hash, not the ed2k ID. An ID is reassigned to a different
 	// user once the address is recycled, so an ID-keyed update could flip the
 	// wrong client offline and would miss the rows of a client that reconnected
@@ -278,13 +305,27 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 	// different ages from the same configured TTL: Mongo would measure from last
 	// *login* while MySQL measures from last *disconnect*.
 	now := time.Now()
-	if _, err := m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
-		bson.M{"$set": bson.M{"online": false, "time_login": now}}); err != nil {
+	if ctx, done, err := m.opAcquire(); err != nil {
 		logging.Errorf("mongodb disconnect client hash=%x failed: %v", info.Hash, err)
+	} else {
+		_, err = m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
+			bson.M{"$set": bson.M{"online": false, "time_login": now}})
+		done(err)
+		if err != nil {
+			logging.Errorf("mongodb disconnect client hash=%x failed: %v", info.Hash, err)
+		}
 	}
-	if _, err := m.db.Collection("sources").UpdateMany(ctx, bson.M{"client_hash": info.Hash},
-		bson.M{"$set": bson.M{"online": false, "time_offer": now}, "$unset": bson.M{"live": ""}}); err != nil {
+	// Filter online: true so historical offline sources are not touched and their
+	// time_offer continues aging toward stale cleanup.
+	if ctx, done, err := m.opAcquire(); err != nil {
 		logging.Errorf("mongodb disconnect sources hash=%x failed: %v", info.Hash, err)
+	} else {
+		_, err = m.db.Collection("sources").UpdateMany(ctx, bson.M{"client_hash": info.Hash, "online": true},
+			bson.M{"$set": bson.M{"online": false, "time_offer": now}, "$unset": bson.M{"live": ""}})
+		done(err)
+		if err != nil {
+			logging.Errorf("mongodb disconnect sources hash=%x failed: %v", info.Hash, err)
+		}
 	}
 	// A search result names files.source_id/source_port as one source. Left on a
 	// client that is gone, it points at whoever holds that LowID next; clear it on
@@ -292,15 +333,20 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 	if info.ID == 0 {
 		return
 	}
-	if err := m.setResultSource(ctx, info.Hash, info.ID, info.Port, 0, 0); err != nil {
+	if err := m.setResultSource(info.Hash, info.ID, info.Port, 0, 0); err != nil {
 		logging.Errorf("mongodb disconnect result source hash=%x failed: %v", info.Hash, err)
 	}
 }
 
 // setResultSource names newID:newPort as the result source of the files client hash
-// offers that name oldID:oldPort.
-func (m *MongoDBEngine) setResultSource(ctx context.Context, hash []byte, oldID uint32, oldPort uint16, newID uint32, newPort uint16) error {
+// offers that name oldID:oldPort. Acquires one guard slot per DB round-trip (never nested).
+func (m *MongoDBEngine) setResultSource(hash []byte, oldID uint32, oldPort uint16, newID uint32, newPort uint16) error {
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return err
+	}
 	hashes, err := m.db.Collection("sources").Distinct(ctx, "file_hash", bson.M{"client_hash": hash}).Raw()
+	done(err)
 	if err != nil {
 		return err
 	}
@@ -316,11 +362,14 @@ func (m *MongoDBEngine) setResultSource(ctx context.Context, hash []byte, oldID 
 		in[i] = v
 	}
 	for _, chunk := range chunkAny(in, disconnectChunk) {
-		chunkCtx, chunkCancel := m.opContext()
-		_, err := m.db.Collection("files").UpdateMany(chunkCtx,
+		chunkCtx, chunkDone, err := m.opAcquire()
+		if err != nil {
+			return err
+		}
+		_, err = m.db.Collection("files").UpdateMany(chunkCtx,
 			bson.M{"hash": bson.M{"$in": chunk}, "source_id": oldID, "source_port": oldPort},
 			bson.M{"$set": bson.M{"source_id": newID, "source_port": newPort}})
-		chunkCancel()
+		chunkDone(err)
 		if err != nil {
 			return err
 		}
@@ -338,16 +387,20 @@ func (m *MongoDBEngine) UpdateClient(oldID uint32, oldPort uint16, info ClientIn
 		return nil
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := m.opContext()
-	defer cancel()
-	if _, err := m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
-		bson.M{"$set": bson.M{"id_ed2k": info.ID, "port": info.Port}}); err != nil {
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return err
+	}
+	_, err = m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
+		bson.M{"$set": bson.M{"id_ed2k": info.ID, "port": info.Port}})
+	done(err)
+	if err != nil {
 		return err
 	}
 	if oldID == 0 {
 		return nil
 	}
-	return m.setResultSource(ctx, info.Hash, oldID, oldPort, info.ID, info.Port)
+	return m.setResultSource(info.Hash, oldID, oldPort, info.ID, info.Port)
 }
 
 // UpdateClientIPv6 rewrites the client document's ipv6 and ipv6_reachable; sources
@@ -360,10 +413,13 @@ func (m *MongoDBEngine) UpdateClientIPv6(info ClientInfo) error {
 		return nil
 	}
 	defer m.sessions.lock(info.Hash)()
-	ctx, cancel := m.opContext()
-	defer cancel()
-	_, err := m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return err
+	}
+	_, err = m.db.Collection("clients").UpdateOne(ctx, bson.M{"hash": info.Hash},
 		bson.M{"$set": bson.M{"ipv6": nullableIPv6(info.IPv6), "ipv6_reachable": info.IPv6Reachable}})
+	done(err)
 	return err
 }
 
@@ -404,9 +460,12 @@ func (m *MongoDBEngine) FilesCount() int {
 	if err := m.ensureDB(); err != nil {
 		return 0
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return 0
+	}
 	n, err := m.db.Collection("files").CountDocuments(ctx, bson.M{})
+	done(err)
 	if err != nil {
 		return 0
 	}
@@ -424,9 +483,12 @@ func (m *MongoDBEngine) FilesCountEstimateChecked() (int, error) {
 	if err := m.ensureDB(); err != nil {
 		return 0, err
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return 0, err
+	}
 	n, err := m.db.Collection("files").EstimatedDocumentCount(ctx)
+	done(err)
 	if err != nil {
 		return 0, err
 	}
@@ -462,17 +524,23 @@ func (m *MongoDBEngine) AddFiles(files []File, clientInfo ClientInfo) {
 		if err == nil {
 			continue
 		}
-		if len(chunk) > 1 {
+		if len(chunk) > 1 && isDataFallbackError(err, mongoOutage) {
 			logging.Warnf("mongodb add files batch of %d client=%x failed, retrying one by one: %v",
 				len(chunk), clientInfo.Hash, err)
 			for _, file := range chunk {
 				if err := m.addFilesChunk([]File{file}, clientInfo); err != nil {
 					logMongoAddFileError(file, clientInfo, err)
+					if !isDataFallbackError(err, mongoOutage) {
+						return
+					}
 				}
 			}
 			continue
 		}
 		logMongoAddFileError(chunk[0], clientInfo, err)
+		if !isDataFallbackError(err, mongoOutage) {
+			return
+		}
 	}
 }
 
@@ -480,22 +548,30 @@ func (m *MongoDBEngine) GetSources(fileHash []byte, fileSize uint64) []Source {
 	if err := m.ensureDB(); err != nil {
 		return nil
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
-	return m.getSourcesByFile(ctx, fileHash, fileSize)
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
+	sources, qerr := m.getSourcesByFile(ctx, fileHash, fileSize)
+	done(qerr)
+	return sources
 }
 
 func (m *MongoDBEngine) GetSourcesByHash(fileHash []byte) []Source {
 	if err := m.ensureDB(); err != nil {
 		return nil
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
-	return m.lookupSources(ctx, bson.M{"file_hash": fileHash, "online": true})
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
+	sources, qerr := m.lookupSources(ctx, bson.M{"file_hash": fileHash, "online": true})
+	done(qerr)
+	return sources
 }
 
-func (m *MongoDBEngine) getSourcesByFile(ctx context.Context, fileHash []byte, fileSize uint64) []Source {
-	return m.lookupSources(ctx, bson.M{"file_hash": fileHash, "file_size": fileSize, "online": true})
+func (m *MongoDBEngine) getSourcesByFile(ctx context.Context, fileHash []byte, fileSize uint64) ([]Source, error) {
+	return m.lookupSources(ctx, bson.M{"file_hash": fileHash, "file_size": clampInt64(fileSize), "online": true})
 }
 
 func (m *MongoDBEngine) SharedFiles(hashes [][]byte) []File {
@@ -509,8 +585,10 @@ func (m *MongoDBEngine) SharedFiles(hashes [][]byte) []File {
 	for i, hash := range hashes {
 		in[i] = hash
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
 	// From the sources, as the searches are: an online source is what makes a file
 	// shared now, and file_hash leads the {file_hash, file_size} index.
 	pipeline := mongo.Pipeline{
@@ -520,11 +598,14 @@ func (m *MongoDBEngine) SharedFiles(hashes [][]byte) []File {
 	pipeline = append(pipeline, mongoFileCounterStages()...)
 	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline)
 	if err != nil {
+		done(err)
 		logging.Errorf("mongodb shared files lookup of %d hash(es) failed: %v", len(hashes), err)
 		return nil
 	}
-	defer cur.Close(ctx)
-	return decodeMongoSearchFiles(ctx, cur)
+	files, cerr := decodeMongoSearchFiles(ctx, cur)
+	_ = cur.Close(ctx)
+	done(cerr)
+	return files
 }
 
 // RelatedFiles answers a related search (see storage/related.go) in two
@@ -550,14 +631,17 @@ func (m *MongoDBEngine) RelatedFiles(seeds []FileKey, minClients, maxClients int
 		}
 		or = append(or, bson.M{"file_hash": seed.Hash, "file_size": seed.Size})
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
 	cur, err := m.db.Collection("sources").Aggregate(ctx, mongo.Pipeline{
 		{{Key: "$match", Value: bson.M{"$or": or, "online": true}}},
 		{{Key: "$group", Value: bson.M{"_id": "$client_hash"}}},
 		{{Key: "$limit", Value: maxClients}},
 	})
 	if err != nil {
+		done(err)
 		logging.Errorf("mongodb related search: clients of %d seed(s) failed: %v", len(seeds), err)
 		return nil
 	}
@@ -570,8 +654,14 @@ func (m *MongoDBEngine) RelatedFiles(seeds []FileKey, minClients, maxClients int
 			users = append(users, doc.ID)
 		}
 	}
-	cur.Close(ctx)
-	if len(users) < minClients {
+	cerr := cur.Err()
+	_ = cur.Close(ctx)
+	done(cerr)
+	if cerr != nil || len(users) < minClients {
+		return nil
+	}
+	ctx, done, err = m.opAcquire()
+	if err != nil {
 		return nil
 	}
 	group := mongoSearchGroup(false, false)
@@ -586,10 +676,10 @@ func (m *MongoDBEngine) RelatedFiles(seeds []FileKey, minClients, maxClients int
 	pipeline = append(pipeline, bson.D{{Key: "$match", Value: bson.M{"sources": bson.M{"$gt": 0}}}})
 	cur, err = m.db.Collection("sources").Aggregate(ctx, pipeline)
 	if err != nil {
+		done(err)
 		logging.Errorf("mongodb related search: files of %d client(s) failed: %v", len(users), err)
 		return nil
 	}
-	defer cur.Close(ctx)
 	var out []relatedFile
 	for cur.Next(ctx) {
 		var doc mongoSearchDoc
@@ -597,6 +687,9 @@ func (m *MongoDBEngine) RelatedFiles(seeds []FileKey, minClients, maxClients int
 			out = append(out, relatedFile{file: doc.file(), clients: doc.Rel})
 		}
 	}
+	cerr = cur.Err()
+	_ = cur.Close(ctx)
+	done(cerr)
 	return rankRelated(out)
 }
 
@@ -618,8 +711,12 @@ func (m *MongoDBEngine) BrowseFiles(cursor []byte, limit int) ([]File, []byte, e
 		return nil, nil, err
 	}
 	limit = browseLimit(limit)
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil, nil, err
+	}
+	var retErr error
+	defer func() { done(retErr) }()
 	// The limit comes before the join, so a page reads limit files and at most one
 	// source each. files.sources counts the sources of clients that have gone too,
 	// until the cleanup sweep takes them, so a file without an online source is
@@ -649,6 +746,7 @@ func (m *MongoDBEngine) BrowseFiles(cursor []byte, limit int) ([]File, []byte, e
 	cur, err := m.db.Collection("files").Aggregate(ctx, pipeline,
 		options.Aggregate().SetBatchSize(int32(limit+1)))
 	if err != nil {
+		retErr = err
 		logging.Errorf("mongodb browse files failed: %v", err)
 		return nil, nil, err
 	}
@@ -675,6 +773,7 @@ func (m *MongoDBEngine) BrowseFiles(cursor []byte, limit int) ([]File, []byte, e
 			} `bson:"src"`
 		}
 		if err := cur.Decode(&doc); err != nil {
+			retErr = err
 			logging.Errorf("mongodb browse files decode failed: %v", err)
 			return nil, nil, err
 		}
@@ -690,6 +789,7 @@ func (m *MongoDBEngine) BrowseFiles(cursor []byte, limit int) ([]File, []byte, e
 		})
 	}
 	if err := cur.Err(); err != nil {
+		retErr = err
 		return nil, nil, err
 	}
 	if read < limit {
@@ -720,8 +820,12 @@ func (m *MongoDBEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource
 		return nil, nil, err
 	}
 	limit = browseLimit(limit)
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil, nil, err
+	}
+	var retErr error
+	defer func() { done(retErr) }()
 	// The limit comes before the join, so a page reads limit sources and one client
 	// each, through the unique clients.hash index.
 	pipeline := mongo.Pipeline{
@@ -738,6 +842,7 @@ func (m *MongoDBEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource
 	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
 		options.Aggregate().SetBatchSize(int32(limit+1)))
 	if err != nil {
+		retErr = err
 		logging.Errorf("mongodb browse sources failed: %v", err)
 		return nil, nil, err
 	}
@@ -764,10 +869,12 @@ func (m *MongoDBEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource
 			Complete   bool          `bson:"complete"`
 			TimeOffer  time.Time     `bson:"time_offer"`
 			Client     []struct {
-				Port uint16 `bson:"port"`
+				IDEd2K uint32 `bson:"id_ed2k"`
+				Port   uint16 `bson:"port"`
 			} `bson:"client"`
 		}
 		if err := cur.Decode(&doc); err != nil {
+			retErr = err
 			logging.Errorf("mongodb browse sources decode failed: %v", err)
 			return nil, nil, err
 		}
@@ -786,12 +893,17 @@ func (m *MongoDBEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource
 		if doc.Complete {
 			s.File.Completed = 1
 		}
+		// Read the client's current id_ed2k and port from the joined client row so
+		// UpdateClient (firewall recheck HighID promotion) is never reverted by a stale
+		// sources.client_ed2k copy during Manticore reconcile.
 		if len(doc.Client) > 0 {
+			s.ClientID = doc.Client[0].IDEd2K
 			s.ClientPort = doc.Client[0].Port
 		}
 		out = append(out, s)
 	}
 	if err := cur.Err(); err != nil {
+		retErr = err
 		return nil, nil, err
 	}
 	if read < limit {
@@ -808,8 +920,10 @@ func (m *MongoDBEngine) FindByNameContains(term string) []File {
 	if err := m.ensureDB(); err != nil {
 		return nil
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
 	// One aggregate. This was a find of up to 255 sources followed by a files
 	// FindOne per distinct file — up to 256 round-trips for one call.
 	pipeline := mongo.Pipeline{
@@ -824,11 +938,14 @@ func (m *MongoDBEngine) FindByNameContains(term string) []File {
 	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
 		options.Aggregate().SetBatchSize(255+1))
 	if err != nil {
+		done(err)
 		logging.Errorf("mongodb find by name %q failed: %v", term, err)
 		return nil
 	}
-	defer cur.Close(ctx)
-	return decodeMongoSearchFiles(ctx, cur)
+	files, cerr := decodeMongoSearchFiles(ctx, cur)
+	_ = cur.Close(ctx)
+	done(cerr)
+	return files
 }
 
 func (m *MongoDBEngine) FindBySearch(expr *SearchExpr) []File {
@@ -842,8 +959,10 @@ func (m *MongoDBEngine) FindBySearch(expr *SearchExpr) []File {
 	if !ok {
 		return nil
 	}
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
 
 	// The batch holds every result the pipeline can return, so the reply ends the
 	// cursor. The server's default first batch is 101 documents, which cost every
@@ -852,11 +971,14 @@ func (m *MongoDBEngine) FindBySearch(expr *SearchExpr) []File {
 	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
 		options.Aggregate().SetAllowDiskUse(true).SetBatchSize(MaxSearchResults+1))
 	if err != nil {
+		done(err)
 		logging.Errorf("mongodb search aggregate failed: %v", err)
 		return nil
 	}
-	defer cur.Close(ctx)
-	return decodeMongoSearchFiles(ctx, cur)
+	files, cerr := decodeMongoSearchFiles(ctx, cur)
+	_ = cur.Close(ctx)
+	done(cerr)
+	return files
 }
 
 // mongoSourceConjunctFilter builds an optional pre-$lookup filter on the sources
@@ -953,9 +1075,9 @@ func mongoFilterNode(expr *SearchExpr) (filter bson.M, needsFile, prune bool) {
 		case searchTypeFileType:
 			return bson.M{"type": NormalizeSearchFileType(expr.ValueString)}, false, false
 		case searchTypeExt:
-			return bson.M{"ext": expr.ValueString}, false, false
+			return bson.M{"ext": strings.ToLower(expr.ValueString)}, false, false
 		case searchTypeCodec:
-			return bson.M{"codec": expr.ValueString}, false, false
+			return bson.M{"codec": bson.M{"$regex": "^" + regexp.QuoteMeta(expr.ValueString) + "$", "$options": "i"}}, false, false
 		default:
 			if field, ok := mediaStringField(expr.TagType); ok {
 				return bson.M{field: bson.M{"$regex": regexp.QuoteMeta(expr.ValueString), "$options": "i"}}, false, false
@@ -971,13 +1093,13 @@ func mongoFilterNode(expr *SearchExpr) (filter bson.M, needsFile, prune bool) {
 		if !ok {
 			return nil, false, true
 		}
-		return bson.M{field: bson.M{mongoOperators[op]: expr.ValueUint}}, needsFile, false
+		return bson.M{field: bson.M{mongoOperators[op]: clampInt64(expr.ValueUint)}}, needsFile, false
 	case SearchHash:
 		// On the source documents, served by the {file_hash, file_size} index.
 		if expr.ValueUint == 0 {
 			return bson.M{"file_hash": []byte(expr.ValueString)}, false, false
 		}
-		return bson.M{"file_hash": []byte(expr.ValueString), "file_size": expr.ValueUint}, false, false
+		return bson.M{"file_hash": []byte(expr.ValueString), "file_size": clampInt64(expr.ValueUint)}, false, false
 	case SearchAnd, SearchOr, SearchAndNot:
 		l, lNeedsFile, lPrune := mongoFilterNode(expr.Left)
 		r, rNeedsFile, rPrune := mongoFilterNode(expr.Right)
@@ -1065,9 +1187,12 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 
 	// The hashes of clients about to go, so their sources can be removed too.
 	// Mongo has no foreign keys, so there is no cascade to rely on.
-	ctx, cancel := m.opContext()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return result, err
+	}
 	hashes, err := m.staleClientHashes(ctx, staleClients)
-	cancel()
+	done(err)
 	if err != nil {
 		return result, err
 	}
@@ -1090,9 +1215,12 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		if i == 0 {
 			sources = staleSources
 		}
-		ctx, cancel = m.opContext()
+		ctx, done, err = m.opAcquire()
+		if err != nil {
+			return result, err
+		}
 		keys, err := m.affectedFileKeys(ctx, sources, chunk)
-		cancel()
+		done(err)
 		if err != nil {
 			return result, err
 		}
@@ -1108,9 +1236,12 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 	for _, chunk := range chunks {
 		// online: false, like staleClients below: a client that reconnected since its
 		// hash was read has marked its sources online again, and they stay.
-		ctx, cancel = m.opContext()
+		ctx, done, err = m.opAcquire()
+		if err != nil {
+			return result, err
+		}
 		res, err := m.db.Collection("sources").DeleteMany(ctx, bson.M{"client_hash": bson.M{"$in": chunk}, "online": false})
-		cancel()
+		done(err)
 		if err != nil {
 			return result, err
 		}
@@ -1122,17 +1253,23 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		for k, v := range staleClients {
 			clients[k] = v
 		}
-		ctx, cancel = m.opContext()
+		ctx, done, err = m.opAcquire()
+		if err != nil {
+			return result, err
+		}
 		res, err = m.db.Collection("clients").DeleteMany(ctx, clients)
-		cancel()
+		done(err)
 		if err != nil {
 			return result, err
 		}
 		result.Clients += int(res.DeletedCount)
 	}
-	ctx, cancel = m.opContext()
+	ctx, done, err = m.opAcquire()
+	if err != nil {
+		return result, err
+	}
 	res, err := m.db.Collection("sources").DeleteMany(ctx, staleSources)
-	cancel()
+	done(err)
 	if err != nil {
 		return result, err
 	}
@@ -1154,9 +1291,12 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		// invisible to every search, which joins sources to files. The offer stamps
 		// time_offer before it writes any source, so a file past the cutoff has no
 		// offer in flight.
-		ctx, cancel = m.opContext()
+		ctx, done, err = m.opAcquire()
+		if err != nil {
+			return result, err
+		}
 		res, err = m.db.Collection("files").DeleteMany(ctx, bson.M{"sources": 0, "time_offer": bson.M{"$lt": cutoff}})
-		cancel()
+		done(err)
 		if err != nil {
 			return result, err
 		}
@@ -1166,20 +1306,28 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 }
 
 func (m *MongoDBEngine) ServersCount() int {
+	m.serversMu.RLock()
+	defer m.serversMu.RUnlock()
 	return len(m.servers)
 }
 
 func (m *MongoDBEngine) AddServer(server Server) {
+	m.serversMu.Lock()
+	defer m.serversMu.Unlock()
 	m.servers, _ = appendUniqueServer(m.servers, server)
 }
 
 func (m *MongoDBEngine) RemoveServer(server Server) bool {
+	m.serversMu.Lock()
+	defer m.serversMu.Unlock()
 	var removed bool
 	m.servers, removed = removeServer(m.servers, server)
 	return removed
 }
 
 func (m *MongoDBEngine) ServersAll() []Server {
+	m.serversMu.RLock()
+	defer m.serversMu.RUnlock()
 	return append([]Server(nil), m.servers...)
 }
 
@@ -1349,7 +1497,7 @@ func removeTextLeaf(expr *SearchExpr) (string, *SearchExpr, bool) {
 // a stale source row could bind to whichever client currently holds that address
 // and return that client's hash and port. Joining on the user hash cannot
 // mis-bind, and mirrors the MySQL engine's INNER JOIN on clients.id.
-func (m *MongoDBEngine) lookupSources(ctx context.Context, match bson.M) []Source {
+func (m *MongoDBEngine) lookupSources(ctx context.Context, match bson.M) ([]Source, error) {
 	// The batch holds every document the pipeline can return, so the reply ends the
 	// cursor: with the server's default first batch of 101, every file with more
 	// online sources than that cost a getMore.
@@ -1357,7 +1505,7 @@ func (m *MongoDBEngine) lookupSources(ctx context.Context, match bson.M) []Sourc
 		options.Aggregate().SetBatchSize(MaxWireSources+1))
 	if err != nil {
 		logging.Errorf("mongodb source lookup failed (match=%v): %v", match, err)
-		return nil
+		return nil, err
 	}
 	defer cur.Close(ctx)
 
@@ -1373,7 +1521,7 @@ func (m *MongoDBEngine) lookupSources(ctx context.Context, match bson.M) []Sourc
 	}
 	if err := cur.All(ctx, &docs); err != nil {
 		logging.Errorf("mongodb decode sources failed: %v", err)
-		return nil
+		return nil, err
 	}
 	out := make([]Source, 0, len(docs))
 	for _, d := range docs {
@@ -1386,7 +1534,7 @@ func (m *MongoDBEngine) lookupSources(ctx context.Context, match bson.M) []Sourc
 			IPv6Reachable: d.Client.IPv6Reachable,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // mongoWholeResultBatch asks for a read's whole result in the first reply, for reads
@@ -1487,9 +1635,16 @@ func (m *MongoDBEngine) addFilesChunk(files []File, clientInfo ClientInfo) error
 			SetUpdate(bson.M{"$set": bson.M{"hash": file.Hash, "size": file.Size, "time_offer": now}}).
 			SetUpsert(true)
 	}
-	ctx, cancel := m.opContext()
-	failedFiles, err := bulkFailures(m.db.Collection("files").BulkWrite(ctx, fileModels, options.BulkWrite().SetOrdered(false)))
-	cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return fmt.Errorf("upsert files: %w", err)
+	}
+	res, bulkErr := m.db.Collection("files").BulkWrite(ctx, fileModels, options.BulkWrite().SetOrdered(false))
+	done(bulkErr)
+	// Ignore E11000 duplicate-key races on concurrent first-time upserts of the
+	// same (hash, size): the winning client already created the file document, so
+	// this client's source must still be stored.
+	failedFiles, err := bulkFailures(res, bulkErr, true)
 	if err != nil {
 		return fmt.Errorf("upsert files: %w", err)
 	}
@@ -1534,9 +1689,13 @@ func (m *MongoDBEngine) addFilesChunk(files []File, clientInfo ClientInfo) error
 	if len(sourceModels) == 0 {
 		return nil
 	}
-	ctx, cancel = m.opContext()
-	failedSources, err := bulkFailures(m.db.Collection("sources").BulkWrite(ctx, sourceModels, options.BulkWrite().SetOrdered(false)))
-	cancel()
+	ctx, done, err = m.opAcquire()
+	if err != nil {
+		return fmt.Errorf("upsert sources: %w", err)
+	}
+	res, bulkErr = m.db.Collection("sources").BulkWrite(ctx, sourceModels, options.BulkWrite().SetOrdered(false))
+	done(bulkErr)
+	failedSources, err := bulkFailures(res, bulkErr, false)
 	if err != nil {
 		return fmt.Errorf("upsert sources: %w", err)
 	}
@@ -1564,12 +1723,15 @@ func (m *MongoDBEngine) addFilesChunk(files []File, clientInfo ClientInfo) error
 // onlineSources returns which files, among those with one of hashes, the client
 // sources online now.
 func (m *MongoDBEngine) onlineSources(clientHash []byte, hashes []any) (map[offerKey]struct{}, error) {
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil, err
+	}
 	cur, err := m.db.Collection("sources").Find(ctx,
 		bson.M{"file_hash": bson.M{"$in": hashes}, "client_hash": clientHash, "online": true},
 		options.Find().SetProjection(bson.M{"_id": 0, "file_hash": 1, "file_size": 1}).SetBatchSize(int32(len(hashes)+1)))
 	if err != nil {
+		done(err)
 		return nil, err
 	}
 	var docs []struct {
@@ -1578,6 +1740,7 @@ func (m *MongoDBEngine) onlineSources(clientHash []byte, hashes []any) (map[offe
 	}
 	err = cur.All(ctx, &docs)
 	_ = cur.Close(ctx)
+	done(err)
 	if err != nil {
 		return nil, err
 	}
@@ -1611,8 +1774,10 @@ func (m *MongoDBEngine) refreshFileCounters(keys []fileKey, src *counterSource, 
 
 	// Matched on file_hash alone, which leads the {file_hash, file_size} index; the
 	// same hash at a size outside keys is grouped too and ignored below.
-	ctx, cancel := m.opContext()
-	defer cancel()
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return 0, fmt.Errorf("aggregate counters: %w", err)
+	}
 	// The batch size is set so every group arrives with the aggregate's reply. The
 	// server's default first batch is 101 documents, which would cost a 200-file offer
 	// a getMore. One more than len(keys), not len(keys): a batch the results fill
@@ -1637,6 +1802,7 @@ func (m *MongoDBEngine) refreshFileCounters(keys []fileKey, src *counterSource, 
 		{{Key: "$group", Value: group}},
 	}, options.Aggregate().SetBatchSize(int32(len(keys)+1)))
 	if err != nil {
+		done(err)
 		return 0, fmt.Errorf("aggregate counters: %w", err)
 	}
 	var groups []struct {
@@ -1650,6 +1816,7 @@ func (m *MongoDBEngine) refreshFileCounters(keys []fileKey, src *counterSource, 
 	}
 	err = cur.All(ctx, &groups)
 	_ = cur.Close(ctx)
+	done(err)
 	if err != nil {
 		return 0, fmt.Errorf("decode counters: %w", err)
 	}
@@ -1672,9 +1839,13 @@ func (m *MongoDBEngine) refreshFileCounters(keys []fileKey, src *counterSource, 
 			SetFilter(bson.M{"hash": key.hash, "size": key.size}).
 			SetUpdate(bson.M{"$set": set})
 	}
-	writeCtx, writeCancel := m.opContext()
-	defer writeCancel()
-	if _, err := m.db.Collection("files").BulkWrite(writeCtx, models, options.BulkWrite().SetOrdered(false)); err != nil {
+	writeCtx, writeDone, err := m.opAcquire()
+	if err != nil {
+		return fresh, fmt.Errorf("write counters: %w", err)
+	}
+	_, err = m.db.Collection("files").BulkWrite(writeCtx, models, options.BulkWrite().SetOrdered(false))
+	writeDone(err)
+	if err != nil {
 		return fresh, fmt.Errorf("write counters: %w", err)
 	}
 	return fresh, nil
@@ -1717,47 +1888,51 @@ var mongoIndexes = []mongoIndex{
 	// so a database created before has it dropped on the next start.
 	{collection: "sources", name: "file_hash_1_file_size_1_online_1_time_offer_-1", keys: bson.D{{Key: "file_hash", Value: 1}, {Key: "file_size", Value: 1}, {Key: "online", Value: 1}, {Key: "time_offer", Value: -1}}},
 	{collection: "sources", name: "name_text", keys: bson.D{{Key: "name", Value: "text"}}},
-	// Backs the regex fallback in mongoNameRegexFilter, which runs whenever a
-	// text term cannot be hoisted into the $text stage.
-	{collection: "sources", name: "name_1", keys: bson.D{{Key: "name", Value: 1}}},
-	{collection: "sources", name: "type_1", keys: bson.D{{Key: "type", Value: 1}}},
 	{collection: "sources", name: "ext_1", keys: bson.D{{Key: "ext", Value: 1}}},
-	{collection: "sources", name: "codec_1", keys: bson.D{{Key: "codec", Value: 1}}},
-	{collection: "sources", name: "bitrate_1", keys: bson.D{{Key: "bitrate", Value: 1}}},
-	{collection: "sources", name: "length_1", keys: bson.D{{Key: "length", Value: 1}}},
-	{collection: "sources", name: "file_size_1", keys: bson.D{{Key: "file_size", Value: 1}}},
-	// Disconnect and the stale-row sweep select sources by client hash alone. The
-	// unique index above has client_hash last, so it cannot serve that, and without
-	// this every disconnect and every sweep scanned the whole collection — which on a
-	// large one can outlast a single operation's deadline by itself.
-	{collection: "sources", name: "client_hash_1", keys: bson.D{{Key: "client_hash", Value: 1}}},
-	{collection: "files", name: "sources_1", keys: bson.D{{Key: "sources", Value: 1}}},
+	// Disconnect, RelatedFiles, and the stale-row sweep select sources by client_hash
+	// (with online=true or online=false). client_hash leads so bare client_hash lookups
+	// stay covered too.
+	{collection: "sources", name: "client_hash_1_online_1", keys: bson.D{{Key: "client_hash", Value: 1}, {Key: "online", Value: 1}}},
+	// Serves BrowseFiles (sources > 0) and CleanupStale (sources = 0 AND time_offer < cutoff).
+	{collection: "files", name: "sources_1_time_offer_1", keys: bson.D{{Key: "sources", Value: 1}, {Key: "time_offer", Value: 1}}},
 	{collection: "files", name: "completed_1", keys: bson.D{{Key: "completed", Value: 1}}},
 }
 
 // obsoleteMongoIndexes are indexes an earlier version created that ensureIndexes
 // drops when it finds them; only collection and name are used. Each one only cost
-// write time once a later index made it redundant.
+// write time and WiredTiger RAM once a later index replaced it or queries could not use it.
 var obsoleteMongoIndexes = []mongoIndex{
 	// A prefix of file_hash_1_file_size_1_online_1_time_offer_-1 (and of the unique
 	// file_hash_1_file_size_1_client_hash_1), which replaced it.
 	{collection: "sources", name: "file_hash_1_file_size_1"},
+	// Unanchored case-insensitive regexes cannot use a B-tree index on 255-byte names.
+	{collection: "sources", name: "name_1"},
+	// Low-selectivity single-field indexes that bloated WiredTiger cache and slowed offers.
+	{collection: "sources", name: "type_1"},
+	{collection: "sources", name: "codec_1"},
+	{collection: "sources", name: "bitrate_1"},
+	{collection: "sources", name: "length_1"},
+	{collection: "sources", name: "file_size_1"},
+	// Replaced by client_hash_1_online_1 and sources_1_time_offer_1.
+	{collection: "sources", name: "client_hash_1"},
+	{collection: "files", name: "sources_1"},
 }
 
-// ensureIndexes creates whichever of mongoIndexes are missing, drops whichever of
-// obsoleteMongoIndexes are still present, and returns the names of both.
-//
-// Init used to send every createIndexes on every start. MongoDB treats an identical
-// existing index as a no-op, so nothing was rebuilt, but each call was a round-trip
-// and `_, _ =` hid any conflict, which then repeated silently on every boot. Now each
-// collection's index list is read once and only the differences are written: nothing
-// in steady state, exactly the new ones after an upgrade adds one, and an index an
-// operator dropped comes back on the next start.
-//
-// Matched by name, not by keys: listIndexes reports a text index's keys as
-// {_fts: "text", _ftsx: 1}, never as the {name: "text"} it was created from.
 func (m *MongoDBEngine) ensureIndexes(ctx context.Context) (created, dropped []string, err error) {
-	return m.ensureIndexList(ctx, mongoIndexes, obsoleteMongoIndexes)
+	if !m.cfg.SkipFullTextIndex {
+		return m.ensureIndexList(ctx, mongoIndexes, obsoleteMongoIndexes)
+	}
+	desired := make([]mongoIndex, 0, len(mongoIndexes))
+	obsolete := make([]mongoIndex, 0, len(obsoleteMongoIndexes)+1)
+	obsolete = append(obsolete, obsoleteMongoIndexes...)
+	for _, idx := range mongoIndexes {
+		if idx.collection == "sources" && idx.name == "name_text" {
+			obsolete = append(obsolete, idx)
+			continue
+		}
+		desired = append(desired, idx)
+	}
+	return m.ensureIndexList(ctx, desired, obsolete)
 }
 
 // ensureIndexList is ensureIndexes for any list, so the account collections can keep
@@ -1834,41 +2009,32 @@ func (m *MongoDBEngine) ensureIndexList(ctx context.Context, indexes, obsolete [
 	return created, dropped, errors.Join(errs...)
 }
 
-// opContext bounds one database operation by the configured timeout. Per operation,
-// never across a sequence: a deadline shared by several round-trips is really a
-// budget on how far away the database is.
-//
-// The guard bounds it: refused (the database stopped answering, or MaxPending
-// operations are out), the context comes back already cancelled and the operation
-// fails at once.
-func (m *MongoDBEngine) opContext() (context.Context, context.CancelFunc) {
-	return m.guard.context(m.cfg.Timeout)
+// opAcquire acquires one guard slot for an internal DB round-trip and returns a
+// done callback that must receive the operation's error so fast network/topology
+// failures count against the circuit breaker.
+func (m *MongoDBEngine) opAcquire() (context.Context, func(error), error) {
+	return m.guard.acquire(m.cfg.Timeout)
 }
 
-// callContext bounds one call of the ed3k index store or of accounts, which take
-// the caller's context, under the guard: refused while the circuit is open, and
-// ended at the earlier of the caller's deadline and the configured timeout. Unlike
-// opContext it spans the call's few round-trips: these calls are small and fixed
-// in size (a store is about a dozen), and their callers wait on them as a whole.
-func (m *MongoDBEngine) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return m.guard.contextFrom(ctx, m.cfg.Timeout)
+// callAcquire is opAcquire derived from the caller's context, for accounts and ed3k.
+func (m *MongoDBEngine) callAcquire(ctx context.Context) (context.Context, func(error), error) {
+	return m.guard.acquireFrom(ctx, m.cfg.Timeout)
 }
 
-// maintenanceContext is callContext for a maintenance pass whose length grows with
-// the data (expiry, the mirror rebuild): refused while the circuit is open, but
-// bounded by the caller's deadline alone.
-func (m *MongoDBEngine) maintenanceContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return m.guard.contextFrom(ctx, noDeadline)
+// maintenanceAcquire is callAcquire with no guard deadline for unbounded sweeps.
+func (m *MongoDBEngine) maintenanceAcquire(ctx context.Context) (context.Context, func(error), error) {
+	return m.guard.acquireFrom(ctx, noDeadline)
 }
 
 // bulkFailures splits the result of an unordered BulkWrite.
 //
 // A BulkWriteException that names write errors means every other model was applied:
-// the failed indices are logged and returned, and the error is not. Anything else —
-// a timeout, a dropped connection, a document the driver could not encode, a write
-// concern failure — gives no way to tell what was written, so it is returned whole
-// for the caller to retry.
-func bulkFailures(_ *mongo.BulkWriteResult, err error) (map[int]struct{}, error) {
+// the failed indices are logged and returned, and the error is not. When ignoreDupKey
+// is true, E11000 duplicate-key races on concurrent first-time upserts are treated as
+// succeeded rather than failed. Anything else — a timeout, a dropped connection, a
+// document the driver could not encode, a write concern failure — gives no way to tell
+// what was written, so it is returned whole for the caller to retry.
+func bulkFailures(_ *mongo.BulkWriteResult, err error, ignoreDupKey bool) (map[int]struct{}, error) {
 	failed := map[int]struct{}{}
 	if err == nil {
 		return failed, nil
@@ -1878,6 +2044,9 @@ func bulkFailures(_ *mongo.BulkWriteResult, err error) (map[int]struct{}, error)
 		return nil, err
 	}
 	for _, we := range bwe.WriteErrors {
+		if ignoreDupKey && we.Code == 11000 {
+			continue
+		}
 		failed[we.Index] = struct{}{}
 		logging.Errorf("mongodb bulk write rejected model %d: code=%d %s", we.Index, we.Code, we.Message)
 	}
@@ -1954,8 +2123,14 @@ func mongoSearchPipeline(expr *SearchExpr) (mongo.Pipeline, bool) {
 	var fullMatch bson.M
 	needsFile := false
 	if filterExpr != nil {
-		fullMatch, needsFile = mongoFilter(filterExpr)
-		if fullMatch == nil {
+		var restPruned bool
+		fullMatch, needsFile, restPruned = mongoFilterNode(filterExpr)
+		if restPruned {
+			// The remaining branch carried only pruned/unsupported tags; keep the
+			// hoisted $text search if one exists, otherwise reject.
+			fullMatch = nil
+			filterExpr = nil
+		} else if fullMatch == nil {
 			logging.Errorf("mongodb search: unsupported search expression, dropping query")
 			return nil, false
 		}
@@ -2076,7 +2251,7 @@ func mongoFileJoin(hashField, sizeField string) []bson.D {
 }
 
 // decodeMongoSearchFiles reads the results of a search pipeline.
-func decodeMongoSearchFiles(ctx context.Context, cur *mongo.Cursor) []File {
+func decodeMongoSearchFiles(ctx context.Context, cur *mongo.Cursor) ([]File, error) {
 	var out []File
 	for cur.Next(ctx) {
 		var doc mongoSearchDoc
@@ -2085,7 +2260,7 @@ func decodeMongoSearchFiles(ctx context.Context, cur *mongo.Cursor) []File {
 		}
 		out = append(out, doc.file())
 	}
-	return out
+	return out, cur.Err()
 }
 
 // mongoSearchDoc is one grouped search result as the pipelines produce it.

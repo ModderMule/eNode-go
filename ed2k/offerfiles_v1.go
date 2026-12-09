@@ -212,10 +212,10 @@ func (c *tcpClient) offerV1PolicyForLogin() *offerV1Policy {
 // The wait is at most one interval, and is cut short when the session is closing or
 // a handover starts parking sessions: the batch has been read off the stream already
 // and must be processed before the session can park.
-func (c *tcpClient) waitOfferDue(cost uint32) {
+func (c *tcpClient) waitOfferDue(cost uint32) bool {
 	v1 := c.offerV1
 	if v1 == nil {
-		return
+		return !c.closing()
 	}
 	now := time.Now()
 	if v1.pace == nil {
@@ -223,7 +223,7 @@ func (c *tcpClient) waitOfferDue(cost uint32) {
 	}
 	wait := v1.pace.reserve(now, cost)
 	if wait <= 0 {
-		return
+		return !c.closing()
 	}
 	c.server.blocks.offerPaced.Add(1)
 	logging.Debugf("offer files v1 early remote=%s records=%d: waiting %s", c.remoteHost(), cost, wait)
@@ -231,7 +231,7 @@ func (c *tcpClient) waitOfferDue(cost uint32) {
 	for deadline := now.Add(wait); ; {
 		left := time.Until(deadline)
 		if left <= 0 || c.server.parking.Load() != nil || c.closing() {
-			return
+			return !c.closing()
 		}
 		time.Sleep(min(left, step))
 	}

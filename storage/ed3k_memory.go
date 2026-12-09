@@ -19,6 +19,12 @@ type memoryEd3k struct {
 	sources  map[[16]byte]map[[16]byte]*memEd3kSource
 	keywords map[[16]byte]*memEd3kKeywordTarget
 	notes    map[[16]byte]map[[32]byte]*memEd3kNote
+	// keptIndex maps keptBy connection id to the sources it keeps alive, avoiding
+	// full-store scans on KeepEd3kSources / ReleaseEd3kSources.
+	keptIndex map[string]map[*memEd3kSource]struct{}
+	// ed2kIndex maps a 16-byte eD2K hash to the keyword records carrying it,
+	// avoiding full-store scans on Ed3kBridge.
+	ed2kIndex map[[16]byte]map[*memEd3kKeyword]struct{}
 
 	hostTotal map[string]int
 	siteTotal map[string]int
@@ -109,6 +115,7 @@ func (m *MemoryEngine) StoreEd3kSource(_ context.Context, r Ed3kSource, lim Ed3k
 	x := &memEd3kSource{Ed3kSource: r, expires: r.LifetimeEnd, page: Ed3kPageKey(s.secret, r.NodeID[:])}
 	x.Peer = slices.Clone(r.Peer)
 	s.sources[r.Target][r.NodeID] = x
+	s.indexKept(x)
 	s.count(r.Host, r.Site, 1)
 	return Ed3kStored, nil
 }
@@ -116,11 +123,32 @@ func (m *MemoryEngine) StoreEd3kSource(_ context.Context, r Ed3kSource, lim Ed3k
 // StoreEd3kKeyword stores a KEYWORD record.
 func (m *MemoryEngine) StoreEd3kKeyword(_ context.Context, r Ed3kKeyword, lim Ed3kLimits, now time.Time, verify func() error) (Ed3kResult, error) {
 	s := &m.ed3k
+	hash := Ed3kSignedHash(r.Signed)
+	lim = lim.WithDefaults()
+
+	s.mu.Lock()
+	s.init(now)
+	if t := s.keywords[r.Target]; t != nil {
+		for _, h := range t.files[r.Root] {
+			if h.PubKey == r.PubKey && h.hash == hash {
+				s.mu.Unlock()
+				return Ed3kOlder, nil
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	// Verify Ed25519 signature outside the global lock so CPU work does not stall
+	// concurrent ed3k readers and writers.
+	if verify != nil {
+		if err := verify(); err != nil {
+			return Ed3kRejected, nil
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.init(now)
-	lim = lim.WithDefaults()
-	hash := Ed3kSignedHash(r.Signed)
 	t := s.keywords[r.Target]
 	var held []*memEd3kKeyword
 	if t != nil {
@@ -129,11 +157,6 @@ func (m *MemoryEngine) StoreEd3kKeyword(_ context.Context, r Ed3kKeyword, lim Ed
 	for _, h := range held {
 		if h.PubKey == r.PubKey && h.hash == hash {
 			return Ed3kOlder, nil
-		}
-	}
-	if verify != nil {
-		if err := verify(); err != nil {
-			return Ed3kRejected, nil
 		}
 	}
 	v := ed3kKeywordView{HostTotal: s.hostTotal[r.Host], SiteTotal: s.siteTotal[r.Site], Total: s.total}
@@ -162,7 +185,8 @@ func (m *MemoryEngine) StoreEd3kKeyword(_ context.Context, r Ed3kKeyword, lim Ed
 		for i, h := range recs {
 			if h.PubKey == *d.Replace {
 				t.files[r.Root] = append(recs[:i:i], recs[i+1:]...)
-				t.keyFiles[h.PubKey]--
+				t.decKeyFile(h.PubKey)
+				s.unindexED2K(h)
 				s.count(h.Host, h.Site, -1)
 				break
 			}
@@ -173,6 +197,7 @@ func (m *MemoryEngine) StoreEd3kKeyword(_ context.Context, r Ed3kKeyword, lim Ed
 	x.Signed = slices.Clone(r.Signed)
 	t.files[r.Root] = append(t.files[r.Root], x)
 	t.keyFiles[r.PubKey]++
+	s.indexED2K(x)
 	s.count(r.Host, r.Site, 1)
 	t.adjustSites(before, siteSet(t.files[r.Root]))
 	return Ed3kStored, nil
@@ -181,20 +206,32 @@ func (m *MemoryEngine) StoreEd3kKeyword(_ context.Context, r Ed3kKeyword, lim Ed
 // StoreEd3kNote stores a NOTE record.
 func (m *MemoryEngine) StoreEd3kNote(_ context.Context, r Ed3kNote, lim Ed3kLimits, now time.Time, verify func() error) (Ed3kResult, error) {
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.init(now)
-	lim = lim.WithDefaults()
 	hash := Ed3kSignedHash(r.Signed)
-	t := s.notes[r.Target]
-	held := t[r.PubKey]
-	if held != nil && held.hash == hash {
-		return Ed3kOlder, nil
+	lim = lim.WithDefaults()
+
+	s.mu.Lock()
+	s.init(now)
+	if t := s.notes[r.Target]; t != nil {
+		if held := t[r.PubKey]; held != nil && held.hash == hash {
+			s.mu.Unlock()
+			return Ed3kOlder, nil
+		}
 	}
+	s.mu.Unlock()
+
 	if verify != nil {
 		if err := verify(); err != nil {
 			return Ed3kRejected, nil
 		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.init(now)
+	t := s.notes[r.Target]
+	held := t[r.PubKey]
+	if held != nil && held.hash == hash {
+		return Ed3kOlder, nil
 	}
 	v := ed3kNoteView{Count: len(t), HostTotal: s.hostTotal[r.Host], SiteTotal: s.siteTotal[r.Site], Total: s.total}
 	if held != nil {
@@ -311,11 +348,9 @@ func (m *MemoryEngine) KeepEd3kSources(_ context.Context, keptBy string, until t
 	s := &m.ed3k
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, t := range s.sources {
-		for _, x := range t {
-			if x.KeptBy == keptBy && until.After(x.expires) {
-				x.expires = until
-			}
+	for x := range s.keptIndex[keptBy] {
+		if until.After(x.expires) {
+			x.expires = until
 		}
 	}
 	return nil
@@ -326,13 +361,15 @@ func (m *MemoryEngine) ReleaseEd3kSourcesByPrefix(_ context.Context, prefix stri
 	s := &m.ed3k
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, t := range s.sources {
-		for _, x := range t {
-			if x.KeptBy != "" && strings.HasPrefix(x.KeptBy, prefix) {
-				x.KeptBy = ""
-				x.expires = x.LifetimeEnd
-			}
+	for keptBy, set := range s.keptIndex {
+		if !strings.HasPrefix(keptBy, prefix) {
+			continue
 		}
+		for x := range set {
+			x.KeptBy = ""
+			x.expires = x.LifetimeEnd
+		}
+		delete(s.keptIndex, keptBy)
 	}
 	return nil
 }
@@ -342,14 +379,11 @@ func (m *MemoryEngine) ReleaseEd3kSources(_ context.Context, keptBy string) erro
 	s := &m.ed3k
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, t := range s.sources {
-		for _, x := range t {
-			if x.KeptBy == keptBy {
-				x.KeptBy = ""
-				x.expires = x.LifetimeEnd
-			}
-		}
+	for x := range s.keptIndex[keptBy] {
+		x.KeptBy = ""
+		x.expires = x.LifetimeEnd
 	}
+	delete(s.keptIndex, keptBy)
 	return nil
 }
 
@@ -377,7 +411,8 @@ func (m *MemoryEngine) ExpireEd3k(_ context.Context, now time.Time) (int, error)
 					kept = append(kept, x)
 					continue
 				}
-				t.keyFiles[x.PubKey]--
+				t.decKeyFile(x.PubKey)
+				s.unindexED2K(x)
 				s.count(x.Host, x.Site, -1)
 				n++
 			}
@@ -418,30 +453,29 @@ func (m *MemoryEngine) ExpireEd3k(_ context.Context, now time.Time) (int, error)
 // Ed3kBridge returns live sources of the ed2k hash whose publisher also signed a
 // KEYWORD record giving that hash for the file.
 func (m *MemoryEngine) Ed3kBridge(_ context.Context, ed2k [16]byte, limit int, now time.Time) ([]Ed3kBridgeSource, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	s := &m.ed3k
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Ed3kBridgeSource
 	seen := map[[16]byte]bool{}
-	for _, t := range s.keywords {
-		for root, recs := range t.files {
-			for _, x := range recs {
-				if len(out) >= limit {
-					return out, nil
-				}
-				if !bytes.Equal(x.ED2K, ed2k[:]) || !x.Expires.After(now) || seen[x.PublisherID] {
-					continue
-				}
-				var target [16]byte
-				copy(target[:], root[:16])
-				src := s.sources[target][x.PublisherID]
-				if src == nil || !src.ED2K || !src.EP4.IsValid() || !src.expires.After(now) {
-					continue
-				}
-				seen[x.PublisherID] = true
-				out = append(out, Ed3kBridgeSource{NodeID: src.NodeID, EP4: src.EP4})
-			}
+	for x := range s.ed2kIndex[ed2k] {
+		if len(out) >= limit {
+			return out, nil
 		}
+		if !x.Expires.After(now) || seen[x.PublisherID] {
+			continue
+		}
+		var target [16]byte
+		copy(target[:], x.Root[:16])
+		src := s.sources[target][x.PublisherID]
+		if src == nil || !src.ED2K || !src.EP4.IsValid() || !src.expires.After(now) {
+			continue
+		}
+		seen[x.PublisherID] = true
+		out = append(out, Ed3kBridgeSource{NodeID: src.NodeID, EP4: src.EP4})
 	}
 	return out, nil
 }
@@ -478,10 +512,62 @@ func (s *memoryEd3k) init(now time.Time) {
 	s.sources = map[[16]byte]map[[16]byte]*memEd3kSource{}
 	s.keywords = map[[16]byte]*memEd3kKeywordTarget{}
 	s.notes = map[[16]byte]map[[32]byte]*memEd3kNote{}
+	s.keptIndex = map[string]map[*memEd3kSource]struct{}{}
+	s.ed2kIndex = map[[16]byte]map[*memEd3kKeyword]struct{}{}
 	s.hostTotal = map[string]int{}
 	s.siteTotal = map[string]int{}
 	s.fullAt = map[ed3kTargetKey]time.Time{}
 	s.rotate(now)
+}
+
+func (s *memoryEd3k) indexKept(x *memEd3kSource) {
+	if x.KeptBy == "" {
+		return
+	}
+	set := s.keptIndex[x.KeptBy]
+	if set == nil {
+		set = map[*memEd3kSource]struct{}{}
+		s.keptIndex[x.KeptBy] = set
+	}
+	set[x] = struct{}{}
+}
+
+func (s *memoryEd3k) unindexKept(x *memEd3kSource) {
+	if x.KeptBy == "" {
+		return
+	}
+	set := s.keptIndex[x.KeptBy]
+	delete(set, x)
+	if len(set) == 0 {
+		delete(s.keptIndex, x.KeptBy)
+	}
+}
+
+func (s *memoryEd3k) indexED2K(x *memEd3kKeyword) {
+	if len(x.ED2K) != 16 {
+		return
+	}
+	var h [16]byte
+	copy(h[:], x.ED2K)
+	set := s.ed2kIndex[h]
+	if set == nil {
+		set = map[*memEd3kKeyword]struct{}{}
+		s.ed2kIndex[h] = set
+	}
+	set[x] = struct{}{}
+}
+
+func (s *memoryEd3k) unindexED2K(x *memEd3kKeyword) {
+	if len(x.ED2K) != 16 {
+		return
+	}
+	var h [16]byte
+	copy(h[:], x.ED2K)
+	set := s.ed2kIndex[h]
+	delete(set, x)
+	if len(set) == 0 {
+		delete(s.ed2kIndex, h)
+	}
 }
 
 // rotate replaces the paging secret and recomputes every page key.
@@ -528,7 +614,14 @@ func (s *memoryEd3k) dropSource(x *memEd3kSource) {
 	if len(t) == 0 {
 		delete(s.sources, x.Target)
 	}
+	s.unindexKept(x)
 	s.count(x.Host, x.Site, -1)
+}
+
+func (t *memEd3kKeywordTarget) decKeyFile(pub [32]byte) {
+	if t.keyFiles[pub]--; t.keyFiles[pub] <= 0 {
+		delete(t.keyFiles, pub)
+	}
 }
 
 // adjustSites keeps siteFiles: a file counts for a site while a kept record of
@@ -546,11 +639,6 @@ func (t *memEd3kKeywordTarget) adjustSites(before, after map[string]bool) {
 			t.siteFiles[site]++
 		}
 	}
-	for k, n := range t.keyFiles {
-		if n <= 0 {
-			delete(t.keyFiles, k)
-		}
-	}
 }
 
 func siteSet(recs []*memEd3kKeyword) map[string]bool {
@@ -562,7 +650,10 @@ func siteSet(recs []*memEd3kKeyword) map[string]bool {
 }
 
 func pageOf[T any](all []T, offset, limit int) ([]T, bool) {
-	if offset >= len(all) {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 || offset >= len(all) {
 		return nil, false
 	}
 	end := offset + limit

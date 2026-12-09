@@ -92,7 +92,7 @@ func (c *tcpClient) runFirewallRecheck(port uint16) {
 func (c *tcpClient) promoteSession(port uint16, promote bool) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.handedOff.Load() {
+	if c.handedOff.Load() || c.server.parking.Load() != nil {
 		return
 	}
 	c.storeMu.Lock()
@@ -110,11 +110,28 @@ func (c *tcpClient) promoteSession(port uint16, promote bool) {
 		c.info.LowID = false
 		c.info.ID = c.info.IPv4
 	}
+	// Moving ports invalidates any prior IPv6 reachability verdict for the old port
+	// when IPv6 probing is enabled, so an unprobed [v6]:newPort is never published.
+	v6Invalidated := false
+	if port != old.Port && len(c.info.IPv6) == 16 && c.server.tcp().ProbeIPv6 {
+		if c.info.IPv6Reachable || c.v6Probed || c.v6Probing {
+			v6Invalidated = c.info.IPv6Reachable
+			c.info.IPv6Reachable = false
+			c.v6Probed = false
+			c.v6Probing = false
+			c.v6ProbeGen++
+		}
+	}
 	info := c.info
 	c.infoMu.Unlock()
 	if info.ID != old.ID || info.Port != old.Port {
 		if err := c.server.Storage.UpdateClient(old.ID, old.Port, info); err != nil {
 			logging.Warnf("storage update client remote=%s storeID=%d failed: %v", c.remoteHost(), info.StoreID, err)
+		}
+	}
+	if v6Invalidated {
+		if err := c.server.Storage.UpdateClientIPv6(info); err != nil {
+			logging.Warnf("storage update client ipv6 remote=%s storeID=%d failed: %v", c.remoteHost(), info.StoreID, err)
 		}
 	}
 	c.storeMu.Unlock()

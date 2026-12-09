@@ -127,18 +127,19 @@ func TestNatWakeRefusals(t *testing.T) {
 	hashB := bytes.Repeat([]byte{0xb2}, 16)
 	remoteA := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 1), Port: 4672}
 	cases := []struct {
-		name  string
-		setup func(h *NATTraversalHandler)
+		name       string
+		wantReason byte
+		setup      func(h *NATTraversalHandler)
 	}{
-		{"no hook", func(h *NATTraversalHandler) {}},
-		{"session without the bit", func(h *NATTraversalHandler) { h.SetSessionWake((&wakeRecorder{}).wake) }},
-		{"pending full", func(h *NATTraversalHandler) {
+		{"no hook", natFailReasonNotRegistered, func(h *NATTraversalHandler) {}},
+		{"session without the bit", natFailReasonNotRegistered, func(h *NATTraversalHandler) { h.SetSessionWake((&wakeRecorder{}).wake) }},
+		{"pending full", natFailReasonNotRegistered, func(h *NATTraversalHandler) {
 			h.SetSessionWake((&wakeRecorder{accept: true}).wake)
 			for i := 0; i < natWakeMaxPending; i++ {
 				h.pending[[16]byte{byte(i), byte(i >> 8), 0xff}] = &natWakePending{}
 			}
 		}},
-		{"restricted, requester not local", func(h *NATTraversalHandler) {
+		{"restricted, requester not local", natFailReasonRendezvousRestricted, func(h *NATTraversalHandler) {
 			h.SetSessionWake((&wakeRecorder{accept: true}).wake)
 			h.SetLocalMembership(func(hash [16]byte) bool { return hash[0] == 0xb2 })
 		}},
@@ -152,8 +153,8 @@ func TestNatWakeRefusals(t *testing.T) {
 			t.Fatalf("%s: want one FAILED, got %v", tc.name, outOpcodes(outs))
 		}
 		op, payload, _ := decodeNATPacket(outs[0].packet)
-		if op != OpNatFailed || payload[0] != natFailReasonNotRegistered {
-			t.Fatalf("%s: want FAILED 0x01, got %s %x", tc.name, natOpcodeLabel(op), payload)
+		if op != OpNatFailed || payload[0] != tc.wantReason {
+			t.Fatalf("%s: want FAILED 0x%02x, got %s %x", tc.name, tc.wantReason, natOpcodeLabel(op), payload)
 		}
 	}
 }
@@ -205,6 +206,7 @@ func TestNatWakeThroughRuntime(t *testing.T) {
 
 	sync2 := sync2Payload(bytes.Repeat([]byte{0x5a}, 16), bytes.Repeat([]byte{0x6b}, 16), 3)
 	handler(encodeNATPacket(OpNatSync2, sync2), aUDP.LocalAddr().(*net.UDPAddr), server)
+	rt.drainUDPTCPWrites()
 	wake := payloadOfOpcode(t, bTCP.written(), OpNatWake)
 	t.Logf("TCP to B after SYNC2: OP_NAT_WAKE payload=%x", wake)
 	if len(wake) != 1 || wake[0] != NatWakeIPv4 {

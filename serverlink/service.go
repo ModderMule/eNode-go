@@ -54,9 +54,10 @@ type ServiceConfig struct {
 	MaxBrowseLimit int
 	// BrowseMinInterval is the pause asked of a caller between two browse calls.
 	BrowseMinInterval time.Duration
-	// CacheEntries and CacheTTL size the cache that keeps a search's pages stable.
-	CacheEntries int
-	CacheTTL     time.Duration
+	// CacheEntries, CacheMaxBytes and CacheTTL size the cache that keeps a search's pages stable.
+	CacheEntries  int
+	CacheMaxBytes int64
+	CacheTTL      time.Duration
 	// PerIPPerMinute and PerPeerPerMinute cap calls; 0 disables a limit.
 	PerIPPerMinute   int
 	PerPeerPerMinute int
@@ -85,18 +86,37 @@ type Service struct {
 	stats     ServiceStats
 }
 
+// defaultCacheMaxBytes bounds a serverlink cache when MaxEntries is enabled and
+// no explicit byte budget is configured.
+const defaultCacheMaxBytes = 32 << 20
+
 // NewService returns the service over catalog.
 func NewService(cfg ServiceConfig, catalog Catalog) *Service {
 	var seed [8]byte
 	_, _ = rand.Read(seed[:])
+	maxBytes := cfg.CacheMaxBytes
+	if maxBytes <= 0 && cfg.CacheEntries > 0 {
+		maxBytes = defaultCacheMaxBytes
+	}
 	return &Service{
-		cfg:       cfg,
-		catalog:   catalog,
-		epoch:     binary.BigEndian.Uint64(seed[:]) | 1,
-		cache:     meta.NewValueCache[[]storage.File](meta.CacheLimits{MaxEntries: cfg.CacheEntries}, cfg.CacheTTL, nil, nil),
+		cfg:     cfg,
+		catalog: catalog,
+		epoch:   binary.BigEndian.Uint64(seed[:]) | 1,
+		cache: meta.NewValueCache[[]storage.File](
+			meta.CacheLimits{MaxEntries: cfg.CacheEntries, MaxBytes: maxBytes},
+			cfg.CacheTTL, nil, meta.FileRowsBytes,
+		),
 		ipLimit:   ratelimit.New(cfg.PerIPPerMinute),
 		peerLimit: ratelimit.New(cfg.PerPeerPerMinute),
 	}
+}
+
+// Cache returns the service's paged search cache (for memguard registration).
+func (s *Service) Cache() *meta.Cache[[]storage.File] {
+	if s == nil {
+		return nil
+	}
+	return s.cache
 }
 
 // Stats returns the service's counters.

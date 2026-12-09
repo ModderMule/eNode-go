@@ -552,11 +552,24 @@ func (src *source) search(ctx context.Context, expr *storage.SearchExpr, q Query
 // always asks for maxResults releases, TCP and UDP alike, so both share one cache
 // entry per query.
 func (src *source) fetch(ctx context.Context, q Query, set *sourceSettings) ([]storage.File, error) {
-	loaded := false
+	var loaded atomic.Bool
+	// Detach the shared singleflight RPC context from the initiating caller's
+	// cancellation so a fast-canceling caller (e.g. UDP or disconnect) cannot
+	// abort an in-flight load shared with coalesced TCP callers.
+	loadTimeout := set.timeout
+	if loadTimeout <= 0 {
+		loadTimeout = 5 * time.Second
+	}
 	load := func() ([]storage.File, error) {
-		loaded = true
+		loaded.Store(true)
 		src.counters.liveCalls.Add(1)
-		resp, err := src.client.Search(ctx, src.request(q, set))
+		lctx := ctx
+		var lcancel context.CancelFunc
+		if set.cache != nil {
+			lctx, lcancel = context.WithTimeout(context.WithoutCancel(ctx), loadTimeout)
+			defer lcancel()
+		}
+		resp, err := src.client.Search(lctx, src.request(q, set))
 		if err != nil {
 			return nil, err
 		}
@@ -582,7 +595,7 @@ func (src *source) fetch(ctx context.Context, q Query, set *sourceSettings) ([]s
 	// A caller that shared another caller's in-flight load was answered without a
 	// call of its own, so it counts as a hit like a stored entry does.
 	switch {
-	case loaded:
+	case loaded.Load():
 		src.counters.cacheMisses.Add(1)
 	case err == nil:
 		src.counters.cacheHits.Add(1)
@@ -606,18 +619,16 @@ func (src *source) request(q Query, set *sourceSettings) *metav1.SearchRequest {
 	return req
 }
 
-// cachedOnly returns a cache hit without ever calling the daemon.
+// cachedOnly returns a cache hit without ever calling the daemon or inserting
+// a placeholder into the cache's inflight map.
 func (src *source) cachedOnly(q Query, set *sourceSettings) []storage.File {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // a waiter on an in-flight load returns at once
-	rows, err := set.cache.Get(ctx, src.cacheKey(q, set), func() ([]storage.File, error) {
-		return nil, errNotCached
-	})
-	if err == nil {
+	rows, ok := set.cache.Lookup(src.cacheKey(q, set))
+	if ok {
 		src.counters.cacheHits.Add(1)
 		src.counters.rowsFromCache.Add(uint64(len(rows)))
+		return rows
 	}
-	return rows
+	return nil
 }
 
 // cacheKey names one live Search: the network's source (so a daemon a reload

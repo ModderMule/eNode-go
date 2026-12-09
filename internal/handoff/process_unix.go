@@ -117,6 +117,10 @@ func Spawn(cfg SpawnConfig) (*Successor, error) {
 		return nil, err
 	}
 	keys, files := sockets.files()
+	// os/exec takes each ExtraFile's descriptor through File.Fd, which puts the
+	// socket into blocking mode — shared with the copy this process serves on.
+	// Defer restoration so even early error returns put sockets back in non-blocking mode.
+	defer restoreNonblock()
 	closeAll := func() {
 		_ = ctrlRemote.Close()
 		_ = fdsRemote.Close()
@@ -163,9 +167,6 @@ func Spawn(cfg SpawnConfig) (*Successor, error) {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	err = cmd.Start()
-	// os/exec takes each ExtraFile's descriptor through File.Fd, which puts the
-	// socket into blocking mode — and the mode is shared with the copy this process
-	// still serves on, whose deadlines then stop working. Put it back either way.
 	restoreNonblock()
 	closeAll()
 	if err != nil {

@@ -40,6 +40,12 @@ type ipRange struct {
 	desc   string
 }
 
+// ipSpan is the pointer-free 8-byte representation used by the binary-search
+// hot path so IP lookups scan zero GC pointers and pack 8 spans per cache line.
+type ipSpan struct {
+	lo, hi uint32
+}
+
 // IPFilter is a sorted, non-overlapping set of blocked IPv4 ranges. Build one with
 // LoadIPFilter or ParseIPFilter and swap it in wholesale; never mutate a live one.
 //
@@ -51,7 +57,9 @@ type ipRange struct {
 // every candidate range on the *miss* path, which is the common path on a hot UDP
 // socket.
 type IPFilter struct {
-	ranges []ipRange
+	spans     []ipSpan
+	descIdx   []uint32
+	descTable []string
 	// Parsed and Blocking count how many lines produced a range and how many of
 	// those were at or below the threshold, so a load can report "read 120k ranges,
 	// 4k blocking" — the two numbers an operator needs to see that minLevel is set
@@ -119,7 +127,23 @@ func ParseIPFilter(r io.Reader, minLevel int) (*IPFilter, error) {
 		return nil, fmt.Errorf("read ipfilter: %w", err)
 	}
 	out.Blocking = len(blocking)
-	out.ranges = mergeRanges(blocking)
+	merged := mergeRanges(blocking)
+	if len(merged) > 0 {
+		out.spans = make([]ipSpan, len(merged))
+		out.descIdx = make([]uint32, len(merged))
+		intern := map[string]uint32{"": 0}
+		out.descTable = []string{""}
+		for i, rng := range merged {
+			out.spans[i] = ipSpan{lo: rng.lo, hi: rng.hi}
+			idx, ok := intern[rng.desc]
+			if !ok {
+				idx = uint32(len(out.descTable))
+				out.descTable = append(out.descTable, rng.desc)
+				intern[rng.desc] = idx
+			}
+			out.descIdx[i] = idx
+		}
+	}
 	return out, nil
 }
 
@@ -128,7 +152,7 @@ func (f *IPFilter) Len() int {
 	if f == nil {
 		return 0
 	}
-	return len(f.ranges)
+	return len(f.spans)
 }
 
 // Blocked reports whether ip falls in a blocked range, returning a description for
@@ -138,7 +162,7 @@ func (f *IPFilter) Len() int {
 // IPv6 is never blocked here: ipfilter.dat is an IPv4 format and has no v6 form, so
 // a v6 peer is out of this filter's scope rather than implicitly allowed or denied.
 func (f *IPFilter) Blocked(ip net.IP) (bool, string) {
-	if f == nil || len(f.ranges) == 0 {
+	if f == nil || len(f.spans) == 0 {
 		return false, ""
 	}
 	v4 := ip.To4()
@@ -149,15 +173,21 @@ func (f *IPFilter) Blocked(ip net.IP) (bool, string) {
 
 	// Ranges are disjoint and sorted, so exactly one candidate can contain addr: the
 	// last one whose lo <= addr. One binary search, no scan, on hit and miss alike.
-	i := sort.Search(len(f.ranges), func(k int) bool { return f.ranges[k].lo > addr })
+	i := sort.Search(len(f.spans), func(k int) bool { return f.spans[k].lo > addr })
 	if i == 0 {
 		return false, ""
 	}
-	rng := f.ranges[i-1]
-	if rng.hi < addr {
+	span := f.spans[i-1]
+	if span.hi < addr {
 		return false, ""
 	}
-	return true, rng.describe()
+	desc := ""
+	if i-1 < len(f.descIdx) {
+		if di := f.descIdx[i-1]; int(di) < len(f.descTable) {
+			desc = f.descTable[di]
+		}
+	}
+	return true, (ipRange{lo: span.lo, hi: span.hi, desc: desc}).describe()
 }
 
 func (r ipRange) describe() string {
@@ -311,14 +341,18 @@ func parseRangeField(field string) (lo, hi uint32, ok bool) {
 				return 0, 0, false
 			}
 			mask = binary.BigEndian.Uint32(m)
-		} else {
-			bits, err := strconv.Atoi(suffix)
-			if err != nil || bits < 0 || bits > 32 {
+			// Reject 0.0.0.0 (would block the entire IPv4 internet) and non-contiguous masks.
+			inv := ^mask
+			if mask == 0 || inv&(inv+1) != 0 {
 				return 0, 0, false
 			}
-			if bits > 0 {
-				mask = ^uint32(0) << (32 - uint(bits))
+		} else {
+			bits, err := strconv.Atoi(suffix)
+			// Reject /0 (would block 0.0.0.0-255.255.255.255).
+			if err != nil || bits <= 0 || bits > 32 {
+				return 0, 0, false
 			}
+			mask = ^uint32(0) << (32 - uint(bits))
 		}
 		n := binary.BigEndian.Uint32(base)
 		return n & mask, (n & mask) | ^mask, true

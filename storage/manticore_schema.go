@@ -36,20 +36,21 @@ var manticoreColumns = []manticoreColumn{
 	{name: "artist", decl: "text"},
 	{name: "album", decl: "text"},
 	{name: "file_key", decl: "bigint"},
-	{name: "file_hash", decl: "string"},
+	{name: "hash_hi", decl: "bigint"},
+	{name: "hash_lo", decl: "bigint"},
 	{name: "size", decl: "bigint"},
 	{name: "client_key", decl: "bigint"},
-	{name: "type", decl: "string"},
+	{name: "type", decl: "uint"},
 	{name: "ext", decl: "string"},
 	{name: "codec", decl: "string"},
 	{name: "length", decl: "uint"},
 	{name: "bitrate", decl: "uint"},
-	{name: "complete", decl: "uint"},
-	{name: "online", decl: "uint"},
+	{name: "complete", decl: "bool"},
+	{name: "online", decl: "bool"},
 	{name: "time_offer", decl: "timestamp"},
 	{name: "src_id", decl: "uint"},
 	{name: "src_port", decl: "uint"},
-	{name: "pass", decl: "bigint"},
+	{name: "pass", decl: "uint"},
 }
 
 // manticoreDescribed is one row of DESCRIBE, less the name.
@@ -89,9 +90,11 @@ func manticoreStateTable(table string) string {
 }
 
 // manticoreStateStatement is the CREATE TABLE of the state table.
+// Row id=manticoreStateID (1) stores the last finished reconcile pass;
+// row id=manticoreSecretID (2) stores the persistent keyed-BLAKE3 secret hex.
 func manticoreStateStatement(table string) string {
 	return "CREATE TABLE IF NOT EXISTS " + manticoreStateTable(table) +
-		" (pass bigint, written bigint, orphans bigint, took_ms bigint, finished timestamp)"
+		" (pass bigint, written bigint, orphans bigint, took_ms bigint, finished timestamp, key_secret string)"
 }
 
 // compareManticoreTable lists what separates a table from the one this build

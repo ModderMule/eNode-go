@@ -13,7 +13,7 @@ func LogTCPPacket(module string, dir string, remote string, protocol uint8, opco
 		return
 	}
 	size := uint32(len(payload) + 1)
-	logging.Debugf(formatLogLine(module, "tcp", dir, remote, protocolName(protocol), opcodeName(opcode, dir),
+	logging.Debugf("%s", formatLogLine(module, "tcp", dir, remote, protocolName(protocol), opcodeName(opcode, dir),
 		fmt.Sprintf("%d", size), fmt.Sprintf("%d", len(payload))))
 }
 
@@ -23,10 +23,10 @@ func LogTCPRaw(module string, dir string, remote string, raw []byte) {
 	}
 	proto, size, opcode, payload, ok := parseTCPRaw(raw)
 	if !ok {
-		logging.Debugf(formatLogLine(module, "tcp", dir, remote, "-", "-", "-", "-"))
+		logging.Debugf("%s", formatLogLine(module, "tcp", dir, remote, "-", "-", "-", "-"))
 		return
 	}
-	logging.Debugf(formatLogLine(module, "tcp", dir, remote, protocolName(proto), opcodeName(opcode, dir),
+	logging.Debugf("%s", formatLogLine(module, "tcp", dir, remote, protocolName(proto), opcodeName(opcode, dir),
 		fmt.Sprintf("%d", size), fmt.Sprintf("%d", len(payload))))
 }
 
@@ -36,10 +36,10 @@ func LogUDPRaw(module string, dir string, remote string, raw []byte) {
 	}
 	proto, opcode, payload, ok := parseUDPRaw(raw)
 	if !ok {
-		logging.Debugf(formatLogLine(module, "udp", dir, remote, "-", "-", "-", "-"))
+		logging.Debugf("%s", formatLogLine(module, "udp", dir, remote, "-", "-", "-", "-"))
 		return
 	}
-	logging.Debugf(formatLogLine(module, "udp", dir, remote, protocolName(proto), opcodeName(opcode, dir),
+	logging.Debugf("%s", formatLogLine(module, "udp", dir, remote, protocolName(proto), opcodeName(opcode, dir),
 		"-", fmt.Sprintf("%d", len(payload))))
 }
 
@@ -49,7 +49,7 @@ func LogNATRaw(module string, dir string, remote string, raw []byte) {
 	}
 	proto, size, opcode, payload, ok := parseNATRaw(raw)
 	if !ok {
-		logging.Debugf(formatLogLine(module, "nat", dir, remote, "-", "-", "-", "-"))
+		logging.Debugf("%s", formatLogLine(module, "nat", dir, remote, "-", "-", "-", "-"))
 		return
 	}
 	base := formatLogLine(module, "nat", dir, remote, protocolName(proto), opcodeName(opcode, dir),
@@ -63,14 +63,12 @@ func parseTCPRaw(raw []byte) (uint8, uint32, uint8, []byte, bool) {
 	}
 	proto := raw[0]
 	size := binary.LittleEndian.Uint32(raw[1:5])
-	if size == 0 {
+	if size == 0 || uint64(size) > uint64(len(raw)-5) {
 		return proto, size, 0, nil, false
 	}
-	if int(5+size) > len(raw) {
-		return proto, size, 0, nil, false
-	}
+	end := 5 + int(size)
 	opcode := raw[5]
-	payload := raw[6 : 5+size]
+	payload := raw[6:end]
 	return proto, size, opcode, payload, true
 }
 
@@ -89,14 +87,12 @@ func parseNATRaw(raw []byte) (uint8, uint32, uint8, []byte, bool) {
 		return raw[0], 0, 0, nil, false
 	}
 	size := binary.LittleEndian.Uint32(raw[1:5])
-	if size == 0 {
+	if size == 0 || uint64(size) > uint64(len(raw)-5) {
 		return PrNat, size, 0, nil, false
 	}
-	if int(5+size) > len(raw) {
-		return PrNat, size, 0, nil, false
-	}
+	end := 5 + int(size)
 	opcode := raw[5]
-	payload := raw[6 : 5+size]
+	payload := raw[6:end]
 	return PrNat, size, opcode, payload, true
 }
 

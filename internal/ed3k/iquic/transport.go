@@ -121,6 +121,14 @@ type Transport struct {
 	// implementation of this callback (negating its return value).
 	VerifySourceAddress func(net.Addr) bool
 
+	// MaxConcurrentHandshakes caps the number of in-flight server handshakes.
+	// Zero disables the cap.
+	MaxConcurrentHandshakes int
+
+	// RetryHandshakeThreshold triggers QUIC Retry source-address validation once
+	// this many concurrent server handshakes are in flight. Zero disables it.
+	RetryHandshakeThreshold int
+
 	// ConnContext is called when the server accepts a new connection. To reject a connection return
 	// a non-nil error.
 	// The context is closed when the connection is closed, or when the handshake fails for any reason.
@@ -229,6 +237,8 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 		*t.TokenGeneratorKey,
 		maxTokenAge,
 		t.VerifySourceAddress,
+		t.MaxConcurrentHandshakes,
+		t.RetryHandshakeThreshold,
 		t.DisableVersionNegotiationPackets,
 		allow0RTT,
 	)

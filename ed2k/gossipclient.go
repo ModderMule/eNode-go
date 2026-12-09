@@ -130,7 +130,9 @@ func (g *GossipHandler) contactPeer(cfg GossipClientConfig, p PeerServer) {
 	if p.State < peerKeyed {
 		g.sendPhase1(cfg, p)
 	}
-	g.sendPhase2(cfg, p)
+	if ch, ok := g.sendPhase2(cfg, p); ok {
+		p.OurChallenge = ch
+	}
 	if p.State >= peerKeyed && p.ServerKey != 0 {
 		g.sendPhase3(cfg, p)
 		g.sendPhase4(cfg, p)
@@ -158,7 +160,12 @@ func (g *GossipHandler) sendPhase1(cfg GossipClientConfig, p PeerServer) {
 		// from our obfuscated frames.
 		return
 	}
-	dst := &net.UDPAddr{IP: p.Addr.IP, Port: int(p.Addr.Port) + peerMainUDPOffset}
+	mainPort := int(p.Addr.Port) + peerMainUDPOffset
+	if mainPort > 65535 {
+		logging.Debugf("gossip: %s has no tcp+%d main UDP port", p.Addr, peerMainUDPOffset)
+		return
+	}
+	dst := &net.UDPAddr{IP: p.Addr.IP, Port: mainPort}
 	challenge := 0x55AA0000 | uint32(Rand(0xffff))
 
 	if pkt, err := BuildServerListReqPacket(self.SelfIPv4, self.SelfPort, challenge); err == nil {
@@ -187,23 +194,24 @@ func (g *GossipHandler) sendPhase1(cfg GossipClientConfig, p PeerServer) {
 // port by definition: it is where eMule sends its first obfuscated ping before it has
 // learned anything (ServerList.cpp:294), and the one offset a peer cannot have moved
 // without becoming unreachable to stock clients too.
-func (g *GossipHandler) sendPhase2(cfg GossipClientConfig, p PeerServer) {
+func (g *GossipHandler) sendPhase2(cfg GossipClientConfig, p PeerServer) (uint32, bool) {
 	if cfg.Gossip == nil {
-		return
+		return 0, false
 	}
 	packet, challenge, err := BuildObfPingRequest()
 	if err != nil {
 		logging.Debugf("gossip: cannot build a bootstrap ping for %s: %v", p.Addr, err)
-		return
+		return 0, false
 	}
 	obfPort := int(p.Addr.Port) + peerObfPingOffset
 	if obfPort > 65535 {
 		logging.Debugf("gossip: %s has no tcp+%d obfuscated port", p.Addr, peerObfPingOffset)
-		return
+		return 0, false
 	}
 	g.SetOurChallenge(p.Addr, challenge)
 	dst := &net.UDPAddr{IP: p.Addr.IP, Port: obfPort}
 	g.writeTo(cfg.Gossip, dst, packet, "phase2 obf-ping", p)
+	return challenge, true
 }
 
 // sendPhase3 is the obfuscated gossip exchange, from our gossip socket to the peer's
@@ -231,7 +239,11 @@ func (g *GossipHandler) sendPhase3(cfg GossipClientConfig, p PeerServer) {
 	if cfg.Gossip == nil {
 		return
 	}
-	dst := &net.UDPAddr{IP: p.Addr.IP, Port: int(gossipDestPort(p))}
+	port := gossipDestPort(p)
+	if port == 0 {
+		return
+	}
+	dst := &net.UDPAddr{IP: p.Addr.IP, Port: int(port)}
 	crypt := NewUDPCrypt(true, p.ServerKey)
 	self := g.Config()
 
@@ -267,7 +279,11 @@ func (g *GossipHandler) sendPhase4(cfg GossipClientConfig, p PeerServer) {
 	if cfg.Gossip == nil {
 		return
 	}
-	dst := &net.UDPAddr{IP: p.Addr.IP, Port: int(gossipDestPort(p))}
+	port := gossipDestPort(p)
+	if port == 0 {
+		return
+	}
+	dst := &net.UDPAddr{IP: p.Addr.IP, Port: int(port)}
 	crypt := NewUDPCrypt(true, p.ServerKey)
 	pkt, err := MakeUDPPacket(PrED2K, []PacketItem{
 		{Type: TypeUint8, Value: OpServerDescReq},
@@ -321,7 +337,11 @@ func gossipDestPort(p PeerServer) uint16 {
 	if p.UDPPortObf != 0 {
 		return p.UDPPortObf
 	}
-	return p.Addr.Port + peerGossipOffset
+	port := int(p.Addr.Port) + peerGossipOffset
+	if port > 65535 {
+		return 0
+	}
+	return uint16(port)
 }
 
 // sendFromSelf writes a frame the gossip loop initiates, pinning an IPv6 one to

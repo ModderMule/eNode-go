@@ -150,7 +150,7 @@ func TestManticorePhraseMatch(t *testing.T) {
 		{`"東京 matrix"`, `(@name "東京" *matrix* "東京 matrix*")`},
 		{`"matrix reloaded`, `(@name *matrix* *reloaded*)`},
 	} {
-		n := manticoreTextLeaf("name", tc.text)
+		n := manticoreTextLeaf("name", tc.text, defaultManticoreQueryOpts)
 		t.Logf("input: %q output: %+v", tc.text, n)
 		if n.unsupported || n.match != tc.want {
 			t.Fatalf("%q: got %+v, want match %q", tc.text, n, tc.want)

@@ -39,10 +39,11 @@ func TestManticoreDSN(t *testing.T) {
 // TestManticoreKeys pins the document identity: one per (file, client), one group
 // per file, always a positive non-zero bigint.
 func TestManticoreKeys(t *testing.T) {
+	m := newTestManticore(t, ManticoreConfig{Enabled: true})
 	file := File{Hash: fileHash(1), Size: 700, Name: "a.avi"}
-	a := sourceDoc(IndexedSource{File: file, ClientHash: userHash(1)})
-	b := sourceDoc(IndexedSource{File: file, ClientHash: userHash(2)})
-	other := sourceDoc(IndexedSource{File: File{Hash: fileHash(1), Size: 701}, ClientHash: userHash(1)})
+	a := m.sourceDoc(IndexedSource{File: file, ClientHash: userHash(1)})
+	b := m.sourceDoc(IndexedSource{File: file, ClientHash: userHash(2)})
+	other := m.sourceDoc(IndexedSource{File: File{Hash: fileHash(1), Size: 701}, ClientHash: userHash(1)})
 	t.Logf("output: a=%d/%d b=%d/%d other=%d/%d", a.id, a.fileKey, b.id, b.fileKey, other.id, other.fileKey)
 	if a.id == b.id || a.fileKey != b.fileKey {
 		t.Fatal("two clients of one file must share the file key and nothing else")
@@ -50,10 +51,10 @@ func TestManticoreKeys(t *testing.T) {
 	if other.fileKey == a.fileKey {
 		t.Fatal("a second size of a hash is a different file")
 	}
-	if again := sourceDoc(IndexedSource{File: file, ClientHash: userHash(1)}); again.id != a.id {
+	if again := m.sourceDoc(IndexedSource{File: file, ClientHash: userHash(1)}); again.id != a.id {
 		t.Fatal("a re-offer must rewrite the same document")
 	}
-	for _, key := range []uint64{a.id, a.fileKey, a.clientKey, manticoreKey()} {
+	for _, key := range []uint64{a.id, a.fileKey, a.clientKey, m.key()} {
 		if key == 0 || key > 1<<63-1 {
 			t.Fatalf("key %d is not a positive bigint", key)
 		}
@@ -62,6 +63,7 @@ func TestManticoreKeys(t *testing.T) {
 
 // TestOfferDocs checks an offer is indexed as the database engines store it.
 func TestOfferDocs(t *testing.T) {
+	m := newTestManticore(t, ManticoreConfig{Enabled: true})
 	info := ClientInfo{ID: 1234, Port: 4662, Hash: userHash(3)}
 	files := []File{
 		{Hash: fileHash(1), Size: 10, Name: "Clip.AVI", Type: "EmuleCollection", Completed: 1},
@@ -69,7 +71,7 @@ func TestOfferDocs(t *testing.T) {
 		{Hash: fileHash(2), Size: 20, Name: "second.mp3"},
 	}
 	now := time.Unix(1700000000, 0)
-	docs := offerDocs(files, info, now)
+	docs := m.offerDocs(files, info, now)
 	for _, d := range docs {
 		t.Logf("output: %+v", d)
 	}
@@ -77,7 +79,8 @@ func TestOfferDocs(t *testing.T) {
 		t.Fatalf("got %d documents, want 2: a duplicate in one offer is one source", len(docs))
 	}
 	clip := docs[0]
-	if clip.typ != "Video" || clip.ext != "avi" || !clip.complete || !clip.online || clip.timeOffer != now.Unix() ||
+	videoCode, _ := manticoreFileType("Video")
+	if clip.typeCode != videoCode || clip.ext != "avi" || !clip.complete || !clip.online || clip.timeOffer != now.Unix() ||
 		clip.srcID != 1234 || clip.srcPort != 4662 {
 		t.Fatalf("clip document %+v", clip)
 	}
@@ -139,11 +142,11 @@ func TestManticoreQueueFullMarksDirty(t *testing.T) {
 	m := newTestManticore(t, ManticoreConfig{Enabled: true, QueueSize: 1})
 	info := ClientInfo{ID: 1, Port: 4662, Hash: userHash(1)}
 	files := []File{{Hash: fileHash(1), Size: 1, Name: "a.avi"}, {Hash: fileHash(2), Size: 2, Name: "b.avi"}}
-	m.enqueue(manticoreOp{docs: offerDocs(files[:1], info, time.Now())})
+	m.enqueue(manticoreOp{docs: m.offerDocs(files[:1], info, time.Now())})
 	if m.dirty.Load() {
 		t.Fatal("the first op fits the queue")
 	}
-	m.enqueue(manticoreOp{docs: offerDocs(files, info, time.Now())})
+	m.enqueue(manticoreOp{docs: m.offerDocs(files, info, time.Now())})
 	t.Logf("output: dropped=%d dirty=%v", m.dropped.Load(), m.dirty.Load())
 	if !m.dirty.Load() || m.dropped.Load() != 2 {
 		t.Fatalf("dropped=%d dirty=%v, want 2 and true", m.dropped.Load(), m.dirty.Load())
@@ -154,7 +157,7 @@ func TestManticoreQueueFullMarksDirty(t *testing.T) {
 // dropped and repaired by the pass that follows setup.
 func TestManticoreWritesNothingBeforeSetup(t *testing.T) {
 	m := newTestManticore(t, ManticoreConfig{Enabled: true})
-	m.write(offerDocs([]File{{Hash: fileHash(1), Size: 1, Name: "a.avi"}}, ClientInfo{Hash: userHash(1)}, time.Now()))
+	m.write(m.offerDocs([]File{{Hash: fileHash(1), Size: 1, Name: "a.avi"}}, ClientInfo{Hash: userHash(1)}, time.Now()))
 	t.Logf("output: dropped=%d dirty=%v", m.dropped.Load(), m.dirty.Load())
 	if !m.dirty.Load() || m.dropped.Load() != 1 {
 		t.Fatal("a write before setup must be dropped and mark the index dirty")

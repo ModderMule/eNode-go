@@ -15,11 +15,12 @@ import (
 // Argon2id parameters: OWASP's minimum recommendation (19 MiB, 2 passes, 1 lane).
 // Stored with every hash, so raising them later only affects new passwords.
 const (
-	argonMemoryKiB = 19 * 1024
-	argonTime      = 2
-	argonThreads   = 1
-	argonKeyLen    = 32
-	argonSaltLen   = 16
+	argonMemoryKiB   = 19 * 1024
+	argonTime        = 2
+	argonThreads     = 1
+	argonKeyLen      = 32
+	argonSaltLen     = 16
+	MaxPasswordBytes = 1024
 )
 
 // hashSlots bounds concurrent password hashes. Each costs ~19 MiB and tens of

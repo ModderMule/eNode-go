@@ -1,7 +1,7 @@
 package storage
 
 import (
-	"encoding/hex"
+	"encoding/binary"
 	"math"
 	"strings"
 	"unicode"
@@ -11,6 +11,54 @@ import (
 // shortest run a `*run*` wildcard expands. A shorter run matched as a wildcard
 // finds nothing at all, so it is looked up as a whole keyword instead.
 const manticoreMinInfix = 2
+
+// manticoreQueryOpts controls how buildManticoreQueryOpts matches the table's
+// infix configuration.
+type manticoreQueryOpts struct {
+	minInfix      int
+	infixNameOnly bool
+}
+
+var defaultManticoreQueryOpts = manticoreQueryOpts{
+	minInfix:      manticoreMinInfix,
+	infixNameOnly: true,
+}
+
+// manticoreTypeCodes maps canonical eD2K file types to compact uint attribute values.
+var manticoreTypeCodes = [...]string{"", "Image", "Audio", "Video", "Pro", "Doc"}
+
+func manticoreFileType(typ string) (uint32, bool) {
+	norm := NormalizeSearchFileType(typ)
+	for i, name := range manticoreTypeCodes {
+		if name == norm {
+			return uint32(i), true
+		}
+	}
+	return 0, false
+}
+
+func manticoreFileTypeName(code uint32) string {
+	if int(code) < len(manticoreTypeCodes) {
+		return manticoreTypeCodes[code]
+	}
+	return ""
+}
+
+// splitHash128 encodes a 16-byte hash into two signed bigints for Manticore.
+func splitHash128(h []byte) (hi, lo int64, ok bool) {
+	if len(h) != hashLen {
+		return 0, 0, false
+	}
+	return int64(binary.BigEndian.Uint64(h[:8])), int64(binary.BigEndian.Uint64(h[8:])), true
+}
+
+// joinHash128 reconstructs a 16-byte hash from Manticore's hash_hi/hash_lo bigints.
+func joinHash128(hi, lo int64) []byte {
+	out := make([]byte, hashLen)
+	binary.BigEndian.PutUint64(out[:8], uint64(hi))
+	binary.BigEndian.PutUint64(out[8:], uint64(lo))
+	return out
+}
 
 // manticoreQuery is a search tree rendered for Manticore. A tree turns into three
 // parts because Manticore evaluates them in three different places:
@@ -55,9 +103,16 @@ type aggNode struct {
 	right *aggNode
 }
 
-// buildManticoreQuery renders a search tree for Manticore.
+// buildManticoreQuery renders a search tree for Manticore using default options.
 func buildManticoreQuery(expr *SearchExpr) (manticoreQuery, manticoreOutcome) {
-	node := manticoreNode(expr)
+	return buildManticoreQueryOpts(expr, defaultManticoreQueryOpts)
+}
+
+func buildManticoreQueryOpts(expr *SearchExpr, opts manticoreQueryOpts) (manticoreQuery, manticoreOutcome) {
+	if opts.minInfix <= 0 {
+		opts.minInfix = manticoreMinInfix
+	}
+	node := manticoreNode(expr, opts)
 	switch {
 	case node.unsupported:
 		return manticoreQuery{}, manticoreUnsupported
@@ -67,13 +122,81 @@ func buildManticoreQuery(expr *SearchExpr) (manticoreQuery, manticoreOutcome) {
 	return manticoreQuery{match: node.match, filter: node.filter, args: node.args, agg: node.agg}, manticoreRun
 }
 
-// having is the single HAVING condition the agg tree can be pushed down as, or ""
-// when it has to be checked in Go.
+// having returns the HAVING clause and args to push into Manticore.
+// Manticore's HAVING grammar supports a single `col op val` comparison on a
+// SELECT aggregate alias (`sources` or `completed`) and rejects compound AND/OR
+// or nested aggregate expressions. For a single leaf, we push it verbatim. For a
+// compound AND / AND NOT tree, we push the most selective mandatory leaf into
+// HAVING so Manticore filters before LIMIT 1000, while Go checks the full tree.
 func (q manticoreQuery) having() (string, []any) {
-	if q.agg == nil || q.agg.kind != SearchUInt64 {
+	if q.agg == nil {
 		return "", nil
 	}
-	return aggColumn(q.agg.tag) + " " + sqlOperators[q.agg.op] + " ?", []any{clampInt64(q.agg.value)}
+	if q.agg.kind == SearchUInt64 {
+		return aggColumn(q.agg.tag) + " " + sqlOperators[q.agg.op] + " ?", []any{clampInt64(q.agg.value)}
+	}
+	leaf := bestMandatoryAggLeaf(q.agg)
+	if leaf == nil {
+		return "", nil
+	}
+	return aggColumn(leaf.tag) + " " + sqlOperators[leaf.op] + " ?", []any{clampInt64(leaf.value)}
+}
+
+// needsAggPostFilter reports whether Go must still evaluate q.agg after HAVING.
+func (q manticoreQuery) needsAggPostFilter() bool {
+	return q.agg != nil && q.agg.kind != SearchUInt64
+}
+
+// bestMandatoryAggLeaf collects leaves that MUST hold for the whole agg tree to
+// hold (descending through SearchAnd and the positive side of SearchAndNot) and
+// returns the most selective one to push into Manticore's single-predicate HAVING.
+func bestMandatoryAggLeaf(a *aggNode) *aggNode {
+	var leaves []*aggNode
+	var collect func(*aggNode)
+	collect = func(n *aggNode) {
+		if n == nil {
+			return
+		}
+		switch n.kind {
+		case SearchUInt64:
+			leaves = append(leaves, n)
+		case SearchAnd:
+			collect(n.left)
+			collect(n.right)
+		case SearchAndNot:
+			collect(n.left)
+		}
+	}
+	collect(a)
+	var best *aggNode
+	bestScore := -1
+	for _, leaf := range leaves {
+		score := aggLeafSelectivity(leaf)
+		if score > bestScore {
+			best = leaf
+			bestScore = score
+		}
+	}
+	return best
+}
+
+func aggLeafSelectivity(leaf *aggNode) int {
+	score := 0
+	switch leaf.op {
+	case SearchOpEqual:
+		score += 40
+	case SearchOpGreater, SearchOpGreaterEqual:
+		score += 30
+	case SearchOpLess, SearchOpLessEqual:
+		score += 10
+	}
+	if leaf.tag == SearchTagComplete {
+		score += 5
+	}
+	if leaf.value > 0 {
+		score += 2
+	}
+	return score
 }
 
 // matches evaluates the agg tree against one grouped row.
@@ -117,24 +240,28 @@ var (
 	mUnsupported   = mNode{unsupported: true}
 )
 
-func manticoreNode(expr *SearchExpr) mNode {
+func manticoreNode(expr *SearchExpr, opts manticoreQueryOpts) mNode {
 	if expr == nil {
 		return mPruned
 	}
 	switch expr.Kind {
 	case SearchText:
-		return manticoreTextLeaf("name", expr.Text)
+		return manticoreTextLeaf("name", expr.Text, opts)
 	case SearchString:
 		if expr.TagType == searchTypeText {
-			return manticoreTextLeaf("name", expr.ValueString)
+			return manticoreTextLeaf("name", expr.ValueString, opts)
 		}
 		switch expr.TagType {
 		case searchTypeFileType:
-			return mNode{filter: "type = ?", args: []any{NormalizeSearchFileType(expr.ValueString)}}
+			code, ok := manticoreFileType(expr.ValueString)
+			if !ok {
+				return mContradiction
+			}
+			return mNode{filter: "type = ?", args: []any{code}}
 		case searchTypeExt:
-			return mNode{filter: "ext = ?", args: []any{expr.ValueString}}
+			return mNode{filter: "ext = ?", args: []any{strings.ToLower(expr.ValueString)}}
 		case searchTypeCodec:
-			return mNode{filter: "codec = ?", args: []any{expr.ValueString}}
+			return mNode{filter: "codec = ?", args: []any{strings.ToLower(expr.ValueString)}}
 		}
 		if field, ok := mediaStringField(expr.TagType); ok {
 			// An empty value is LIKE '%%' on the database, which every row meets:
@@ -142,7 +269,7 @@ func manticoreNode(expr *SearchExpr) mNode {
 			if strings.TrimSpace(expr.ValueString) == "" {
 				return mPruned
 			}
-			return manticoreTextLeaf(field, expr.ValueString)
+			return manticoreTextLeaf(field, expr.ValueString, opts)
 		}
 		return mPruned
 	case SearchUInt32, SearchUInt64:
@@ -160,15 +287,16 @@ func manticoreNode(expr *SearchExpr) mNode {
 		}
 		return mNode{filter: attr + " " + sqlOperators[op] + " ?", args: []any{clampInt64(expr.ValueUint)}}
 	case SearchHash:
-		// The hex hash the documents carry, and the size when the client sent one,
-		// as the database's hash_size lookup has it.
-		hash := hex.EncodeToString([]byte(expr.ValueString))
-		if expr.ValueUint == 0 {
-			return mNode{filter: "file_hash = ?", args: []any{hash}}
+		hi, lo, ok := splitHash128([]byte(expr.ValueString))
+		if !ok {
+			return mContradiction
 		}
-		return mNode{filter: "(file_hash = ? AND size = ?)", args: []any{hash, clampInt64(expr.ValueUint)}}
+		if expr.ValueUint == 0 {
+			return mNode{filter: "(hash_hi = ? AND hash_lo = ?)", args: []any{hi, lo}}
+		}
+		return mNode{filter: "(hash_hi = ? AND hash_lo = ? AND size = ?)", args: []any{hi, lo, clampInt64(expr.ValueUint)}}
 	case SearchAnd, SearchOr, SearchAndNot:
-		return combineManticoreNodes(expr.Kind, manticoreNode(expr.Left), manticoreNode(expr.Right))
+		return combineManticoreNodes(expr.Kind, manticoreNode(expr.Left, opts), manticoreNode(expr.Right, opts))
 	default:
 		return mPruned
 	}
@@ -310,22 +438,23 @@ var aggTrue = &aggNode{kind: SearchUInt64, tag: SearchTagSources, op: SearchOpGr
 // other engines, but the tokenizer indexes no punctuation, so it is dropped here:
 // the rest of the leaf answers, a little wider than the database would. A leaf
 // that is nothing but punctuation matches nothing, as a search too short to index.
-func manticoreTextLeaf(field, text string) mNode {
+func manticoreTextLeaf(field, text string, opts manticoreQueryOpts) mNode {
 	terms := splitTerms(text)
 	if len(terms) == 0 {
 		return mContradiction
 	}
+	allowInfix := !opts.infixNameOnly || field == "name"
 	var parts []string
 	for _, term := range terms {
 		for _, run := range alnumRuns(term) {
-			parts = append(parts, manticoreRunTerms(strings.ToLower(run))...)
+			parts = append(parts, manticoreRunTerms(strings.ToLower(run), opts.minInfix, allowInfix)...)
 		}
 	}
 	if len(parts) == 0 {
 		return mContradiction
 	}
 	for _, ph := range textPhrases(text) {
-		parts = append(parts, manticorePhrase(ph))
+		parts = append(parts, manticorePhrase(ph, opts.minInfix, allowInfix))
 	}
 	return mNode{match: "(@" + field + " " + strings.Join(parts, " ") + ")"}
 }
@@ -334,14 +463,17 @@ func manticoreTextLeaf(field, text string) mNode {
 // reloaded*"`. The first run may start and the last may end inside a word, the
 // runs between are whole words, as containsPhrase has it. Words glued together
 // with no separator (TheMatrixReloaded) are one token and not found: best effort.
-func manticorePhrase(runs []string) string {
+func manticorePhrase(runs []string, minInfix int, allowInfix bool) string {
 	var segs []string
 	for _, run := range runs {
 		segs = append(segs, manticoreScriptSegments(run)...)
 	}
 	wild := func(seg string) bool {
+		if !allowInfix {
+			return false
+		}
 		r := []rune(seg)
-		return len(r) >= manticoreMinInfix && !isContinuousScript(r[0])
+		return len(r) >= minInfix && !isContinuousScript(r[0])
 	}
 	if wild(segs[0]) {
 		segs[0] = "*" + segs[0]
@@ -373,13 +505,13 @@ func manticoreScriptSegments(run string) []string {
 }
 
 // manticoreRunTerms renders a run as MATCH terms, one per script segment.
-func manticoreRunTerms(run string) []string {
+func manticoreRunTerms(run string, minInfix int, allowInfix bool) []string {
 	var out []string
 	for _, seg := range manticoreScriptSegments(run) {
 		switch {
 		case isContinuousScript([]rune(seg)[0]):
 			out = append(out, `"`+seg+`"`)
-		case len([]rune(seg)) < manticoreMinInfix:
+		case !allowInfix || len([]rune(seg)) < minInfix:
 			out = append(out, seg)
 		default:
 			out = append(out, "*"+seg+"*")

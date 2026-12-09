@@ -93,6 +93,15 @@ type limitedFile struct {
 	size int64
 }
 
+func (f *limitedFile) probeOpen() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.file != nil {
+		return nil
+	}
+	return f.open()
+}
+
 func (f *limitedFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -100,6 +109,9 @@ func (f *limitedFile) Write(p []byte) (int, error) {
 		if err := f.open(); err != nil {
 			return 0, err
 		}
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	if f.maxBytes > 0 && f.size+int64(len(p)) > f.maxBytes {
 		if err := f.truncate(); err != nil {

@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS `ed3k_targets` (
   `created_at` datetime(6) NOT NULL,
   `updated_at` datetime(6) NOT NULL,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `kind_target` (`kind`,`target`)
+  UNIQUE KEY `kind_target` (`kind`,`target`),
+  KEY `kind_full_at` (`kind`,`full_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS `ed3k_sources` (
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS `ed3k_sources` (
   KEY `target_page` (`target`,`page_key`),
   KEY `target_host` (`target`,`host`),
   KEY `target_site` (`target`,`site`),
+  KEY `target_lifetime` (`target`,`lifetime_end`),
   KEY `expires` (`expires`),
   KEY `host` (`host`),
   KEY `site` (`site`),

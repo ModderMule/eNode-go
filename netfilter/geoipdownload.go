@@ -59,8 +59,7 @@ func (g *GeoIP) Start(ctx context.Context) {
 		}
 		logging.Infof("geoip: %s not found, downloading initial copy", g.databaseFileName)
 		if err := g.UpdateDatabase(ctx); err != nil {
-			logging.Errorf("geoip: initial download failed, country matching is disabled: %+v", err)
-			return
+			logging.Errorf("geoip: initial download failed, will retry on schedule: %+v", err)
 		}
 	default:
 		if err := g.reloadDatabase(); err != nil {
@@ -74,8 +73,7 @@ func (g *GeoIP) Start(ctx context.Context) {
 				logging.Errorf("geoip: cannot remove unreadable database: %v", err)
 			}
 			if err := g.UpdateDatabase(ctx); err != nil {
-				logging.Errorf("geoip: re-download failed, country matching is disabled: %+v", err)
-				return
+				logging.Errorf("geoip: re-download failed, will retry on schedule: %+v", err)
 			}
 		}
 	}

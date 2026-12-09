@@ -838,6 +838,16 @@ storage:
     user: enode
     pass: password
     connections: 8
+    # Idle pool connections kept warm; 0 matches connections.
+    maxIdleConns: 0
+    # Max lifetime of one pooled connection (minutes); 0 uses 30.
+    connMaxLifetimeMinutes: 0
+    # Max idle time before closing a pooled connection (seconds); 0 uses 120.
+    connMaxIdleTimeSeconds: 0
+    # TLS mode for go-sql-driver/mysql ("", "true", "skip-verify", "preferred").
+    tls: ""
+    # Skip/drop sources.name_ft on fresh schema creation when Manticore answers all searches.
+    skipFullTextIndex: false
     # Base pause (ms) before retrying a deadlocked statement; doubled per retry (capped at 2 s),
     # randomized, up to 6 retries.
     deadlockDelay: 100
@@ -850,6 +860,12 @@ storage:
     port: 27017
     database: enode
     uri: ""
+    # Minimum warm pool connections per server; 0 uses 4.
+    minPoolSize: 0
+    # Max idle time before closing a pooled connection (seconds); 0 uses 120.
+    maxConnIdleTimeSeconds: 0
+    # Omit/drop sources.name_text when Manticore answers all searches.
+    skipFullTextIndex: false
   # Manticore Search as the full-text index of the mysql or mongodb engine. The
   # database stays the store of record; Manticore mirrors its source rows and answers
   # searches in its place: substring matching on every engine, CJK by character,
@@ -866,9 +882,10 @@ storage:
     # go-sql-driver DSN of Manticore's MySQL-protocol port (9306 by default).
     dsn: "tcp(127.0.0.1:9306)/"
     table: enode_sources
-    # Appended to CREATE TABLE. min_infix_len='2' gives substring matching;
+    # Appended to CREATE TABLE. min_infix_len='2' with infix_fields='name' gives
+    # substring matching on filenames without inflating infixes on media tags;
     # ngram_* index CJK/Thai text one character at a time.
-    tableOptions: "min_infix_len='2' charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
+    tableOptions: "min_infix_len='2' infix_fields='name' charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
     # Bound on one search (Manticore's max_query_time).
     timeoutMs: 2000
     # Documents per REPLACE statement.
@@ -876,6 +893,12 @@ storage:
     # Offers and disconnects that may wait for the writer; a full queue drops and
     # marks the index for a reconcile pass instead of blocking an offer.
     queueSize: 20000
+    # Pooled connections to Manticore (queries + writer + reconcile); 0 uses 24.
+    connections: 0
+    # Use Manticore columnar storage (engine='columnar', requires Manticore Columnar Library).
+    columnar: false
+    # Per-query wildcard expansion_limit cap (0 leaves Manticore's server default).
+    expansionLimit: 0
     # Rewrite the whole index from the database this often and delete what the
     # database no longer has, counted from when the last pass finished (also across
     # restarts). 0 turns the periodic pass off (the first fill of an empty table

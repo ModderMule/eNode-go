@@ -1,8 +1,17 @@
 package memguard
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
 
 func cgroupMemoryLimit() int64 {
+	if b, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		if n := readCgroupV2Limit(string(b), "/sys/fs/cgroup"); n > 0 {
+			return n
+		}
+	}
 	return readCgroupLimit(cgroupFiles)
 }
 

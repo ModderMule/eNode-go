@@ -110,19 +110,17 @@ func RandBuf(length int) ([]byte, error) {
 func randClientSocketMarker() uint8 {
 	for {
 		p := uint8(Rand(0xff))
-		if !IsProtocol(p) && p != PrKad && p != PrKadZlib {
+		if !IsProtocol(p) && p != PrNat && p != PrKad && p != PrKadZlib {
 			return p
 		}
 	}
 }
 
 func RandProtocol() uint8 {
-	p := uint8(0xff)
-	for i := 0; i < 5; i++ {
-		p = uint8(Rand(0xff))
-		if !IsProtocol(p) {
-			break
+	for {
+		p := uint8(Rand(0xff))
+		if !IsProtocol(p) && p != PrNat {
+			return p
 		}
 	}
-	return p
 }

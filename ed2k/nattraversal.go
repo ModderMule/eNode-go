@@ -342,7 +342,9 @@ func (h *NATTraversalHandler) StartCleanup(interval time.Duration) func() {
 		interval = defaultNATCleanupEvery
 	}
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -354,7 +356,11 @@ func (h *NATTraversalHandler) StartCleanup(interval time.Duration) func() {
 			}
 		}
 	}()
-	return func() { close(stop) }
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stop) })
+		<-done
+	}
 }
 
 func (h *NATTraversalHandler) processPacket(data []byte, remote *net.UDPAddr, localPort uint16) []natOutbound {
@@ -510,15 +516,33 @@ func (h *NATTraversalHandler) handleSync2(remote *net.UDPAddr, payload []byte, c
 	}
 	dst, dstOK := h.get(dstHash)
 	v6Enabled := h.isIPv6Enabled()
-	logging.Debugf(
-		"[module=nat] dir=recv, remote=%s, opcode=%s, srcHash=%x, srcFound=%t, src(v4=%s,v6=%s), dstHash=%x, dstFound=%t, dst(v4=%s,v6=%s), registrySize=%d, ttlSec=%d",
-		remote.String(),
-		natOpcodeLabel(OpNatSync2),
-		srcHash[:], srcFound, formatCandidate(src.v4), formatCandidate(src.v6),
-		dstHash[:], dstOK, formatCandidate(dst.v4), formatCandidate(dst.v6),
-		h.entryCount(),
-		int(h.ttl/time.Second),
-	)
+	if logging.DebugEnabled() {
+		logging.Debugf(
+			"[module=nat] dir=recv, remote=%s, opcode=%s, srcHash=%x, srcFound=%t, src(v4=%s,v6=%s), dstHash=%x, dstFound=%t, dst(v4=%s,v6=%s), registrySize=%d, ttlSec=%d",
+			remote.String(),
+			natOpcodeLabel(OpNatSync2),
+			srcHash[:], srcFound, formatCandidate(src.v4), formatCandidate(src.v6),
+			dstHash[:], dstOK, formatCandidate(dst.v4), formatCandidate(dst.v6),
+			h.entryCount(),
+			int(h.ttl/time.Second),
+		)
+	}
+
+	// Login gate BEFORE dstOK check so non-local requesters/targets get
+	// RendezvousRestricted consistently without revealing whether a hash is registered.
+	if member := h.localMember(); member != nil {
+		srcLocal, dstLocal := member(srcHash), member(dstHash)
+		if !srcLocal || !dstLocal {
+			if logging.DebugEnabled() {
+				logging.Debugf(
+					"[module=nat] dir=recv, remote=%s, opcode=%s, restricted=not-local, srcLocal=%t, dstLocal=%t",
+					remote.String(), natOpcodeLabel(OpNatSync2), srcLocal, dstLocal,
+				)
+			}
+			return []natOutbound{h.natFailed(remote, dstHash, natFailReasonRendezvousRestricted)}
+		}
+	}
+
 	if !dstOK {
 		// No live registration (none, or every candidate past the TTL): a target logged in here that asked for it is woken over
 		// TCP instead, and the answer comes when it registers (or after natWakeTimeout).
@@ -526,19 +550,6 @@ func (h *NATTraversalHandler) handleSync2(remote *net.UDPAddr, payload []byte, c
 			return nil
 		}
 		return []natOutbound{h.natFailed(remote, dstHash, natFailReasonNotRegistered)}
-	}
-
-	// Login gate (family-agnostic, before family selection): only pair hashes logged
-	// into this server. Skipped only on a standalone handler without a predicate.
-	if member := h.localMember(); member != nil {
-		srcLocal, dstLocal := member(srcHash), member(dstHash)
-		if !srcLocal || !dstLocal {
-			logging.Debugf(
-				"[module=nat] dir=recv, remote=%s, opcode=%s, restricted=not-local, srcLocal=%t, dstLocal=%t",
-				remote.String(), natOpcodeLabel(OpNatSync2), srcLocal, dstLocal,
-			)
-			return []natOutbound{h.natFailed(remote, dstHash, natFailReasonRendezvousRestricted)}
-		}
 	}
 
 	if out := pairOutbound(src, dst, connAck[:], v6Enabled); out != nil {
@@ -874,16 +885,34 @@ func decodeNATPacket(raw []byte) (uint8, []byte, bool) {
 		return 0, nil, false
 	}
 	sizeWithOpcode := binary.LittleEndian.Uint32(raw[1:5])
-	if sizeWithOpcode == 0 {
+	if sizeWithOpcode == 0 || uint64(sizeWithOpcode) > uint64(len(raw)-5) {
 		return 0, nil, false
 	}
 	packetEnd := int(sizeWithOpcode) + 5
-	if packetEnd > len(raw) {
-		return 0, nil, false
-	}
 	opcode := raw[5]
 	payload := append([]byte(nil), raw[6:packetEnd]...)
 	return opcode, payload, true
+}
+
+// isValidNATFrame reports whether raw is a strictly framed plaintext PR_NAT packet
+// (exact length match and recognized PR_NAT opcode), used on obfuscated UDP
+// listeners so random obfuscated packets whose first marker byte happens to be
+// 0xF1 are not stolen from crypt.Decrypt.
+func isValidNATFrame(raw []byte) bool {
+	if len(raw) < 6 || raw[0] != PrNat {
+		return false
+	}
+	sizeWithOpcode := binary.LittleEndian.Uint32(raw[1:5])
+	if sizeWithOpcode == 0 || uint64(sizeWithOpcode)+5 != uint64(len(raw)) {
+		return false
+	}
+	switch raw[5] {
+	case OpNatRegisterEx, OpNatRegister, OpNatSync2, OpNatSync, OpNatSyncEx, OpNatFailed,
+		OpNatKeepAlive, OpNatPing, OpNatReping, OpNatData, OpNatAck, OpNatRst,
+		OpNatRegisterIPv6, OpNatSyncIPv6:
+		return true
+	}
+	return false
 }
 
 func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {

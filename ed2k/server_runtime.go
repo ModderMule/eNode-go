@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unique"
 
 	"enode/ed3k/ident"
 	"enode/internal/ratelimit"
@@ -191,6 +192,9 @@ type ServerRuntime struct {
 	// handshaking counts the handshakes per user hash between Storage.Connect and
 	// registerSession, for hashHeldLocally. Under sessionsMu.
 	handshaking map[[16]byte]int
+	// loginGate serializes concurrent handshakes for the same user hash so two
+	// simultaneous logins cannot both pass IsConnected and race Connect/Disconnect.
+	loginGate loginHashGate
 	// firewallProbe indirects the IPv4 dial-back so a test can drive both branches
 	// of the login ID decision without a reachable listener, and can assert that
 	// the decision short-circuits before dialling at all. nil selects the real
@@ -223,10 +227,22 @@ type ServerRuntime struct {
 	// not: what a handover has to park. sessionsByHash holds only logged-in ones.
 	liveMu sync.Mutex
 	live   map[*tcpClient]struct{}
+	// statusBuckets partitions live sessions into statusSlices buckets so each
+	// status tick visits only 1/60 of live sessions instead of scanning s.live.
+	statusBuckets [statusSlices]map[*tcpClient]struct{}
 	// statusLoopOn is whether runStatusLoop is running, and statusNextSlot the slice
 	// the next session joins; see statusloop.go. Both under liveMu.
 	statusLoopOn   bool
 	statusNextSlot uint32
+	// pendingBytes tracks total bytes held across all sessions' pendingResults
+	// compressed buffers, for memguard shedding.
+	pendingBytes atomic.Int64
+	// udpTCPOnce / udpTCPJobs dispatch NAT callback & wake TCP sends off UDP workers.
+	udpTCPOnce sync.Once
+	udpTCPJobs chan udpTCPJob
+	udpTCPWG   sync.WaitGroup
+	// activeConns is shared across TCP listeners so MaxConnections is enforced globally.
+	activeConns atomic.Int64
 	// parking is the handover round in progress, or nil. While it is set every
 	// session parks at its next read; see ParkSessions.
 	parking atomic.Pointer[parkRound]
@@ -248,6 +264,11 @@ type ServerRuntime struct {
 // the TCP runtime config directly, so the two stacks share one source of truth.
 func (s *ServerRuntime) ipv6Enabled() bool      { return s.tcp().IPv6 }
 func (s *ServerRuntime) publishV6Sources() bool { return s.tcp().PublishV6Sources }
+
+// ActiveTCPConns returns the shared counter across plain + obfuscated TCP listeners.
+func (s *ServerRuntime) ActiveTCPConns() *atomic.Int64 { return &s.activeConns }
+
+func (s *ServerRuntime) cachedCounts() (int, int) { return s.counters.Counts() }
 
 func NewServerRuntime(tcp TCPRuntimeConfig, udp UDPRuntimeConfig, store storage.Engine) *ServerRuntime {
 	tcp.setDefaults()
@@ -564,12 +585,11 @@ func (s *ServerRuntime) UDPHandler(enableCrypt bool) func([]byte, *net.UDPAddr, 
 			logging.Debugf("udp datagram dropped remote=%s len=%d reason=%s", remote, len(data), reason)
 			return
 		}
-		// PR_NAT is plaintext on every listener, so it is taken on the raw bytes, before
-		// any deobfuscation, and answered in plaintext. It used to be dispatched after
-		// Decrypt with the listener's crypt, which on the obfuscated port encrypted the
-		// reply (unreadable to the client) and the forward to the other peer (with the
-		// requester's key). A datagram that only decrypts to 0xf1 is not PR_NAT.
-		if s.NAT != nil && (data[0] == PrNat || len(data) == 1) {
+		// PR_NAT is plaintext. On the obfuscated listener, random marker bytes equal
+		// PrNat (0xF1) ~1/253 of the time, so only intercept before Decrypt when the
+		// datagram is a 1-byte keepalive or a strictly framed PR_NAT packet (exact
+		// length + recognized PR_NAT opcode); otherwise let crypt.Decrypt handle it.
+		if s.NAT != nil && (len(data) == 1 || (data[0] == PrNat && (!enableCrypt || isValidNATFrame(data)))) {
 			s.NAT.HandlePacket(data, remote, conn)
 			return
 		}
@@ -693,7 +713,7 @@ func (s *ServerRuntime) UDPHandler(enableCrypt bool) func([]byte, *net.UDPAddr, 
 		// with gossip disabled behaves exactly as before. The obfuscated flag is threaded
 		// down rather than inferred from the listener — see where it is computed above.
 		case OpServerListReq:
-			if !s.gossipOpcodeEnabled(code, remote, false) {
+			if !s.gossipOpcodeEnabled(code, remote, false) || !s.gossipRateAllowed(code, remote) {
 				return
 			}
 			s.udpServerListReq(b, remote, conn, obfuscated, module)
@@ -703,12 +723,12 @@ func (s *ServerRuntime) UDPHandler(enableCrypt bool) func([]byte, *net.UDPAddr, 
 			}
 			s.udpServerListRes(b, remote, false, obfuscated, module)
 		case OpServerListReq2:
-			if !s.gossipOpcodeEnabled(code, remote, false) {
+			if !s.gossipOpcodeEnabled(code, remote, false) || !s.gossipRateAllowed(code, remote) {
 				return
 			}
 			s.udpServerListReq2(remote, conn, false, obfuscated, module)
 		case OpServerListReqIPv6:
-			if !s.gossipOpcodeEnabled(code, remote, true) {
+			if !s.gossipOpcodeEnabled(code, remote, true) || !s.gossipRateAllowed(code, remote) {
 				return
 			}
 			s.udpServerListReq2(remote, conn, true, obfuscated, module)
@@ -723,13 +743,13 @@ func (s *ServerRuntime) UDPHandler(enableCrypt bool) func([]byte, *net.UDPAddr, 
 			if !s.gossipOpcodeEnabled(code, remote, false) {
 				return
 			}
-			s.udpGlobServStatRes(b, remote, module)
+			s.udpGlobServStatRes(b, remote, obfuscated, module)
 		case OpServerDescRes:
 			// A peer answering our name/description probe — the admission test.
 			if !s.gossipOpcodeEnabled(code, remote, false) {
 				return
 			}
-			s.udpServerDescRes(b, remote, module)
+			s.udpServerDescRes(b, remote, obfuscated, module)
 		default:
 			logging.Debugf("udp unknown opcode remote=%s opcode=0x%x", remote, code)
 		}
@@ -747,6 +767,19 @@ func (s *ServerRuntime) gossipOpcodeEnabled(code uint8, remote *net.UDPAddr, nee
 	}
 	if needIPv6 && !g.Config().PublishIPv6 {
 		logging.Debugf("udp gossip opcode ignored, publishIPv6 off remote=%s opcode=0x%x", remote, code)
+		return false
+	}
+	return true
+}
+
+func (s *ServerRuntime) gossipRateAllowed(code uint8, remote *net.UDPAddr) bool {
+	if s.udpLimiter == nil {
+		return true
+	}
+	key := addressKey(remote.IP)
+	if !s.udpLimiter.Allow(key) {
+		s.blocks.rateLimited.Add(1)
+		logging.Debugf("udp gossip opcode rate limited remote=%s opcode=0x%x", remote, code)
 		return false
 	}
 	return true
@@ -932,6 +965,13 @@ type tcpClient struct {
 	// it then closes this process's copy of the socket and nothing else, since the
 	// LowID, the hash index and the storage row all live on over there.
 	handedOff atomic.Bool
+	// deadlineArmed tracks whether a non-zero read deadline was armed on c.conn so
+	// armReadDeadline clears it after login when DisconnectTimeout == 0. Own goroutine
+	// only; fits in alignment padding before closeReason.
+	deadlineArmed bool
+	// v6ProbeGen versions IPv6 probes (under infoMu) to prevent ABA races when an
+	// address changes A -> B -> A while a dial-back is in flight.
+	v6ProbeGen uint32
 
 	closeReason string
 }
@@ -1166,61 +1206,62 @@ func (c *tcpClient) handleBytes(data []byte) {
 }
 
 func (c *tcpClient) processPacketData(data []byte) {
-	if c.packet.Status == PsNew && len(c.headerBuf) > 0 {
-		data = append(c.headerBuf, data...)
-		c.headerBuf = nil
-	}
-	buf := NewBufferFromBytes(data)
-	switch c.packet.Status {
-	case PsNew:
-		if len(data) == 0 {
-			return
+	for len(data) > 0 && !c.closing() {
+		if c.packet.Status == PsNew && len(c.headerBuf) > 0 {
+			data = append(c.headerBuf, data...)
+			c.headerBuf = nil
 		}
-		// Reject a bad protocol byte before waiting for the rest of the header:
-		// the stream has lost its framing and nothing later can resync it.
-		if !IsProtocol(data[0]) {
-			logging.Warnf("tcp unknown protocol remote=%s proto=0x%x", c.remoteHost(), data[0])
-			c.closeWithReason("unknown-protocol")
-			return
-		}
-		if len(data) < PacketHeaderSize {
-			c.headerBuf = append([]byte(nil), data...)
-			return
-		}
-		if !c.preLoginHeaderAllowed(data) {
-			return
-		}
-		if err := c.packet.Init(buf); err != nil {
-			// With a full header in hand every Init error is fatal: an oversized
-			// declaration would allocate the declared size, and a zero size leaves
-			// no way to find the next packet boundary.
-			if errors.Is(err, ErrPacketTooLarge) {
-				logging.Warnf("tcp packet too large remote=%s err=%v", c.remoteHost(), err)
-				c.closeWithReason("packet-too-large")
+		buf := NewBufferFromBytes(data)
+		switch c.packet.Status {
+		case PsNew:
+			// Reject a bad protocol byte before waiting for the rest of the header:
+			// the stream has lost its framing and nothing later can resync it.
+			if !IsProtocol(data[0]) {
+				logging.Warnf("tcp unknown protocol remote=%s proto=0x%x", c.remoteHost(), data[0])
+				c.closeWithReason("unknown-protocol")
 				return
 			}
-			logging.Warnf("tcp bad packet header remote=%s err=%v", c.remoteHost(), err)
-			c.closeWithReason(fmt.Sprintf("bad-packet-header: %v", err))
+			if len(data) < PacketHeaderSize {
+				c.headerBuf = append([]byte(nil), data...)
+				return
+			}
+			if !c.preLoginHeaderAllowed(data) {
+				return
+			}
+			if err := c.packet.Init(buf); err != nil {
+				// With a full header in hand every Init error is fatal: an oversized
+				// declaration would allocate the declared size, and a zero size leaves
+				// no way to find the next packet boundary.
+				if errors.Is(err, ErrPacketTooLarge) {
+					logging.Warnf("tcp packet too large remote=%s err=%v", c.remoteHost(), err)
+					c.closeWithReason("packet-too-large")
+					return
+				}
+				logging.Warnf("tcp bad packet header remote=%s err=%v", c.remoteHost(), err)
+				c.closeWithReason(fmt.Sprintf("bad-packet-header: %v", err))
+				return
+			}
+		case PsWaitingData:
+			c.packet.Append(buf.Get())
+		default:
 			return
 		}
-	case PsWaitingData:
-		c.packet.Append(buf.Get())
-	default:
-		return
-	}
 
-	if c.packet.Status != PsReady {
-		return
-	}
+		if c.packet.Status != PsReady {
+			return
+		}
 
-	c.handlePacket(c.packet)
-	c.packet.Status = PsNew
-	c.packet.release()
-	if c.packet.HasExcess && len(c.packet.Excess) > 0 {
-		excess := append([]byte(nil), c.packet.Excess...)
-		c.packet.HasExcess = false
-		c.packet.Excess = nil
-		c.processPacketData(excess)
+		var excess []byte
+		if c.packet.HasExcess && len(c.packet.Excess) > 0 {
+			excess = c.packet.Excess
+			c.packet.HasExcess = false
+			c.packet.Excess = nil
+		}
+
+		c.handlePacket(c.packet)
+		c.packet.Status = PsNew
+		c.packet.release()
+		data = excess
 	}
 }
 
@@ -1231,7 +1272,11 @@ func (c *tcpClient) handlePacket(packet *Packet) {
 		c.handleED2K(packet.Code, packet.Data)
 	case PrZlib:
 		c.logPacket("recv", packet.Protocol, packet.Code, packet.Data.Bytes())
-		payload, err := InflateZlibPayload(packet.Data.Bytes())
+		maxInflated := int64(MaxTCPPacketSize)
+		if !c.isLogged() {
+			maxInflated = maxPreLoginPacket
+		}
+		payload, err := InflateZlibPayloadMax(packet.Data.Bytes(), maxInflated)
 		if err != nil {
 			logging.Warnf("tcp zlib inflate failed remote=%s err=%v", c.remoteHost(), err)
 			// A compression ratio that overshoots the ceiling is a zlib bomb, not
@@ -1460,7 +1505,12 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 	c.nattCapable = c.server.natCallbackEnabled() && loginFlags(req.Tags)&SrvCapNatTraversal != 0
 	c.natWakeCapable = c.server.natWakeEnabled() && loginFlags(req.Tags)&SrvCapNatWake != 0
 	c.holePunchExt = c.server.foreignCallbackEnabled() && loginFlags(req.Tags)&SrvCapHolePunchExt != 0
-	c.nick, c.software = loginNick(req.Tags), loginSoftware(req.Tags)
+	c.nick = loginNick(req.Tags)
+	if sw := loginSoftware(req.Tags); sw != "" {
+		c.software = unique.Make(sw).Value()
+	} else {
+		c.software = ""
+	}
 	c.ed3kID = loginEd3k(req.Tags)
 	c.server.sessionTokens.setClaimed(c, loginSessionToken(req.Tags))
 	if LoginRequestsOfferFilesV1(req.Tags) {
@@ -1563,12 +1613,16 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 }
 
 func (c *tcpClient) handShake() {
+	hash := c.snapshotInfo().Hash
+	// Serialize concurrent logins sharing the exact same user hash across takeover,
+	// Storage.Connect, and registerSession to eliminate duplicate-login TOCTOU.
+	defer c.server.loginGate.lock(hash)()
 	if !c.completeTakeover() {
 		return
 	}
 	// From Connect writing the row until registerSession indexes it, the hash is
 	// held here all the same; see hashHeldLocally.
-	defer c.server.beginHandshake(c.snapshotInfo().Hash)()
+	defer c.server.beginHandshake(hash)()
 	storeID, err := c.server.Storage.Connect(c.snapshotInfo())
 	if err != nil {
 		logging.Warnf("storage connect failed remote=%s err=%v", c.remoteHost(), err)
@@ -1633,12 +1687,13 @@ func (c *tcpClient) getCloseReason() string {
 	return c.closeReason
 }
 
-// closing reports whether the session has been told to close, by closeWithReason or
-// its read loop ending.
+// closing reports whether the session has been told to close, by closeWithReason
+// or a read/write failure (not the default "read-loop-ended" placeholder set on entry
+// to run()).
 func (c *tcpClient) closing() bool {
 	c.closeMu.Lock()
 	defer c.closeMu.Unlock()
-	return c.closeReason != ""
+	return c.closeReason != "" && c.closeReason != "read-loop-ended"
 }
 
 func (c *tcpClient) closeWithReason(reason string) {
@@ -1737,10 +1792,13 @@ func (c *tcpClient) preLoginHeaderAllowed(header []byte) bool {
 		c.closeWithReason("prelogin-packet-too-large")
 		return false
 	}
-	if header[0] != PrEMule {
-		if code := header[5]; code != OpLoginRequest && code != OpDisconnect {
-			return c.requireLogin(code)
-		}
+	if header[0] == PrEMule {
+		logging.Warnf("tcp PrEMule packet before login remote=%s: closing", c.remoteHost())
+		c.closeWithReason("prelogin-emule-protocol")
+		return false
+	}
+	if code := header[5]; code != OpLoginRequest && code != OpDisconnect {
+		return c.requireLogin(code)
 	}
 	return true
 }
@@ -1816,7 +1874,9 @@ func (c *tcpClient) handleOfferFiles(data *Buffer) {
 				c.remoteHost(), c.snapshotInfo().ID, declared, c.offerV1.BatchMax)
 			return
 		}
-		c.waitOfferDue(declared)
+		if !c.waitOfferDue(declared) {
+			return
+		}
 	}
 	// data.Bytes() is the whole payload regardless of the read pointer (buffer.go:90-92),
 	// and GetOfferedFiles below only advances that pointer: every write to b.data lives
@@ -2017,7 +2077,9 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 		c.sendSearchPage(nil)
 		return
 	}
-	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_SEARCHREQUEST expr=%s", c.remoteHost(), formatSearchExpr(expr))
+	if logging.DebugEnabled() {
+		c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_SEARCHREQUEST expr=%s", c.remoteHost(), formatSearchExpr(expr))
+	}
 	if c.server.queryBlocked(expr) {
 		// Answered like any search with no match, and without asking the index or
 		// the catalogue daemons.
@@ -2053,16 +2115,16 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 func (c *tcpClient) handleQueryMoreResult() {
 	c.dropExpiredResults(time.Now())
 	kept := c.pendingResults.Load()
-	if kept == nil || len(kept.rows) == 0 {
+	if kept == nil || kept.count == 0 {
 		c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_QUERY_MORE_RESULT pending=0", c.remoteHost())
 		c.sendSearchResult(nil, false)
 		return
 	}
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_QUERY_MORE_RESULT pending=%d",
-		c.remoteHost(), len(kept.rows))
+		c.remoteHost(), kept.count)
 	// Filtered again: the pages were cut when the search ran, and a list can have
 	// gained a hash since. The deadline stays the one of the search.
-	c.sendSearchPageUntil(c.server.withholdFiles(kept.rows), kept.expires)
+	c.sendSearchPageUntil(c.server.withholdFiles(kept.rows()), kept.expires)
 }
 
 // sendSearchPage sends the first page of a new search's files; see sendSearchPageUntil.
@@ -2080,7 +2142,7 @@ func (c *tcpClient) sendSearchPageUntil(files []storage.File, expires time.Time)
 	}
 	// Assigned before the send so a write error cannot leave a stale page pending.
 	c.keepPendingResults(rest, expires)
-	c.sendSearchResult(page, len(c.pendingRows()) > 0)
+	c.sendSearchResult(page, c.pendingCount() > 0)
 }
 
 func (c *tcpClient) handleCallbackRequest(data *Buffer) {
@@ -2166,9 +2228,15 @@ func (c *tcpClient) sendFoundSources(hash []byte, sources []storage.Source, obfu
 }
 
 func (c *tcpClient) sendSearchResult(files []storage.File, moreAvailable bool) {
-	packet, err := BuildSearchResultPacket(files, moreAvailable)
+	packet, err := buildSearchResultPacketRaw(files, moreAvailable)
 	if err != nil {
 		return
+	}
+	if !c.noZlib {
+		packet, err = MaybeCompressTCPPacket(packet, minZlibPayloadOnSend)
+		if err != nil {
+			return
+		}
 	}
 	_ = c.writePacket(packet)
 }
@@ -2349,8 +2417,51 @@ func (c *tcpClient) writePacket(packet *Buffer) error {
 	return c.writePacketLocked(packet)
 }
 
+// writePacketIfNotParking rechecks s.parking under writeMu so an asynchronous
+// writer (UDP callback/wake dispatcher) cannot advance a session's RC4 keystream
+// after ParkSessions started.
+func (c *tcpClient) writePacketIfNotParking(packet *Buffer) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handedOff.Load() || c.server.parking.Load() != nil {
+		return nil
+	}
+	return c.writePacketLocked(packet)
+}
+
+// writePacketBounded writes packet unless parking/closing, capping the write
+// deadline at maxTimeout so UDP-triggered callbacks cannot tie up an async worker
+// for the full tcpWriteTimeout (30 s).
+func (c *tcpClient) writePacketBounded(packet *Buffer, maxTimeout time.Duration) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handedOff.Load() || c.server.parking.Load() != nil || c.closing() {
+		return nil
+	}
+	timeout := c.writeTimeout
+	if maxTimeout > 0 && (timeout <= 0 || maxTimeout < timeout) {
+		timeout = maxTimeout
+	}
+	return c.writePacketLockedTimeout(packet, timeout)
+}
+
+// writeStatusRaw writes a shared pre-built OP_SERVERSTATUS frame unless a
+// handover is parking sessions.
+func (c *tcpClient) writeStatusRaw(raw []byte) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handedOff.Load() || c.server.parking.Load() != nil || c.closing() {
+		return
+	}
+	_ = c.writeRawLocked(raw)
+}
+
 // writePacketLocked is writePacket for a caller that holds writeMu.
 func (c *tcpClient) writePacketLocked(packet *Buffer) error {
+	return c.writePacketLockedTimeout(packet, c.writeTimeout)
+}
+
+func (c *tcpClient) writePacketLockedTimeout(packet *Buffer, timeout time.Duration) error {
 	if packet == nil {
 		return nil
 	}
@@ -2361,7 +2472,7 @@ func (c *tcpClient) writePacketLocked(packet *Buffer) error {
 		}
 		packet = unpacked
 	}
-	return c.writeRawLocked(packet.Bytes())
+	return c.writeRawLockedTimeout(packet.Bytes(), timeout)
 }
 
 func (c *tcpClient) writeRaw(data []byte) error {
@@ -2372,6 +2483,10 @@ func (c *tcpClient) writeRaw(data []byte) error {
 
 // writeRawLocked is writeRaw for a caller that holds writeMu.
 func (c *tcpClient) writeRawLocked(data []byte) error {
+	return c.writeRawLockedTimeout(data, c.writeTimeout)
+}
+
+func (c *tcpClient) writeRawLockedTimeout(data []byte, timeout time.Duration) error {
 	if logging.DebugEnabled() {
 		LogTCPRaw(c.module(), "send", c.remoteHost().String(), data)
 		c.logSendPayload(data)
@@ -2387,14 +2502,14 @@ func (c *tcpClient) writeRawLocked(data []byte) error {
 	// Bounded, because writeMu is held across the write and other goroutines take it
 	// too: without a deadline a peer that stops reading blocks its own session forever
 	// and every peer that sends it OP_CALLBACKREQUESTED along with it.
-	_ = c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
 	_, err := c.conn.Write(data)
 	if err != nil {
 		// A partial write leaves the peer mid-packet, and on an obfuscated session the
 		// RC4 keystream has already advanced past bytes it never received. Neither can
 		// be recovered, so drop the session; the read loop then releases it.
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			c.closeWithReason(fmt.Sprintf("write-timeout(%s)", c.writeTimeout))
+			c.closeWithReason(fmt.Sprintf("write-timeout(%s)", timeout))
 		} else {
 			c.closeWithReason(fmt.Sprintf("write-error: %v", err))
 		}
@@ -2701,6 +2816,17 @@ func (s *ServerRuntime) isFirewalledAt(client *tcpClient, port uint16) bool {
 	return s.probeFirewalled(client, port)
 }
 
+func isNonFallbackProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errHelloHashMismatch) {
+		return true
+	}
+	var stepErr *probeStepError
+	return errors.As(err, &stepErr) && stepErr.step == "dial"
+}
+
 func (s *ServerRuntime) probeFirewalled(client *tcpClient, port uint16) bool {
 	if client == nil {
 		return true
@@ -2709,6 +2835,11 @@ func (s *ServerRuntime) probeFirewalled(client *tcpClient, port uint16) bool {
 		ok, err := s.probeClient(client, port, true, "tcp4", client.remoteHost().String())
 		if err == nil && ok {
 			return false
+		}
+		// Skip the redundant plaintext dial-back when TCP connect itself failed
+		// (closed port / firewall drop) or when a different user hash answered.
+		if isNonFallbackProbeError(err) {
+			return true
 		}
 	}
 	ok, err := s.probeClient(client, port, false, "tcp4", client.remoteHost().String())
@@ -2757,8 +2888,12 @@ func (s *ServerRuntime) probeIPv6ReachableAt(client *tcpClient, addr []byte) boo
 	}
 	host := net.IP(addr).String()
 	if s.tcp().SupportCrypt {
-		if ok, err := s.probeClient(client, info.Port, true, "tcp6", host); err == nil && ok {
+		ok, err := s.probeClient(client, info.Port, true, "tcp6", host)
+		if err == nil && ok {
 			return true
+		}
+		if isNonFallbackProbeError(err) {
+			return false
 		}
 	}
 	ok, err := s.probeClient(client, info.Port, false, "tcp6", host)
@@ -2816,7 +2951,7 @@ func (s *ServerRuntime) dialHello(client *tcpClient, port uint16, enableCrypt bo
 
 	cli := NewClient(ClientConfig{
 		EnableCrypt:       enableCrypt,
-		Address:           s.tcp().Address,
+		Address:           s.advertisedAddress(),
 		TCPPort:           s.tcp().Port,
 		ConnectionTimeout: int(s.tcp().ConnectionTimeout / time.Millisecond),
 		Hash:              s.tcp().Hash,
@@ -2906,12 +3041,17 @@ func readHelloAnswer(cli *Client, conn net.Conn, timeout time.Duration, wantHash
 	defer readBufPool.Put(bp)
 	buf := *bp
 
+	totalRead := len(buffer)
 	for first := true; ; first = false {
 		if !first || len(buffer) == 0 {
 			_ = conn.SetReadDeadline(deadline)
 			n, err := conn.Read(buf)
 			if err != nil {
 				return HelloAnswer{}, false, err
+			}
+			totalRead += n
+			if totalRead > maxHelloAnswerBytes {
+				return HelloAnswer{}, false, fmt.Errorf("hello answer exceeded %d total bytes", maxHelloAnswerBytes)
 			}
 			data := buf[:n]
 			if cli.CryptStatus == CsEncrypting {
@@ -2992,11 +3132,21 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 	// A query that arrived over IPv6 comes from a v6-capable sender, so IPv6-only
 	// sources may ride the sentinel form. An IPv4 query gets the classic layout.
 	format := s.udpSourceFormat(remote)
+	var seen map[[16]byte]struct{}
 	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+16 <= len(b.Bytes()); n++ {
 		hash := append([]byte(nil), b.Get(16)...)
 		if len(hash) != 16 {
 			return
 		}
+		var hk [16]byte
+		copy(hk[:], hash)
+		if seen == nil {
+			seen = make(map[[16]byte]struct{}, 4)
+		}
+		if _, dup := seen[hk]; dup {
+			continue
+		}
+		seen[hk] = struct{}{}
 		if s.withheldHash(hash) {
 			continue
 		}
@@ -3012,8 +3162,14 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 	}
 }
 
+type udpHashSizeKey struct {
+	hash [16]byte
+	size uint64
+}
+
 func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, crypt *UDPCrypt, module string) {
 	format := s.udpSourceFormat(remote)
+	var seen map[udpHashSizeKey]struct{}
 	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+20 <= len(b.Bytes()); n++ {
 		hash := append([]byte(nil), b.Get(16)...)
 		if len(hash) != 16 {
@@ -3031,6 +3187,16 @@ func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn 
 			}
 			fileSize = v
 		}
+		var key udpHashSizeKey
+		copy(key.hash[:], hash)
+		key.size = fileSize
+		if seen == nil {
+			seen = make(map[udpHashSizeKey]struct{}, 4)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		if s.withheldHash(hash) {
 			continue
 		}
@@ -3050,6 +3216,7 @@ func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn 
 // format. Payload matches OP_GLOBGETSOURCES2 (repeated hash+size). Sending this
 // opcode is the opt-in, so the extended reply is safe on any arrival family.
 func (s *ServerRuntime) udpGlobGetSourcesIPv6(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, crypt *UDPCrypt, module string) {
+	var seen map[udpHashSizeKey]struct{}
 	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+20 <= len(b.Bytes()); n++ {
 		hash := append([]byte(nil), b.Get(16)...)
 		if len(hash) != 16 {
@@ -3067,6 +3234,16 @@ func (s *ServerRuntime) udpGlobGetSourcesIPv6(b *Buffer, remote *net.UDPAddr, co
 			}
 			fileSize = v
 		}
+		var key udpHashSizeKey
+		copy(key.hash[:], hash)
+		key.size = fileSize
+		if seen == nil {
+			seen = make(map[udpHashSizeKey]struct{}, 4)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		if s.withheldHash(hash) {
 			continue
 		}
@@ -3770,6 +3947,7 @@ func (c *tcpClient) probeStaleSession(hash []byte) {
 // reach it; see releaseOnce.
 func (c *tcpClient) releaseSession() {
 	c.releaseOnce.Do(func() {
+		c.keepPendingResults(nil, time.Time{})
 		c.server.natCallback.dropSession(c)
 		c.server.sessionTokens.drop(c)
 		if c.handedOff.Load() {
@@ -3897,12 +4075,6 @@ func (s *ServerRuntime) udpSecret() []byte {
 	return LegacyUDPSecret(s.udp().UDPServerKey)
 }
 
-// pendingSearch is the tail of a search kept for OP_QUERY_MORE_RESULT, and when it lapses.
-type pendingSearch struct {
-	rows    []storage.File
-	expires time.Time
-}
-
 // setDefaults fills the zero values that mean "use the default".
 func (t *TCPRuntimeConfig) setDefaults() {
 	if t.ServerStatusInterval <= 0 {
@@ -3920,29 +4092,51 @@ func (t *TCPRuntimeConfig) setDefaults() {
 }
 
 // keepPendingResults keeps rows for OP_QUERY_MORE_RESULT until expires, capped at
-// MoreResultsMax and copied so they do not pin the array of the whole result.
+// MoreResultsMax and stored as compressed pointer-free bytes to cut RAM and GC cost.
 func (c *tcpClient) keepPendingResults(rows []storage.File, expires time.Time) {
 	rows = rows[:min(len(rows), max(c.server.tcp().MoreResultsMax, 0))]
-	if len(rows) == 0 {
-		c.pendingResults.Store(nil)
-		return
+	next := newPendingSearch(rows, expires)
+	prev := c.pendingResults.Swap(next)
+	delta := next.bytes() - prev.bytes()
+	if delta != 0 && c.server != nil {
+		c.server.pendingBytes.Add(delta)
 	}
-	c.pendingResults.Store(&pendingSearch{rows: slices.Clone(rows), expires: expires})
+}
+
+func (c *tcpClient) clearPendingIf(ps *pendingSearch) bool {
+	if ps == nil {
+		return false
+	}
+	if !c.pendingResults.CompareAndSwap(ps, nil) {
+		return false
+	}
+	if c.server != nil {
+		c.server.pendingBytes.Add(-ps.bytes())
+	}
+	return true
 }
 
 // pendingRows returns the rows kept for OP_QUERY_MORE_RESULT, nil with none.
 func (c *tcpClient) pendingRows() []storage.File {
 	if p := c.pendingResults.Load(); p != nil {
-		return p.rows
+		return p.rows()
 	}
 	return nil
+}
+
+// pendingCount reports how many pending rows are kept without decompressing.
+func (c *tcpClient) pendingCount() int {
+	if p := c.pendingResults.Load(); p != nil {
+		return p.count
+	}
+	return 0
 }
 
 // dropExpiredResults drops the kept rows once their deadline has passed. Called by the
 // status loop (statusloop.go), so an idle session frees them too, and by the More handler.
 func (c *tcpClient) dropExpiredResults(now time.Time) {
 	if p := c.pendingResults.Load(); p != nil && !now.Before(p.expires) {
-		c.pendingResults.CompareAndSwap(p, nil)
+		c.clearPendingIf(p)
 	}
 }
 
@@ -3962,7 +4156,8 @@ var readBufPool = sync.Pool{New: func() any {
 var errReadZero = errors.New("read-zero")
 
 // armReadDeadline sets the read deadline for the next wait and reports whether the
-// session is still before login.
+// session is still before login. Clears a previously armed loginDeadline once
+// logged in when DisconnectTimeout == 0.
 //
 //go:noinline
 func (c *tcpClient) armReadDeadline(loginDeadline time.Time) bool {
@@ -3976,6 +4171,10 @@ func (c *tcpClient) armReadDeadline(loginDeadline time.Time) bool {
 	}
 	if !deadline.IsZero() {
 		_ = c.conn.SetReadDeadline(deadline)
+		c.deadlineArmed = true
+	} else if c.deadlineArmed {
+		_ = c.conn.SetReadDeadline(time.Time{})
+		c.deadlineArmed = false
 	}
 	return preLogin
 }

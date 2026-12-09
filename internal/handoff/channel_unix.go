@@ -107,16 +107,17 @@ func (c *Channel) SetDeadline(t time.Time) {
 	_ = c.fds.SetDeadline(t)
 }
 
-// Send writes one frame.
+// Send writes one frame using scatter-gather I/O (writev) so large payloads
+// are not copied into a fresh header+body buffer.
 func (c *Channel) Send(kind Kind, payload []byte) error {
 	if len(payload) > maxFrame {
 		return fmt.Errorf("handoff %s frame of %d bytes exceeds %d", kind, len(payload), maxFrame)
 	}
-	frame := make([]byte, 5+len(payload))
-	frame[0] = byte(kind)
-	binary.BigEndian.PutUint32(frame[1:5], uint32(len(payload)))
-	copy(frame[5:], payload)
-	if _, err := c.ctrl.Write(frame); err != nil {
+	var hdr [5]byte
+	hdr[0] = byte(kind)
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)))
+	bufs := net.Buffers{hdr[:], payload}
+	if _, err := bufs.WriteTo(c.ctrl); err != nil {
 		return fmt.Errorf("handoff send %s: %w", kind, err)
 	}
 	return nil

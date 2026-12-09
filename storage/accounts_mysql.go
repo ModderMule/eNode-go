@@ -91,9 +91,15 @@ func (m *MySQLEngine) UpdateAccount(ctx context.Context, a *Account) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		// RowsAffected is 0 both for a missing row and, without CLIENT_FOUND_ROWS, for
-		// an unchanged one — but updated_at always changes, so 0 means missing.
-		return ErrAccountNotFound
+		// Without CLIENT_FOUND_ROWS, RowsAffected is 0 both for a missing row and
+		// for an identical update within the same microsecond; confirm absence.
+		var exists int
+		if err := m.queryRowContext(ctx, `SELECT 1 FROM accounts WHERE id=?`, a.ID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrAccountNotFound
+			}
+			return err
+		}
 	}
 	a.UpdatedAt = now
 	return nil
@@ -242,7 +248,13 @@ func (m *MySQLEngine) UpdatePayment(ctx context.Context, p *Payment) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrPaymentNotFound
+		var exists int
+		if err := m.queryRowContext(ctx, `SELECT 1 FROM payments WHERE id=?`, p.ID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrPaymentNotFound
+			}
+			return err
+		}
 	}
 	p.UpdatedAt = now
 	return nil

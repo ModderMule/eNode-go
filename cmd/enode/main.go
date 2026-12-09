@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -315,7 +316,7 @@ func run(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("meta api: %w", err)
 	}
-	registerMemoryCaches(memGuard, metaSearcher, metaAPI)
+	registerMemoryCaches(memGuard, metaSearcher, metaAPI, serverSearch)
 
 	// The ed3k index node, built before the runtime for the same reason: both
 	// OP_SERVERIDENT and the description reply advertise its link. Its socket is
@@ -325,6 +326,7 @@ func run(ctx context.Context, configPath string) error {
 	if err != nil {
 		return fmt.Errorf("ed3k: %w", err)
 	}
+	defer ed3kNode.closeUnstarted()
 
 	serverHash := ed2k.MD5([]byte(fmt.Sprintf("%s%d", serverIdentitySeed(advertisedIP, cfg.Address), cfg.TCP.Port)))
 
@@ -353,12 +355,15 @@ func run(ctx context.Context, configPath string) error {
 	// Attached only when there is one: a nil *Filter stored in the interface would
 	// not compare equal to nil.
 	if contentFilter != nil {
+		defer contentFilter.FlushBans()
 		runtime.SetContentFilter(contentFilter)
 	}
+	memGuard.Register("ed2kPendingResults", func() memguard.Shedder { return runtime.PendingResultsCache() })
 	// Spam detection observes offers; it needs no other filter.
 	var spamDetector *spamfilter.Detector
 	if cfg.Filter.Spam.Enabled {
 		spamDetector = spamfilter.New()
+		defer spamDetector.Close()
 		// A whitelisted file is one the operator has looked at: it is not listed again.
 		spamDetector.SetExempt(contentFilter.Whitelisted)
 		spamDetector.SetScoring(cfg.Filter.Spam.EnableScore)
@@ -411,6 +416,10 @@ func run(ctx context.Context, configPath string) error {
 	if accessFilter != nil {
 		defer accessFilter.Close()
 		runtime.SetAccessFilter(accessFilter)
+		ed3kNode.setAccessFilter(func(addr netip.Addr) bool {
+			blocked, _ := accessFilter.Blocked(net.IP(addr.AsSlice()))
+			return blocked
+		})
 	} else {
 		logging.Infof("access filters: disabled")
 	}
@@ -455,27 +464,10 @@ func run(ctx context.Context, configPath string) error {
 	startTime := time.Now()
 	if metaAPI != nil {
 		metaAPI.setStatus(runtime, startTime)
-		stopMetaAPI, err := metaAPI.start(ctx)
-		if err != nil {
-			return fmt.Errorf("meta api: %w", err)
-		}
-		defer stopMetaAPI()
 	}
-
-	stopEd3k, err := ed3kNode.start(ctx)
-	if err != nil {
-		return fmt.Errorf("ed3k: %w", err)
-	}
-	defer stopEd3k()
-
 	if serverSearch != nil {
 		warnServerSearch(cfg)
 		serverSearch.attach(runtime, accessFilter)
-		stopServerSearch, err := serverSearch.start(ctx)
-		if err != nil {
-			return fmt.Errorf("server search: %w", err)
-		}
-		defer stopServerSearch()
 	}
 
 	// Local admin status dashboard. Default on and bound to loopback; a bind
@@ -557,17 +549,59 @@ func run(ctx context.Context, configPath string) error {
 			memGuard:   memGuard,
 		}
 		adminSrv.SetViews(views)
-		if err := adminSrv.Start(); err != nil {
-			return fmt.Errorf("admin dashboard failed to bind %s:%d: %w", cfg.Admin.BindIP, cfg.Admin.Port, err)
-		}
-		defer adminSrv.Close()
-		logging.Infof("admin dashboard: http://%s:%d/", adminDisplayHost(cfg.Admin.BindIP), cfg.Admin.Port)
-		if !adminBindIsLoopback(cfg.Admin.BindIP) && cfg.Admin.Username == "" {
-			logging.Warnf("admin dashboard bound to %s without admin.username/password: off-box clients see the status page only", cfg.Admin.BindIP)
-		}
 	} else {
 		logging.Infof("admin dashboard: disabled")
 	}
+
+	var auxStops []func()
+	defer func() {
+		for i := len(auxStops) - 1; i >= 0; i-- {
+			auxStops[i]()
+		}
+	}()
+	startAuxiliary := func() error {
+		if metaAPI != nil {
+			stopMetaAPI, err := metaAPI.start(ctx)
+			if err != nil {
+				return fmt.Errorf("meta api: %w", err)
+			}
+			auxStops = append(auxStops, stopMetaAPI)
+		}
+		stopEd3k, err := ed3kNode.start(ctx)
+		if err != nil {
+			return fmt.Errorf("ed3k: %w", err)
+		}
+		auxStops = append(auxStops, stopEd3k)
+		if serverSearch != nil {
+			stopServerSearch, err := serverSearch.start(ctx)
+			if err != nil {
+				return fmt.Errorf("server search: %w", err)
+			}
+			auxStops = append(auxStops, stopServerSearch)
+		}
+		if adminSrv != nil {
+			if err := adminSrv.Start(); err != nil {
+				return fmt.Errorf("admin dashboard failed to bind %s:%d: %w", cfg.Admin.BindIP, cfg.Admin.Port, err)
+			}
+			auxStops = append(auxStops, func() { _ = adminSrv.Close() })
+			logging.Infof("admin dashboard: http://%s:%d/", adminDisplayHost(cfg.Admin.BindIP), cfg.Admin.Port)
+			if !adminBindIsLoopback(cfg.Admin.BindIP) && cfg.Admin.Username == "" {
+				logging.Warnf("admin dashboard bound to %s without admin.username/password: off-box clients see the status page only", cfg.Admin.BindIP)
+			}
+		}
+		return nil
+	}
+	if !inherited {
+		if err := startAuxiliary(); err != nil {
+			return err
+		}
+	}
+
+	// Share one active connection counter and live MaxConnections lookup across
+	// both plain and obfuscated TCP listeners so MaxConnections is enforced globally
+	// and tracks config reloads.
+	tcpCfg.ActiveConns = runtime.ActiveTCPConns()
+	tcpCfg.MaxConnectionsFunc = func() int { return int(runtime.UDPConfig().MaxConnections) }
 
 	// Obfuscation is enabled on the *plaintext* listener too, which is what eserver does:
 	// its portTCPOBF defaults to the value of `port`, so obfuscated TCP shares the
@@ -730,6 +764,7 @@ func run(ctx context.Context, configPath string) error {
 		views.setConfig(reload.effective)
 	}
 
+	var handoffMu sync.Mutex
 	deps := handoffDeps{
 		runtime:    runtime,
 		engine:     engine,
@@ -737,6 +772,8 @@ func run(ctx context.Context, configPath string) error {
 		udpGate:    udpGate,
 		cancel:     cancel,
 		handedOff:  &handedOff,
+		handoffMu:  &handoffMu,
+		startAux:   startAuxiliary,
 		pidFile:    cfg.PIDFilePath(),
 		configPath: configPath,
 		boot:       bootFileCfg,
@@ -766,6 +803,10 @@ func run(ctx context.Context, configPath string) error {
 	}()
 
 	<-ctx.Done()
+	// Serialize shutdown against an in-flight SIGUSR2 handover so SIGTERM waits
+	// for the handover to commit or abort before defers close listeners/storage.
+	handoffMu.Lock()
+	handoffMu.Unlock()
 	if handedOff.Load() {
 		logging.Infof("handed over to the new process, stopping")
 		return nil
@@ -987,6 +1028,7 @@ func startBackgroundProcess(args []string) (int, error) {
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
+	setDaemonSysProcAttr(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return 0, err

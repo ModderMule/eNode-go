@@ -105,6 +105,18 @@ func NewUpdater(cfg UpdateConfig, onInstalled func()) *Updater {
 				TLSHandshakeTimeout:   15 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
 			},
+			// Refuse cross-host or scheme-downgrade redirects so X-Server-Key is
+			// never forwarded to a third-party host.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("too many redirects")
+				}
+				orig := via[0].URL
+				if !strings.EqualFold(req.URL.Host, orig.Host) || req.URL.Scheme != orig.Scheme {
+					return errors.New("refusing cross-host or cross-scheme redirect")
+				}
+				return nil
+			},
 		}
 	}
 	return &Updater{cfg: cfg, client: client, onInstalled: onInstalled}
@@ -211,7 +223,7 @@ func (u *Updater) update(ctx context.Context, target UpdateTarget) UpdateResult 
 		res.Err = err
 		return res
 	}
-	if !ed25519.Verify(u.cfg.PublicKey, body, sig) {
+	if !verifyListSignature(u.cfg.PublicKey, target.Name, body, sig) {
 		res.Err = errors.New("signature does not verify; nothing was written")
 		return res
 	}
@@ -291,6 +303,30 @@ func (u *Updater) firstDelay() time.Duration {
 		delay = min(delay, max(0, u.cfg.Interval-time.Since(info.ModTime())))
 	}
 	return delay
+}
+
+// SignList signs body bound to listName with domain separation so a signed list
+// of one type (e.g. whitelist) cannot be replayed as another (e.g. banlist).
+func SignList(priv ed25519.PrivateKey, listName string, body []byte) []byte {
+	return ed25519.Sign(priv, listSignPayload(listName, body))
+}
+
+func listSignPayload(listName string, body []byte) []byte {
+	const prefix = "enode-filter-v1\x00"
+	buf := make([]byte, 0, len(prefix)+len(listName)+1+len(body))
+	buf = append(buf, prefix...)
+	buf = append(buf, listName...)
+	buf = append(buf, 0)
+	buf = append(buf, body...)
+	return buf
+}
+
+func verifyListSignature(pub ed25519.PublicKey, listName string, body, sig []byte) bool {
+	if ed25519.Verify(pub, listSignPayload(listName, body), sig) {
+		return true
+	}
+	// Legacy ed2k-server update services sign raw list bytes directly.
+	return ed25519.Verify(pub, body, sig)
 }
 
 // parseSignature accepts the raw 64 bytes `openssl pkeyutl -sign -rawin` writes, or the

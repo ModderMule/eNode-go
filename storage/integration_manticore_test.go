@@ -290,7 +290,7 @@ func TestManticoreReadyNeedsFinishedPass(t *testing.T) {
 	if m.ready.Load() {
 		t.Fatal("an empty table is ready")
 	}
-	doc := sourceDoc(IndexedSource{File: File{Hash: fileHash(1), Size: 1, Name: "partial.avi"},
+	doc := m.sourceDoc(IndexedSource{File: File{Hash: fileHash(1), Size: 1, Name: "partial.avi"},
 		ClientHash: userHash(1), TimeOffer: time.Unix(1000, 0)})
 	if err := m.replace([]manticoreDoc{doc}, 1); err != nil {
 		t.Fatal(err)
@@ -370,7 +370,7 @@ func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn st
 	})
 
 	// An orphan the database never had goes on the next pass.
-	orphan := sourceDoc(IndexedSource{File: File{Hash: fileHash(999), Size: 1, Name: "orphan.avi"},
+	orphan := m.sourceDoc(IndexedSource{File: File{Hash: fileHash(999), Size: 1, Name: "orphan.avi"},
 		ClientHash: userHash(9), TimeOffer: time.Unix(1000, 0)})
 	if err := m.replace([]manticoreDoc{orphan}, 0); err != nil {
 		t.Fatal(err)

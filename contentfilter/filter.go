@@ -215,6 +215,9 @@ func New(ctx context.Context, cfg Config) (*Filter, error) {
 	}
 	if cfg.ReloadMinutes > 0 {
 		go f.reloadLoop(ctx, time.Duration(cfg.ReloadMinutes)*time.Minute)
+	} else {
+		// Still sweep expired bans periodically even when list reloading is off.
+		go f.banSweepLoop(ctx, 5*time.Minute)
 	}
 	return f, nil
 }
@@ -381,7 +384,8 @@ func (f *Filter) KeywordBanThreshold() int {
 }
 
 // Ban refuses a publisher at login, by user hash and by address, for BanMinutes. reason
-// is what the admin surface shows for it.
+// is what the admin surface shows for it. Persists asynchronously so OP_OFFERFILES
+// never stalls on disk fsync.
 func (f *Filter) Ban(userHash []byte, ip net.IP, reason string) {
 	if f == nil {
 		return
@@ -390,8 +394,16 @@ func (f *Filter) Ban(userHash []byte, ip net.IP, reason string) {
 	if minutes <= 0 {
 		return
 	}
-	f.bans.add(userHash, ip, time.Duration(minutes)*time.Minute, reason)
+	f.bans.addAsync(userHash, ip, time.Duration(minutes)*time.Minute, reason)
 	f.banCount.Store(int64(f.bans.sweep()))
+}
+
+// FlushBans waits for any pending asynchronous ban-file write to finish.
+func (f *Filter) FlushBans() {
+	if f == nil {
+		return
+	}
+	f.bans.flush()
 }
 
 // BanFor refuses a publisher at login for d, whatever BanMinutes says. It is the
@@ -479,11 +491,34 @@ func (f *Filter) Reload() error {
 		if slot.path == "" {
 			continue
 		}
+		if slot.optional {
+			// Serialize local list reloads against AddLocal appends.
+			f.appendMu.Lock()
+			err := f.loadSlot(slot, true)
+			f.appendMu.Unlock()
+			if err != nil && first == nil {
+				first = err
+			}
+			continue
+		}
 		if err := f.loadSlot(slot, true); err != nil && first == nil {
 			first = err
 		}
 	}
 	return first
+}
+
+func (f *Filter) banSweepLoop(ctx context.Context, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			f.banCount.Store(int64(f.bans.sweep()))
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // Stats reports list sizes and counters for the admin surface.
@@ -574,7 +609,15 @@ func (f *Filter) reloadLoop(ctx context.Context, every time.Duration) {
 				if slot.path == "" {
 					continue
 				}
-				if err := f.loadSlot(slot, false); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				var err error
+				if slot.optional {
+					f.appendMu.Lock()
+					err = f.loadSlot(slot, false)
+					f.appendMu.Unlock()
+				} else {
+					err = f.loadSlot(slot, false)
+				}
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					logging.Errorf("content filter: reload failed, keeping the previous list: %v", err)
 				}
 			}

@@ -39,7 +39,10 @@ const (
 
 // minShedInterval keeps two sheds apart, so a heap that stays high cannot drain the
 // caches on every cycle of a GC running back to back.
-const minShedInterval = time.Second
+const (
+	minShedInterval      = time.Second
+	zeroShedWarnInterval = time.Minute
+)
 
 // Shedder is a cache that can give memory back.
 type Shedder interface {
@@ -87,6 +90,7 @@ type Guard struct {
 	setLimit    func(int64) int64
 	setGC       func(int) int
 	now         func() time.Time
+	warnf       func(string, ...any)
 
 	kick    chan struct{}
 	stopped atomic.Bool
@@ -101,6 +105,7 @@ type Guard struct {
 	sheds         uint64
 	lastShed      time.Time
 	lastShedBytes int64
+	lastZeroWarn  time.Time
 }
 
 type namedCache struct {
@@ -128,6 +133,7 @@ func New(cfg config.MemoryConfig) *Guard {
 		liveHeap:    readLiveHeap,
 		setLimit:    debug.SetMemoryLimit,
 		now:         time.Now,
+		warnf:       logging.Warnf,
 		kick:        make(chan struct{}, 1),
 		cfg:         cfg,
 	}
@@ -195,9 +201,15 @@ func (g *Guard) Check() {
 	g.mu.Lock()
 	g.sheds++
 	g.lastShedBytes = total
+	shouldWarn := total > 0 || g.lastZeroWarn.IsZero() || now.Sub(g.lastZeroWarn) >= zeroShedWarnInterval
+	if shouldWarn && total == 0 {
+		g.lastZeroWarn = now
+	}
 	g.mu.Unlock()
-	logging.Warnf("memory pressure: live heap %s of %s limit (shedAt %d%%), caches shed %s (%s)",
-		mib(live), mib(limit), shedAt, mib(total), strings.Join(parts, ", "))
+	if shouldWarn {
+		g.warnf("memory pressure: live heap %s of %s limit (shedAt %d%%), caches shed %s (%s)",
+			mib(live), mib(limit), shedAt, mib(total), strings.Join(parts, ", "))
+	}
 }
 
 // Stats reports the guard's state.

@@ -22,12 +22,14 @@ const (
 
 var currentLevel int32 = int32(LevelInfo)
 var atomicLevel = zap.NewAtomicLevelAt(zapcore.InfoLevel)
-var logger = newLogger()
-var sugar = logger.Sugar()
-var tableLogger = newTableLogger()
-var tableSugar = tableLogger.Sugar()
+var sugarPtr atomic.Pointer[zap.SugaredLogger]
+var tableSugarPtr atomic.Pointer[zap.SugaredLogger]
 var outputMu sync.Mutex
 var logWriter ReopenWriter
+
+func init() {
+	rebuildLoggers()
+}
 
 func ParseLevel(value string) (Level, error) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
@@ -76,18 +78,24 @@ func SetOutput(path string, opts RotateOptions) error {
 		if err != nil {
 			return err
 		}
-		// Opened now rather than on the first line, so a bad path fails here.
-		if _, err := w.Write(nil); err != nil {
+		// Verify the path can be opened now without writing/truncating existing logs.
+		if p, ok := w.(interface{ probeOpen() error }); ok {
+			if err := p.probeOpen(); err != nil {
+				return err
+			}
+		} else if _, err := w.Write(nil); err != nil {
 			return err
 		}
 		next = w
 	}
-	if logWriter != nil {
-		_ = logWriter.Close()
-	}
+	old := logWriter
 	logWriter = next
-
+	// Publish the new loggers BEFORE closing old, so concurrent log calls never
+	// hit old after Close() and reopen a leaked file descriptor.
 	rebuildLoggers()
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
 }
 
@@ -116,38 +124,38 @@ func DebugEnabled() bool {
 
 func Debugf(format string, args ...any) {
 	if enabled(LevelDebug) {
-		sugar.Debugf(format, args...)
+		sugarPtr.Load().Debugf(format, args...)
 	}
 }
 
 func DebugTablef(format string, args ...any) {
 	if enabled(LevelDebug) {
-		tableSugar.Debugf(format, args...)
+		tableSugarPtr.Load().Debugf(format, args...)
 	}
 }
 
 func Infof(format string, args ...any) {
 	if enabled(LevelInfo) {
-		sugar.Infof(format, args...)
+		sugarPtr.Load().Infof(format, args...)
 	}
 }
 
 func Warnf(format string, args ...any) {
 	if enabled(LevelWarn) {
-		sugar.Warnf(format, args...)
+		sugarPtr.Load().Warnf(format, args...)
 		recent.add(LevelWarn, format, args)
 	}
 }
 
 func Errorf(format string, args ...any) {
 	if enabled(LevelError) {
-		sugar.Errorf(format, args...)
+		sugarPtr.Load().Errorf(format, args...)
 		recent.add(LevelError, format, args)
 	}
 }
 
 func Fatalf(format string, args ...any) {
-	sugar.Fatalf(format, args...)
+	sugarPtr.Load().Fatalf(format, args...)
 }
 
 func newLogger() *zap.Logger {
@@ -188,10 +196,9 @@ func currentSyncer() zapcore.WriteSyncer {
 }
 
 func rebuildLoggers() {
-	logger = newLoggerWithSyncer(currentSyncer())
-	sugar = logger.Sugar()
-	tableLogger = newTableLoggerWithSyncer(currentSyncer())
-	tableSugar = tableLogger.Sugar()
+	ws := currentSyncer()
+	sugarPtr.Store(newLoggerWithSyncer(ws).Sugar())
+	tableSugarPtr.Store(newTableLoggerWithSyncer(ws).Sugar())
 }
 
 func toZapLevel(level Level) zapcore.Level {

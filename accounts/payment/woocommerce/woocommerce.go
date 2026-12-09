@@ -72,7 +72,8 @@ type Provider struct {
 
 	// restRoute is set when the shop has no pretty permalinks, so /wp-json/ 404s
 	// and the API is reached as ?rest_route=/wc/v3/... instead. Detected on the
-	// first call that gets an answer from the shop.
+	// first call that gets a definitive answer from the shop.
+	detectMu  sync.Mutex
 	mu        sync.Mutex
 	detected  bool
 	restRoute bool
@@ -179,10 +180,13 @@ func (p *Provider) Fetch(ctx context.Context, pay storage.Payment) (payment.Fetc
 	if err := p.call(ctx, http.MethodGet, "/orders/"+url.PathEscape(pay.ExternalID), nil, nil, &o); err != nil {
 		return payment.FetchResult{}, err
 	}
-	// The order must be the one opened for this payment: an operator editing ids, or
-	// a restored shop database, must not credit someone else's order.
-	if id := o.meta(metaPaymentID); id != "" && id != strconv.FormatUint(pay.ID, 10) {
-		return payment.FetchResult{}, fmt.Errorf("order %s belongs to payment %s, not %d", pay.ExternalID, id, pay.ID)
+	// The order must be the one opened for this payment: require _enode_payment_id
+	// to be present and match pay.ID, and verify OrderKey when recorded at checkout.
+	if id := o.meta(metaPaymentID); id != strconv.FormatUint(pay.ID, 10) {
+		return payment.FetchResult{}, fmt.Errorf("order %s payment id %q does not match %d", pay.ExternalID, id, pay.ID)
+	}
+	if pay.ExternalKey != "" && o.OrderKey != pay.ExternalKey {
+		return payment.FetchResult{}, fmt.Errorf("order %s key mismatch for payment %d", pay.ExternalID, pay.ID)
 	}
 	return payment.FetchResult{Status: MapStatus(o.Status), Amount: o.Total, Currency: o.Currency}, nil
 }
@@ -349,8 +353,8 @@ func (p *Provider) endpoint(path string) (string, url.Values) {
 }
 
 // detectRestRoute switches to ?rest_route= when /wp-json/ is not routed. It
-// settles on the first answer from the shop; a transport error leaves it for the
-// next call to try again.
+// serializes detection and settles only on a definitive response (2xx or 404);
+// transport errors and transient 5xx/429 responses leave it for the next call.
 func (p *Provider) detectRestRoute(ctx context.Context) {
 	p.mu.Lock()
 	done := p.detected
@@ -358,11 +362,26 @@ func (p *Provider) detectRestRoute(ctx context.Context) {
 	if done {
 		return
 	}
+	p.detectMu.Lock()
+	defer p.detectMu.Unlock()
+	p.mu.Lock()
+	done = p.detected
+	p.mu.Unlock()
+	if done {
+		return
+	}
 	var orders []order
 	err := p.do(ctx, http.MethodGet, "/orders", url.Values{"per_page": {"1"}}, nil, &orders)
 	var se *StatusError
-	if err != nil && !errors.As(err, &se) {
-		return
+	if err != nil {
+		if !errors.As(err, &se) {
+			return
+		}
+		// Only a 404 (unrouted /wp-json/) or 401/403 (routed WP REST API) is a
+		// definitive routing verdict; 5xx/429 are transient and must not latch.
+		if se.Status >= 500 || se.Status == http.StatusTooManyRequests {
+			return
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()

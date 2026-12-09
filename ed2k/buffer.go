@@ -253,10 +253,13 @@ func (b *Buffer) GetString(length ...int) (string, error) {
 }
 
 func (b *Buffer) PutString(s string) error {
-	if err := b.PutUInt16LE(uint16(len([]byte(s)))); err != nil {
+	src := []byte(s)
+	if len(src) > math.MaxUint16 {
+		src = src[:math.MaxUint16]
+	}
+	if err := b.PutUInt16LE(uint16(len(src))); err != nil {
 		return err
 	}
-	src := []byte(s)
 	if err := b.require(len(src)); err != nil {
 		return err
 	}
@@ -452,7 +455,7 @@ func (b *Buffer) GetTagValue(typ uint8) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if b.Remaining() < int(n) {
+		if uint64(n) > uint64(b.Remaining()) {
 			return nil, ErrOutOfBounds
 		}
 		return append([]byte(nil), b.Get(int(n))...), nil
@@ -588,7 +591,7 @@ func (b *Buffer) GetTag() (NamedTag, error) {
 		}
 		code = c
 		tagType &= 0x7f
-		if tagType >= 0x10 {
+		if tagType >= 0x10 && tagType <= 0x20 {
 			strLen := int(tagType - 0x10)
 			tagType = TypeString
 			s, err := b.GetString(strLen)
@@ -709,15 +712,26 @@ func (r *FileRecord) SetTag(name string, value any) bool {
 	case "size":
 		r.sizeLo, _ = value.(uint64)
 		r.SizeLo = uint32(r.sizeLo)
-		r.Size = r.sizeLo + r.sizeHi*0x100000000
+		r.Size = combineFileSize(r.sizeLo, r.sizeHi)
 	case "sizehi":
 		r.sizeHi, _ = value.(uint64)
 		r.SizeHi = uint32(r.sizeHi)
-		r.Size = r.sizeLo + r.sizeHi*0x100000000
+		r.Size = combineFileSize(r.sizeLo, r.sizeHi)
 	default:
 		return false
 	}
 	return true
+}
+
+func combineFileSize(lo, hi uint64) uint64 {
+	if hi > math.MaxUint64>>32 {
+		return math.MaxUint64
+	}
+	high := hi << 32
+	if lo > math.MaxUint64-high {
+		return math.MaxUint64
+	}
+	return high + lo
 }
 
 // checkWireCount rejects an element count that could not possibly be backed by

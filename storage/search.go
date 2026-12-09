@@ -673,7 +673,9 @@ func searchAnchor(expr *SearchExpr, minTok int) (anchored, scan, prune bool) {
 			return false, false, false
 		}
 		if _, ok := mediaStringField(expr.TagType); ok {
-			return false, false, false
+			// Media string tags (artist/album/title) emit leading-wildcard LIKE/regex
+			// scans on MySQL/MongoDB and must be anchored by an indexed sibling.
+			return false, true, false
 		}
 		return false, false, true
 	case SearchUInt32, SearchUInt64:
@@ -709,7 +711,10 @@ func searchAnchor(expr *SearchExpr, minTok int) (anchored, scan, prune bool) {
 			return la, ls, false
 		}
 		if expr.Kind == SearchOr {
-			return la && ra, ls || rs, false
+			// Mixing an anchored text/hash branch with an unanchored branch (e.g.
+			// SearchText("spider") OR type="Video") defeats full-text hoisting in
+			// MongoDB and turns the OR into a collection/table scan.
+			return la && ra, ls || rs || (la != ra), false
 		}
 		anchored = la || ra
 		return anchored, !anchored && (ls || rs), false

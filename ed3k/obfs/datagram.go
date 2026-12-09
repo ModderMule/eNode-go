@@ -69,18 +69,34 @@ func NetID(name string) []byte {
 
 // Key returns H("ed3k v1 obfs", net_id ‖ obf_id ‖ dir ‖ salt).
 func (k Keys) Key(salt []byte) []byte {
-	in := make([]byte, 0, len(k.prefix)+8)
-	in = append(in, k.prefix...)
-	in = append(in, salt...)
-	return ident.H("ed3k v1 obfs", 32, in)
+	var out [32]byte
+	k.deriveKey(salt, &out)
+	return out[:]
+}
+
+func (k Keys) deriveKey(salt []byte, out *[32]byte) {
+	var stack [64]byte
+	var in []byte
+	if len(k.prefix)+len(salt) <= len(stack) {
+		n := copy(stack[:], k.prefix)
+		n += copy(stack[n:], salt)
+		in = stack[:n]
+	} else {
+		in = make([]byte, 0, len(k.prefix)+len(salt))
+		in = append(in, k.prefix...)
+		in = append(in, salt...)
+	}
+	blake3.DeriveKey(out[:], "ed3k v1 obfs", in)
 }
 
 // Seal builds one datagram: salt, then the masked header, padding and body.
 // salt and pad are drawn at random when nil. For KindData only the header, the
 // padding and the first 64 bytes of the body are masked.
 func (k Keys) Seal(dst []byte, kind byte, salt, pad, body []byte) []byte {
+	var saltBuf [8]byte
 	if salt == nil {
-		salt = NewSalt()
+		fillSalt(&saltBuf)
+		salt = saltBuf[:]
 	}
 	start := len(dst)
 	dst = append(dst, salt...)
@@ -92,7 +108,9 @@ func (k Keys) Seal(dst []byte, kind byte, salt, pad, body []byte) []byte {
 	if kind == KindData {
 		n = min(n, 5+len(pad)+maskedData)
 	}
-	xorStream(dst[start+8:start+8+n], k.Key(salt))
+	var key [32]byte
+	k.deriveKey(salt, &key)
+	xorStream(dst[start+8:start+8+n], key[:])
 	return dst
 }
 
@@ -102,8 +120,9 @@ func (k Keys) Open(d []byte) (kind byte, body []byte, err error) {
 	if len(d) < 8+5 {
 		return 0, nil, ErrShort
 	}
-	key := k.Key(d[:8])
-	x := blake3.New(32, key).XOF()
+	var key [32]byte
+	k.deriveKey(d[:8], &key)
+	x := blake3.New(32, key[:]).XOF()
 	var head [5]byte
 	x.Read(head[:])
 	for i := range 4 {
@@ -122,7 +141,13 @@ func (k Keys) Open(d []byte) (kind byte, body []byte, err error) {
 		n = min(n, padLen+maskedData)
 	}
 	rest := d[13 : 13+n]
-	stream := make([]byte, len(rest))
+	var stack [128]byte
+	var stream []byte
+	if len(rest) <= len(stack) {
+		stream = stack[:len(rest)]
+	} else {
+		stream = make([]byte, len(rest))
+	}
 	x.Read(stream)
 	for i := range rest {
 		rest[i] ^= stream[i]
@@ -152,19 +177,30 @@ func (k Keys) Open(d []byte) (kind byte, body []byte, err error) {
 // NewSalt draws 8 random bytes whose first byte is none of the plaintext eD2K
 // UDP headers (Protocol.md §4.3).
 func NewSalt() []byte {
-	s := make([]byte, 8)
+	var s [8]byte
+	fillSalt(&s)
+	return s[:]
+}
+
+func fillSalt(s *[8]byte) {
 	for {
-		rand.Read(s)
+		rand.Read(s[:])
 		switch s[0] {
 		case 0xe3, 0xe4, 0xe5, 0xc5, 0xd4, 0xa3, 0xb2:
 			continue
 		}
-		return s
+		return
 	}
 }
 
 func xorStream(b, key []byte) {
-	stream := make([]byte, len(b))
+	var stack [136]byte
+	var stream []byte
+	if len(b) <= len(stack) {
+		stream = stack[:len(b)]
+	} else {
+		stream = make([]byte, len(b))
+	}
 	blake3.New(32, key).XOF().Read(stream)
 	for i := range b {
 		b[i] ^= stream[i]

@@ -203,6 +203,16 @@ func (s *Searcher) CatalogCache() *Cache[Chunk] {
 	return s.catalog
 }
 
+// Feed returns the in-memory feed for network, or nil when not enabled.
+func (s *Searcher) Feed(network string) *Feed {
+	for _, src := range s.sources() {
+		if src.network == network {
+			return src.feed
+		}
+	}
+	return nil
+}
+
 // RecordClientFetch counts one metafile of network served to client, an account or
 // an IP. A network not enabled is ignored.
 func (s *Searcher) RecordClientFetch(network, client string) {
@@ -246,7 +256,7 @@ type sourceCounters struct {
 
 	clientFetches atomic.Uint64
 	fetchersMu    sync.Mutex
-	fetchers      map[string]struct{}
+	fetchers      hllSketch
 }
 
 // daemonInfo is the poller's view of one daemon. info survives a failed poll so the
@@ -415,29 +425,21 @@ func (src *source) stats() NetworkStats {
 	return st
 }
 
-// maxFetchers bounds the distinct clients one network remembers for ClientFetchers.
-const maxFetchers = 100_000
-
-// recordFetch counts one client fetch and remembers client while there is room.
+// recordFetch counts one client fetch and adds client to the fixed-size HLL sketch.
 func (c *sourceCounters) recordFetch(client string) {
 	c.clientFetches.Add(1)
 	if client == "" {
 		return
 	}
 	c.fetchersMu.Lock()
-	defer c.fetchersMu.Unlock()
-	if c.fetchers == nil {
-		c.fetchers = map[string]struct{}{}
-	}
-	if len(c.fetchers) < maxFetchers {
-		c.fetchers[client] = struct{}{}
-	}
+	c.fetchers.add(client)
+	c.fetchersMu.Unlock()
 }
 
-// fetcherCount is the number of distinct clients that fetched a metafile, and
-// whether the set is full so the count is a lower bound.
+// fetcherCount estimates the number of distinct clients that fetched a metafile.
+// Because HyperLogLog uses fixed 16 KiB memory with no cap, capped is always false.
 func (c *sourceCounters) fetcherCount() (uint64, bool) {
 	c.fetchersMu.Lock()
 	defer c.fetchersMu.Unlock()
-	return uint64(len(c.fetchers)), len(c.fetchers) >= maxFetchers
+	return c.fetchers.count(), false
 }

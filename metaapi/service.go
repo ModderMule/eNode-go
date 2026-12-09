@@ -145,6 +145,12 @@ func (s *Service) GetCaps(ctx context.Context, _ *metav1.GetCapsRequest) (*metav
 	if err := s.admitCall(ctx); err != nil {
 		return nil, err
 	}
+	return s.Caps(), nil
+}
+
+// Caps builds the server capability descriptor without applying RPC rate limits
+// (for HTTP routes already gated by Server.limitRequests).
+func (s *Service) Caps() *metav1.Caps {
 	caps := &metav1.Caps{
 		ContractVersion:  ContractVersion,
 		Kinds:            s.fetcher.Kinds(),
@@ -159,7 +165,7 @@ func (s *Service) GetCaps(ctx context.Context, _ *metav1.GetCapsRequest) (*metav
 		caps.RegistrationUrl = s.accounts.RegistrationURL()
 		caps.AccountUrl = s.accounts.AccountURL()
 	}
-	return caps, nil
+	return caps
 }
 
 // GetMetaFile returns the metafile behind a row, once the caller is allowed to.
@@ -397,12 +403,7 @@ func callAuth(ctx context.Context, trustForwardedFor bool) (auth, ip string) {
 		return "", ""
 	}
 	auth = info.RequestHeader().Get("Authorization")
-	ip = ratelimit.PeerIP(info.PeerAddr)
-	if trustForwardedFor {
-		if fwd := info.RequestHeader().Get("X-Forwarded-For"); fwd != "" {
-			ip = strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
-		}
-	}
+	ip = ratelimit.ResolveClientIP(info.PeerAddr, info.RequestHeader().Values("X-Forwarded-For"), trustForwardedFor, nil)
 	return auth, ip
 }
 

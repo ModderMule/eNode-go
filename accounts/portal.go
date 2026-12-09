@@ -316,10 +316,15 @@ func (w *Web) startSession(rw http.ResponseWriter, r *http.Request, username, pa
 	return nil
 }
 
+const maxPortalBody = 64 << 10
+
 // middleware sets the security headers and makes sure the browser holds a CSRF
 // cookie before any form is rendered.
 func (w *Web) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Body != nil && !IsStepWebhook(r) {
+			r.Body = http.MaxBytesReader(rw, r.Body, maxPortalBody)
+		}
 		h := rw.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")

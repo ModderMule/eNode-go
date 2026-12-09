@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"enode/admin"
@@ -24,10 +25,12 @@ import (
 // OP_SERVERIDENT and the description reply can advertise its link, and started
 // with the other services. See docs/ed3k-index-node.md.
 type ed3kRuntime struct {
-	node   *ed3k.Node
-	cfg    config.Ed3kConfig
-	link   string
-	bridge *ed3kBridgeEngine
+	node    *ed3k.Node
+	udp     *net.UDPConn
+	started atomic.Bool
+	cfg     config.Ed3kConfig
+	link    string
+	bridge  *ed3kBridgeEngine
 }
 
 // buildEd3k builds the index node when ed3k.enabled is on, or returns nil. Its
@@ -89,7 +92,7 @@ func buildEd3k(ctx context.Context, cfg config.Config, engine storage.Engine, ad
 		return nil, err
 	}
 	node.SetBridgeTestTTL(time.Duration(c.Bridge.TCPTestMinutes) * time.Minute)
-	rt := &ed3kRuntime{node: node, cfg: c}
+	rt := &ed3kRuntime{node: node, udp: udp, cfg: c}
 	if adv4.IsValid() || adv6.IsValid() {
 		rt.link = node.Link().String()
 	} else {
@@ -123,11 +126,27 @@ func (rt *ed3kRuntime) attach(runtime *ed2k.ServerRuntime) {
 	}
 }
 
+// setAccessFilter wires IPFilter/GeoIP blocking to the ed3k UDP layer.
+func (rt *ed3kRuntime) setAccessFilter(blocked func(netip.Addr) bool) {
+	if rt != nil && rt.node != nil {
+		rt.node.SetBlocked(blocked)
+	}
+}
+
+// closeUnstarted closes the pre-bound UDP socket if Start() was never reached
+// because of an earlier startup error.
+func (rt *ed3kRuntime) closeUnstarted() {
+	if rt != nil && !rt.started.Load() && rt.udp != nil {
+		_ = rt.udp.Close()
+	}
+}
+
 // start brings the node up and returns its stop.
 func (rt *ed3kRuntime) start(ctx context.Context) (func(), error) {
 	if rt == nil {
 		return func() {}, nil
 	}
+	rt.started.Store(true)
 	if err := rt.node.Start(ctx); err != nil {
 		return nil, err
 	}

@@ -70,10 +70,22 @@ type Config struct {
 	RequestsPerMinute int
 	// Reject refuses records whose file name or note matches (content filters).
 	Reject func(string) bool
+	// Blocked drops datagrams from blocked peer IPs before obfuscation unmasking
+	// or QUIC handshake work (wired from IPFilter/GeoIP).
+	Blocked func(netip.Addr) bool
 	// StrictRecordFields refuses KEYWORD and NOTE records that also carry a
 	// record field of an extension (spec question E of the 2026-10-22 audit).
 	StrictRecordFields bool
 }
+
+const (
+	// retryHandshakeThreshold enables QUIC Retry source-address validation once
+	// this many concurrent handshakes are in flight.
+	retryHandshakeThreshold = 64
+	// maxConcurrentHandshakes caps in-flight QUIC handshakes to bound pre-auth
+	// TLS/connection memory under spoofed Initial floods.
+	maxConcurrentHandshakes = 1024
+)
 
 // Budget bounds the connections a node accepts (§4.6, widened for INDEX).
 type Budget struct {
@@ -120,6 +132,7 @@ type Node struct {
 	named bool
 	idx   *index.Index
 	pc    *obfs.Conn
+	tr    *quic.Transport
 	ln    *quic.Listener
 
 	mu       sync.Mutex
@@ -180,6 +193,21 @@ func (n *Node) Link() ident.NodeLink {
 	return ident.NodeLink{ID: n.id, EP4: n.cfg.Advertise4, EP6: n.cfg.Advertise6}
 }
 
+// SetBlocked sets or replaces the IP block check (returning true to drop).
+// Safe to call before or after Start.
+func (n *Node) SetBlocked(fn func(netip.Addr) bool) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.cfg.Blocked = fn
+	pc := n.pc
+	n.mu.Unlock()
+	if pc != nil {
+		pc.SetFilter(fn)
+	}
+}
+
 // LocalAddr is the bound socket's address.
 func (n *Node) LocalAddr() net.Addr { return n.pc.LocalAddr() }
 
@@ -204,6 +232,9 @@ func (n *Node) Start(ctx context.Context) error {
 		logging.Warnf("ed3k: releasing the sources kept by an earlier run: %v", err)
 	}
 	n.pc = obfs.NewServer(udp, obfs.NetID(n.cfg.Network), n.id.Obf())
+	if n.cfg.Blocked != nil {
+		n.pc.SetFilter(n.cfg.Blocked)
+	}
 	tlsConf, err := transport.ServerTLS(n.cfg.Key)
 	if err != nil {
 		n.pc.Close()
@@ -211,8 +242,14 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	qc := transport.QUICConfig(transport.IdleIndex)
 	qc.OnPathSwitch = n.onPathSwitch
-	n.ln, err = quic.Listen(n.pc, tlsConf, qc)
+	n.tr = &quic.Transport{
+		Conn:                    n.pc,
+		MaxConcurrentHandshakes: maxConcurrentHandshakes,
+		RetryHandshakeThreshold: retryHandshakeThreshold,
+	}
+	n.ln, err = n.tr.Listen(tlsConf, qc)
 	if err != nil {
+		_ = n.tr.Close()
 		n.pc.Close()
 		return err
 	}
@@ -226,6 +263,7 @@ func (n *Node) Start(ctx context.Context) error {
 
 // Close closes every connection and the socket.
 func (n *Node) Close() error {
+	n.bridge.close()
 	if n.cancel == nil {
 		return nil
 	}
@@ -236,6 +274,9 @@ func (n *Node) Close() error {
 	}
 	n.mu.Unlock()
 	err := n.ln.Close()
+	if n.tr != nil {
+		_ = n.tr.Close()
+	}
 	n.pc.Close()
 	n.wg.Wait()
 	return err

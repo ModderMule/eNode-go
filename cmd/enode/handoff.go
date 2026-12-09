@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"enode/config"
@@ -25,7 +26,13 @@ type handoffDeps struct {
 	// owns.
 	cancel    context.CancelFunc
 	handedOff *atomic.Bool
-	pidFile   string
+	// handoffMu serializes SIGUSR2 handover against SIGTERM shutdown so a
+	// concurrent shutdown waits for an active handover to commit or abort.
+	handoffMu *sync.Mutex
+	// startAux starts non-eD2K listeners (metaAPI, ed3k, serverSearch, admin)
+	// only after takeover commits (called inside sessionImporter.Start).
+	startAux func() error
+	pidFile  string
 	// configPath is read again on SIGUSR2 for handoff.memory, so the mode can be
 	// changed for one handover without a restart; boot is the fallback if the file
 	// no longer loads.

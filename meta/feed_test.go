@@ -44,18 +44,18 @@ func TestFeedAppliesContractRules(t *testing.T) {
 	if f.Rows() != 2 {
 		t.Fatalf("rows=%d, want 2 (upsert replaces, retract removes)", f.Rows())
 	}
-	if f.releases[a.GetCatalogId()][0].file.Meta.Seeders != 99 {
+	if relID, ok := f.byID[a.GetCatalogId()]; !ok || f.releases[relID].seeders != 99 {
 		t.Fatal("the upsert did not replace alpha's row")
 	}
 
 	// A new snapshot that re-sends only charlie: alpha must go at snapshot_end.
 	f.apply(&metav1.SubscribeResponse{Reset_: true, Changes: []*metav1.ReleaseChange{upsert(6, c)}, Cursor: 6})
 	f.apply(&metav1.SubscribeResponse{Cursor: 6, SnapshotEnd: true})
-	t.Logf("after reset+snapshot of charlie only: rows=%d releases=%v", f.Rows(), len(f.releases))
+	t.Logf("after reset+snapshot of charlie only: rows=%d releases=%v", f.Rows(), f.Stats().Releases)
 	if f.Rows() != 1 {
 		t.Fatalf("rows=%d, want only charlie", f.Rows())
 	}
-	if _, ok := f.releases[c.GetCatalogId()]; !ok {
+	if !f.Holds(c.GetCatalogId()) {
 		t.Fatal("charlie was dropped")
 	}
 }
@@ -68,8 +68,8 @@ func TestFeedSnapshotEndPrunesUnresent(t *testing.T) {
 	f.apply(&metav1.SubscribeResponse{Reset_: true, Cursor: 3})
 	f.apply(&metav1.SubscribeResponse{Changes: []*metav1.ReleaseChange{upsert(4, a)}, Cursor: 4, SnapshotEnd: true})
 	t.Logf("input: a,b then snapshot of a; output: rows=%d", f.Rows())
-	if _, ok := f.releases[b.GetCatalogId()]; ok || f.Rows() != 1 {
-		t.Fatalf("rows=%d, b present=%t; want only a", f.Rows(), ok)
+	if f.Holds(b.GetCatalogId()) || f.Rows() != 1 {
+		t.Fatalf("rows=%d, b present=%t; want only a", f.Rows(), f.Holds(b.GetCatalogId()))
 	}
 }
 

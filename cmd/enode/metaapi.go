@@ -35,6 +35,8 @@ type metaAPIRuntime struct {
 	httpURL  string
 	// searcher backs MetaApi.Search's daemon networks; nil when it has none.
 	searcher *meta.Searcher
+	// servers backs MetaApi.Search's servers network; nil when off.
+	servers *serverlink.Searcher
 	// searchMode is "off", "public" or "account", for the dashboard.
 	searchMode string
 	// publicStatus is whether the HTTP listener serves GET /status.
@@ -128,9 +130,11 @@ func buildMetaAPI(ctx context.Context, cfg config.Config, engine, servedFiles st
 				Timeout: time.Duration(s.TimeoutMs) * time.Millisecond,
 				// The cache is sized in chunks; an answer here is a whole search.
 				MaxEntries: max(1, s.Cache.MaxEntries/max(1, s.Window/meta.ChunkSize)),
+				MaxBytes:   s.Cache.MaxBytes,
 				TTL:        time.Duration(s.Cache.TTLSeconds) * time.Second,
 			})
 			catalog.servers = servers
+			rt.servers = servers
 		}
 		if len(catalog.CatalogNetworks()) == 0 {
 			logging.Warnf("meta api: search is enabled but no metaSearch network has liveSearch on and metaApi.search.servers is off; MetaApi.Search finds nothing")

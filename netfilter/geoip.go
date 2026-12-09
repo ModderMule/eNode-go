@@ -93,12 +93,11 @@ func (g *GeoIP) Lookup(ip net.IP) string {
 		return ""
 	}
 	g.mu.RLock()
-	db := g.db
-	g.mu.RUnlock()
-	if db == nil {
+	defer g.mu.RUnlock()
+	if g.db == nil {
 		return ""
 	}
-	rec, err := db.Country(ip)
+	rec, err := g.db.Country(ip)
 	if err != nil || rec == nil {
 		return ""
 	}
@@ -115,12 +114,11 @@ func (g *GeoIP) Blocked(ip net.IP) (bool, string) {
 		return false, ""
 	}
 	g.mu.RLock()
-	db, denied := g.db, g.denied
-	g.mu.RUnlock()
-	if db == nil || len(denied) == 0 {
+	defer g.mu.RUnlock()
+	if g.db == nil || len(g.denied) == 0 {
 		return false, ""
 	}
-	rec, err := db.Country(ip)
+	rec, err := g.db.Country(ip)
 	if err != nil || rec == nil {
 		return false, ""
 	}
@@ -128,7 +126,7 @@ func (g *GeoIP) Blocked(ip net.IP) (bool, string) {
 	if code == "" {
 		return false, ""
 	}
-	if _, ok := denied[code]; ok {
+	if _, ok := g.denied[code]; ok {
 		return true, "country=" + code
 	}
 	return false, ""
@@ -149,11 +147,15 @@ func (g *GeoIP) Close() error {
 	return err
 }
 
-// reloadDatabase opens the database file and swaps it in, closing the previous
-// reader. Failure leaves the previous reader in place: a corrupt download must not
-// take away country matching that was working a moment ago.
+// reloadDatabase reads the database file into Go-managed memory via FromBytes
+// (avoiding mmap/munmap SIGSEGV races on reload or Close) and swaps it in.
+// Failure leaves the previous reader in place.
 func (g *GeoIP) reloadDatabase() error {
-	db, err := geoip2.Open(g.databaseFileName)
+	raw, err := os.ReadFile(g.databaseFileName)
+	if err != nil {
+		return fmt.Errorf("read geoip database %s: %w", g.databaseFileName, err)
+	}
+	db, err := geoip2.FromBytes(raw)
 	if err != nil {
 		return fmt.Errorf("open geoip database %s: %w", g.databaseFileName, err)
 	}
@@ -162,8 +164,6 @@ func (g *GeoIP) reloadDatabase() error {
 	g.db = db
 	g.mu.Unlock()
 	if old != nil {
-		// Closed after the swap, and only after: closing before publishing the new
-		// reader would leave concurrent lookups holding a closed handle.
 		_ = old.Close()
 	}
 	return nil

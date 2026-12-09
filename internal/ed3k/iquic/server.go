@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"enode/internal/ed3k/iquic/internal/handshake"
@@ -125,6 +126,9 @@ type baseServer struct {
 	connectionRefusedQueue  chan rejectedPacket
 	retryQueue              chan rejectedPacket
 	handshakingCount        sync.WaitGroup
+	inflightHandshakes      atomic.Int64
+	maxConcurrentHandshakes int
+	retryHandshakeThreshold int
 
 	verifySourceAddress func(net.Addr) bool
 
@@ -157,6 +161,11 @@ func (l *Listener) Close() error {
 // Addr returns the local network address that the server is listening on.
 func (l *Listener) Addr() net.Addr {
 	return l.baseServer.Addr()
+}
+
+// InflightHandshakes reports how many server handshakes are currently in flight.
+func (l *Listener) InflightHandshakes() int64 {
+	return l.baseServer.inflightHandshakes.Load()
 }
 
 // An EarlyListener listens for incoming QUIC connections, and returns them before the handshake completes.
@@ -264,6 +273,8 @@ func newServer(
 	tokenGeneratorKey TokenGeneratorKey,
 	maxTokenAge time.Duration,
 	verifySourceAddress func(net.Addr) bool,
+	maxConcurrentHandshakes int,
+	retryHandshakeThreshold int,
 	disableVersionNegotiation bool,
 	acceptEarly bool,
 ) *baseServer {
@@ -276,6 +287,8 @@ func newServer(
 		tokenGenerator:            handshake.NewTokenGenerator(tokenGeneratorKey),
 		maxTokenAge:               maxTokenAge,
 		verifySourceAddress:       verifySourceAddress,
+		maxConcurrentHandshakes:   maxConcurrentHandshakes,
+		retryHandshakeThreshold:   retryHandshakeThreshold,
 		connIDGenerator:           connIDGenerator,
 		statelessResetter:         statelessResetter,
 		connQueue:                 make(chan *Conn, protocol.MaxAcceptQueueSize),
@@ -755,7 +768,11 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		}
 	}
 
-	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
+	needRetry := s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr)
+	if !needRetry && s.retryHandshakeThreshold > 0 && s.inflightHandshakes.Load() >= int64(s.retryHandshakeThreshold) {
+		needRetry = true
+	}
+	if token == nil && needRetry {
 		// Retry invalidates all 0-RTT packets sent.
 		delete(s.zeroRTTQueues, hdr.DestConnectionID)
 		select {
@@ -777,6 +794,10 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	clientInfo := &ClientInfo{
 		RemoteAddr:   p.remoteAddr,
 		AddrVerified: clientAddrVerified,
+	}
+	if s.maxConcurrentHandshakes > 0 && s.inflightHandshakes.Load() >= int64(s.maxConcurrentHandshakes) {
+		s.refuseNewConn(p, hdr)
+		return nil
 	}
 	if s.config.GetConfigForClient != nil {
 		conf, err := s.config.GetConfigForClient(clientInfo)
@@ -868,6 +889,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		delete(s.zeroRTTQueues, hdr.DestConnectionID)
 	}
 
+	s.inflightHandshakes.Add(1)
 	s.handshakingCount.Go(func() { s.handleNewConn(conn) })
 	go conn.run()
 	return nil
@@ -884,6 +906,7 @@ func (s *baseServer) refuseNewConn(p receivedPacket, hdr *wire.Header) {
 }
 
 func (s *baseServer) handleNewConn(conn *wrappedConn) {
+	defer s.inflightHandshakes.Add(-1)
 	if s.acceptEarlyConns {
 		// wait until the early connection is ready, the handshake fails, or the server is closed
 		select {

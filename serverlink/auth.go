@@ -73,12 +73,7 @@ func callAuth(ctx context.Context, trustForwardedFor bool) (auth, ip string) {
 		return "", ""
 	}
 	auth = info.RequestHeader().Get("Authorization")
-	ip = ratelimit.PeerIP(info.PeerAddr)
-	if trustForwardedFor {
-		if fwd := info.RequestHeader().Get("X-Forwarded-For"); fwd != "" {
-			ip = strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
-		}
-	}
+	ip = ratelimit.ResolveClientIP(info.PeerAddr, info.RequestHeader().Values("X-Forwarded-For"), trustForwardedFor, nil)
 	return auth, ip
 }
 

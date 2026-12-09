@@ -160,7 +160,7 @@ func (s *Service) Register(ctx context.Context, username, email, password string
 			return storage.Account{}, NewError(KindInvalid, CodeEmailInvalid)
 		}
 	}
-	if len([]rune(password)) < s.cfg.MinPasswordLength {
+	if len([]rune(password)) < s.cfg.MinPasswordLength || len(password) > MaxPasswordBytes {
 		return storage.Account{}, NewError(KindInvalid, CodeWeakPassword)
 	}
 	hash, err := HashPassword(password)
@@ -185,6 +185,9 @@ func (s *Service) Register(ctx context.Context, username, email, password string
 // CheckPassword returns the account for a correct username and password. It takes
 // as long for an unknown username as for a wrong password.
 func (s *Service) CheckPassword(ctx context.Context, username, password string) (storage.Account, error) {
+	if len(password) > MaxPasswordBytes {
+		return storage.Account{}, NewError(KindUnauthenticated, CodeInvalidCredentials)
+	}
 	acct, err := s.store.AccountByUsername(ctx, NormalizeUsername(username))
 	if errors.Is(err, storage.ErrAccountNotFound) {
 		_, _ = VerifyPassword(dummyHash, password)
@@ -283,16 +286,33 @@ func (s *Service) Evaluate(ctx context.Context, acct *storage.Account) (Status, 
 		return Status{}, WrapError(KindUnavailable, CodeServerError, err)
 	}
 	expired := s.expired(*acct)
+	if expired {
+		// Re-check expiration under the account lock before reopening renewable
+		// steps so a concurrent GrantAccess cannot be wiped out by a stale Evaluate.
+		unlockExp := s.lockAccount(acct.ID)
+		freshExp, ferr := s.store.AccountByID(ctx, acct.ID)
+		if ferr != nil {
+			unlockExp()
+			return Status{}, WrapError(KindUnavailable, CodeServerError, ferr)
+		}
+		if s.expired(freshExp) {
+			for _, step := range s.steps {
+				rec := recs[step.ID()]
+				if step.Renewable() && rec.Status == storage.StepDone {
+					if err := s.ResetStep(ctx, acct.ID, step.ID()); err != nil {
+						unlockExp()
+						return Status{}, WrapError(KindUnavailable, CodeServerError, err)
+					}
+					rec.Status = storage.StepPending
+					recs[step.ID()] = rec
+				}
+			}
+		}
+		unlockExp()
+	}
 	codes := map[string]string{}
 	for _, step := range s.steps {
 		rec := recs[step.ID()]
-		// A lapsed period reopens every renewable step it had closed.
-		if expired && step.Renewable() && rec.Status == storage.StepDone {
-			if err := s.ResetStep(ctx, acct.ID, step.ID()); err != nil {
-				return Status{}, WrapError(KindUnavailable, CodeServerError, err)
-			}
-			rec.Status = storage.StepPending
-		}
 		if isClosed(rec.Status) {
 			continue
 		}
@@ -427,17 +447,19 @@ func (s *Service) RevokeAccess(ctx context.Context, accountID uint64, stepID str
 		acct.AccessUntil = acct.AccessUntil.Add(-time.Duration(days) * 24 * time.Hour)
 	}
 	err = s.store.UpdateAccount(ctx, &acct)
-	unlock()
 	if err != nil {
+		unlock()
 		return err
 	}
 	logging.Infof("accounts: %q (id=%d) lost %d days from step %s, access until %s",
 		acct.Username, acct.ID, days, stepID, acct.AccessUntil.UTC().Format(time.RFC3339))
 	if !now.Before(acct.AccessUntil) {
 		if err := s.ResetStep(ctx, accountID, stepID); err != nil {
+			unlock()
 			return err
 		}
 	}
+	unlock()
 	_, err = s.Evaluate(ctx, &acct)
 	return err
 }

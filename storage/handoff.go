@@ -326,43 +326,42 @@ func (m *MemoryEngine) importHandoff(r io.Reader, follow bool) error {
 		return m.importHandoffFile(header.File)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.installFilesLocked(nil)
-	m.clients = make(map[uint64]*memClient, len(header.Clients))
-	m.clientsByHash = make(map[string]uint64, len(header.Clients))
+	// Decode into a staging engine first so a mid-stream error never leaves the
+	// live engine wiped or half-populated.
+	tmp := NewMemoryEngine()
+	tmp.clients = make(map[uint64]*memClient, len(header.Clients))
+	tmp.clientsByHash = make(map[string]uint64, len(header.Clients))
 	for _, info := range header.Clients {
-		m.clients[info.StoreID] = &memClient{info: info, peer: newMemPeer(info)}
+		tmp.clients[info.StoreID] = &memClient{info: info, peer: newMemPeer(info)}
 		if len(info.Hash) > 0 {
-			m.clientsByHash[hashKey(info.Hash)] = info.StoreID
+			tmp.clientsByHash[hashKey(info.Hash)] = info.StoreID
 		}
 	}
-	m.nextClientID = max(m.nextClientID, header.NextClientID)
 
 	for {
 		var batch memoryHandoffBatch
 		if err := dec.Decode(&batch); err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				break
 			}
 			return fmt.Errorf("read handoff batch: %w", err)
 		}
 		for _, f := range batch.Files {
-			m.storeFileLocked(f)
+			tmp.storeFileLocked(f)
 		}
 		for _, hs := range batch.Sources {
-			head, ok := m.files[hs.Hash]
+			head, ok := tmp.files[hs.Hash]
 			if !ok {
 				continue
 			}
 			src := memSource{size: hs.Size, id: hs.ID, port: hs.Port, crypt: hs.Crypt, flags: hs.Flags}
-			client := m.clients[hs.StoreID]
+			client := tmp.clients[hs.StoreID]
 			if client != nil && !hs.Own {
 				src.peer = client.peer
 			} else {
 				src.peer = &memPeer{storeID: hs.StoreID, hash: hs.PeerHash, ipv6: hs.PeerIPv6}
 			}
-			m.appendSourceLocked(head, src)
+			tmp.appendSourceLocked(head, src)
 			// A session holds one source per hash, so each source of a session is one
 			// entry of its offered list.
 			if client != nil {
@@ -370,6 +369,20 @@ func (m *MemoryEngine) importHandoff(r io.Reader, follow bool) error {
 			}
 		}
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.files = tmp.files
+	m.more = tmp.more
+	m.recs = tmp.recs
+	m.names = tmp.names
+	m.dead, m.free = nil, nil
+	m.count = tmp.count
+	m.clients = tmp.clients
+	m.clientsByHash = tmp.clientsByHash
+	m.nextClientID = max(m.nextClientID, header.NextClientID)
+	m.layout++
+	return nil
 }
 
 // importHandoffFile reads the handover stream in the file at path.

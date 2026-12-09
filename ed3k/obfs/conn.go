@@ -30,6 +30,8 @@ const (
 	stateIdle = 2 * time.Minute
 	// maxPending bounds the datagrams held back for the amplification budget.
 	maxPending = 16
+	// maxPeers caps tracked peer states against spoofed-UDP OOM floods.
+	maxPeers = 65536
 	// readBuf is the largest datagram read.
 	readBuf = 2048
 )
@@ -48,10 +50,13 @@ type Conn struct {
 	send   Keys
 	server bool // apply the anti-amplification budget to what is sent
 
-	mu    sync.Mutex
-	peers map[netip.AddrPort]*peerState
-	frags *reassembler
+	mu        sync.Mutex
+	peers     map[netip.AddrPort]*peerState
+	unvalHead *peerState // oldest unvalidated peer (O(1) LRU eviction)
+	unvalTail *peerState // newest unvalidated peer
+	frags     *reassembler
 
+	filter  atomic.Pointer[func(netip.Addr) bool]
 	readBuf []byte
 	closed  atomic.Bool
 	stop    chan struct{}
@@ -73,6 +78,16 @@ func NewClient(udp *net.UDPConn, netID []byte, peer ident.ObfID) *Conn {
 	return newConn(udp, NewKeys(netID, peer, DirFromAcceptor), NewKeys(netID, peer, DirToAcceptor), false)
 }
 
+// SetFilter sets an optional IP block check (returning true to drop) executed
+// before BLAKE3 unmasking and peer-state allocation.
+func (c *Conn) SetFilter(blocked func(netip.Addr) bool) {
+	if blocked == nil {
+		c.filter.Store(nil)
+		return
+	}
+	c.filter.Store(&blocked)
+}
+
 // ReadFrom returns the next QUIC datagram. Datagrams that are not ed3k under
 // this Conn's key, PROBEs and incomplete fragment sets are consumed silently.
 func (c *Conn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -82,6 +97,10 @@ func (c *Conn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return 0, nil, err
 		}
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+		if fn := c.filter.Load(); fn != nil && (*fn)(from.Addr()) {
+			c.Dropped.Add(1)
+			continue
+		}
 		d := c.readBuf[:n]
 		kind, body, err := c.recv.Open(d)
 		if err != nil {
@@ -130,7 +149,11 @@ func (c *Conn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	long := p[0]&0x80 != 0
 	var dgrams [][]byte
 	c.mu.Lock()
-	ps := c.peer(to, now)
+	ps := c.peer(to, now, false)
+	if ps == nil {
+		c.mu.Unlock()
+		return len(p), nil
+	}
 	if !long {
 		pad := []byte(nil)
 		if len(p) <= 256 {
@@ -226,8 +249,14 @@ func (c *Conn) Validate(addr net.Addr) {
 		return
 	}
 	c.mu.Lock()
-	ps := c.peer(a, time.Now())
+	ps := c.peer(a, time.Now(), true)
+	if ps.refs == 0 {
+		c.lruRemove(ps)
+	}
 	ps.refs++
+	// Handshake is complete: drop handshake-only maps so idle sessions hold no maps.
+	ps.flights = nil
+	ps.msgIDs = nil
 	flush := ps.pending
 	ps.pending = nil
 	c.mu.Unlock()
@@ -237,7 +266,7 @@ func (c *Conn) Validate(addr net.Addr) {
 }
 
 // Release undoes one Validate of addr. An address that no connection holds is
-// subject to the amplification budget again.
+// subject to the amplification budget again with a zeroed credit budget.
 func (c *Conn) Release(addr net.Addr) {
 	a, ok := addrPort(addr)
 	if !ok {
@@ -248,16 +277,28 @@ func (c *Conn) Release(addr net.Addr) {
 	if ps := c.peers[a]; ps != nil && ps.refs > 0 {
 		ps.refs--
 		ps.lastSeen = time.Now()
+		if ps.refs == 0 {
+			// Clear anti-amplification budget so a former session cannot bequeath
+			// a large 3x send credit to unvalidated packets from the same address.
+			ps.in = 0
+			ps.out = 0
+			ps.pending = nil
+			c.lruPushBack(ps)
+		}
 	}
 }
 
 type peerState struct {
+	addr     netip.AddrPort
 	in, out  uint64
 	refs     int // connections that validated this address
 	lastSeen time.Time
-	flights  map[string]*flightCount // by destination connection ID
-	msgIDs   map[byte]time.Time
+	flights  map[string]*flightCount // lazily allocated for long-header flights
+	msgIDs   map[byte]time.Time      // lazily allocated for fragmented handshakes
 	pending  [][]byte
+	prev     *peerState
+	next     *peerState
+	inLRU    bool
 }
 
 // flightCount counts the flights of one connection by long-header packet type.
@@ -270,6 +311,9 @@ type flightCount struct {
 func (ps *peerState) validated() bool { return ps.refs > 0 }
 
 func (ps *peerState) flight(dcid string, now time.Time) *flightCount {
+	if ps.flights == nil {
+		ps.flights = make(map[string]*flightCount, 1)
+	}
 	fc := ps.flights[dcid]
 	if fc == nil {
 		fc = &flightCount{}
@@ -306,7 +350,11 @@ func newConn(udp *net.UDPConn, recv, send Keys, server bool) *Conn {
 // allows.
 func (c *Conn) noteIn(from netip.AddrPort, n int, now time.Time) {
 	c.mu.Lock()
-	ps := c.peer(from, now)
+	ps := c.peer(from, now, false)
+	if ps == nil {
+		c.mu.Unlock()
+		return
+	}
 	ps.in += uint64(n)
 	var flush [][]byte
 	for len(ps.pending) > 0 && (ps.validated() || ps.fits(ps.pending[:1])) {
@@ -323,11 +371,56 @@ func (c *Conn) noteIn(from netip.AddrPort, n int, now time.Time) {
 	}
 }
 
-func (c *Conn) peer(a netip.AddrPort, now time.Time) *peerState {
+func (c *Conn) lruRemove(ps *peerState) {
+	if !ps.inLRU {
+		return
+	}
+	if ps.prev != nil {
+		ps.prev.next = ps.next
+	} else {
+		c.unvalHead = ps.next
+	}
+	if ps.next != nil {
+		ps.next.prev = ps.prev
+	} else {
+		c.unvalTail = ps.prev
+	}
+	ps.prev, ps.next, ps.inLRU = nil, nil, false
+}
+
+func (c *Conn) lruPushBack(ps *peerState) {
+	if ps.inLRU {
+		c.lruRemove(ps)
+	}
+	ps.prev = c.unvalTail
+	ps.next = nil
+	if c.unvalTail != nil {
+		c.unvalTail.next = ps
+	} else {
+		c.unvalHead = ps
+	}
+	c.unvalTail = ps
+	ps.inLRU = true
+}
+
+func (c *Conn) peer(a netip.AddrPort, now time.Time, force bool) *peerState {
 	ps := c.peers[a]
 	if ps == nil {
-		ps = &peerState{msgIDs: map[byte]time.Time{}, flights: map[string]*flightCount{}}
+		if len(c.peers) >= maxPeers {
+			if victim := c.unvalHead; victim != nil {
+				c.lruRemove(victim)
+				delete(c.peers, victim.addr)
+			} else if !force {
+				return nil
+			}
+		}
+		ps = &peerState{addr: a}
 		c.peers[a] = ps
+		if !force {
+			c.lruPushBack(ps)
+		}
+	} else if ps.refs == 0 {
+		c.lruPushBack(ps)
 	}
 	ps.lastSeen = now
 	return ps
@@ -369,6 +462,9 @@ func (c *Conn) fragments(ps *peerState, p []byte, now time.Time) [][]byte {
 
 // msgID draws a msg_id not used towards this address within 3 s.
 func (c *Conn) msgID(ps *peerState, now time.Time) byte {
+	if ps.msgIDs == nil {
+		ps.msgIDs = make(map[byte]time.Time, 2)
+	}
 	for id, at := range ps.msgIDs {
 		if now.Sub(at) > fragTimeout {
 			delete(ps.msgIDs, id)
@@ -393,8 +489,14 @@ func (c *Conn) sweep() {
 		case now := <-t.C:
 			c.mu.Lock()
 			c.frags.expire(now)
+			for c.unvalHead != nil && now.Sub(c.unvalHead.lastSeen) > stateIdle {
+				victim := c.unvalHead
+				c.lruRemove(victim)
+				delete(c.peers, victim.addr)
+			}
 			for a, ps := range c.peers {
 				if ps.refs == 0 && now.Sub(ps.lastSeen) > stateIdle {
+					c.lruRemove(ps)
 					delete(c.peers, a)
 					continue
 				}
@@ -402,6 +504,9 @@ func (c *Conn) sweep() {
 					if now.Sub(fc.seen) > stateIdle {
 						delete(ps.flights, id)
 					}
+				}
+				if len(ps.flights) == 0 {
+					ps.flights = nil
 				}
 			}
 			c.mu.Unlock()

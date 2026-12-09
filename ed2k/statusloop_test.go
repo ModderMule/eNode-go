@@ -16,7 +16,7 @@ func TestStatusLoopSendsStatusAndSweeps(t *testing.T) {
 	tcp, udp := rt.TCPConfig(), rt.UDPConfig()
 	tcp.ServerStatusInterval = 120 * time.Millisecond
 	rt.ApplyRuntimeConfig(tcp, udp)
-	client.pendingResults.Store(&pendingSearch{rows: make([]storage.File, 3), expires: time.Now().Add(-time.Second)})
+	client.keepPendingResults(make([]storage.File, 3), time.Now().Add(-time.Second))
 	t.Logf("input: interval=%s step=%s, one logged-in session with 3 expired More rows",
 		rt.tcp().ServerStatusInterval, rt.statusStep())
 

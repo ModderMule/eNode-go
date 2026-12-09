@@ -228,10 +228,19 @@ func isLowID(id uint32) bool {
 // Without this byte eMule never shows its "More" button, so a result set larger than one
 // packet was silently truncated with no way for the user to ask for the rest.
 func BuildSearchResultPacket(files []storage.File, moreAvailable bool) (*Buffer, error) {
-	pack := []PacketItem{
-		{Type: TypeUint8, Value: OpSearchResult},
-		{Type: TypeUint32, Value: uint32(len(files))},
+	packet, err := buildSearchResultPacketRaw(files, moreAvailable)
+	if err != nil {
+		return nil, err
 	}
+	return MaybeCompressTCPPacket(packet, minZlibPayloadOnSend)
+}
+
+func buildSearchResultPacketRaw(files []storage.File, moreAvailable bool) (*Buffer, error) {
+	pack := make([]PacketItem, 0, 3+len(files)*4)
+	pack = append(pack,
+		PacketItem{Type: TypeUint8, Value: OpSearchResult},
+		PacketItem{Type: TypeUint32, Value: uint32(len(files))},
+	)
 	for _, file := range files {
 		AddFile(&pack, SharedFile{
 			Name:       file.Name,
@@ -257,11 +266,7 @@ func BuildSearchResultPacket(files []storage.File, moreAvailable bool) (*Buffer,
 	}
 	pack = append(pack, PacketItem{Type: TypeUint8, Value: more})
 
-	packet, err := MakePacket(PrED2K, pack)
-	if err != nil {
-		return nil, err
-	}
-	return MaybeCompressTCPPacket(packet, minZlibPayloadOnSend)
+	return MakePacket(PrED2K, pack)
 }
 
 // BuildServerListPacket builds OP_SERVERLIST (0x32). The classic block is

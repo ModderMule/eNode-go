@@ -69,6 +69,9 @@ func (r *relay) hasRoom() bool { return r.count() < r.cfg.Leaves }
 func (r *relay) reserve(s *session, a netip.Addr) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if s == nil || s.closed.Load() {
+		return false
+	}
 	if res := r.leaves[s.id]; res != nil {
 		res.remove(s)
 		res.holders = append(res.holders, s)
@@ -184,7 +187,9 @@ func (s *session) onPunch(st streamWriter, body []byte) {
 	}
 	remote := s.remoteAddr()
 	initHost := ident.HostKey(remote.Addr(), s.n.named).String()
-	if !s.n.relay.perLeaf.Allow(leafID.String()) || !s.n.relay.perPair.Allow(initHost+"|"+leafID.String()) {
+	// Check per-pair BEFORE per-leaf so one initiator IP cannot exhaust a
+	// leaf's entire 30/min budget and starve legitimate initiators.
+	if !s.n.relay.perPair.Allow(initHost+"|"+leafID.String()) || !s.n.relay.perLeaf.Allow(leafID.String()) {
 		s.answerErrorW(st, ed3kpb.Error_BUSY, busyRetry)
 		return
 	}
@@ -228,15 +233,16 @@ func (s *session) ask(p *ed3kpb.Punch, deadline time.Time) (*ed3kpb.Punch, *ed3k
 	if err != nil {
 		return nil, nil, err
 	}
+	defer st.CancelRead(0)
 	st.SetDeadline(deadline)
 	if err := wire.WriteFrame(st, wire.TypePunch, p); err != nil {
-		st.CancelRead(0)
 		return nil, nil, err
 	}
 	st.Close()
-	f, err := wire.ReadFrame(wire.NewReader(st))
+	br := wire.NewReader(st)
+	defer wire.PutReader(br)
+	f, err := wire.ReadFrame(br)
 	if err != nil {
-		st.CancelRead(0)
 		return nil, nil, err
 	}
 	switch f.Type {

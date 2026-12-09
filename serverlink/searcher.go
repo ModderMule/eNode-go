@@ -3,6 +3,7 @@ package serverlink
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,9 +55,10 @@ type SearcherConfig struct {
 	Live       bool
 	Timeout    time.Duration
 	MaxResults int
-	// CacheEntries and CacheTTL size the cache of live answers.
-	CacheEntries int
-	CacheTTL     time.Duration
+	// CacheEntries, CacheMaxBytes and CacheTTL size the cache of live answers.
+	CacheEntries  int
+	CacheMaxBytes int64
+	CacheTTL      time.Duration
 
 	// Mirror keeps a copy of each peer's catalogue by walking it every Interval,
 	// PageSize files a call, MaxFiles in all. A peer no walk of which completed
@@ -90,11 +92,12 @@ type Searcher struct {
 
 // peer is one server and what is known of it.
 type peer struct {
-	cfg    ClientConfig
-	origin uint32
-	static bool
-	client metav1connect.ServerSearchClient
-	cancel context.CancelFunc
+	cfg      ClientConfig
+	origin   uint32
+	static   bool
+	client   metav1connect.ServerSearchClient
+	cancel   context.CancelFunc
+	walkDone chan struct{}
 
 	downUntil atomic.Int64
 	// mirrored says a walk completed, took everything, and is not stale: the
@@ -159,7 +162,11 @@ func NewSearcher(cfg SearcherConfig) *Searcher {
 	}
 	s := &Searcher{cfg: cfg, peers: map[string]*peer{}}
 	if cfg.Live {
-		s.cache = meta.NewCache(meta.CacheLimits{MaxEntries: cfg.CacheEntries}, cfg.MaxResults, cfg.CacheTTL)
+		maxBytes := cfg.CacheMaxBytes
+		if maxBytes <= 0 && cfg.CacheEntries > 0 {
+			maxBytes = defaultCacheMaxBytes
+		}
+		s.cache = meta.NewCache(meta.CacheLimits{MaxEntries: cfg.CacheEntries, MaxBytes: maxBytes}, cfg.MaxResults, cfg.CacheTTL)
 	}
 	if cfg.Mirror {
 		s.mirror = storage.NewMirror(cfg.MaxFiles)
@@ -170,6 +177,14 @@ func NewSearcher(cfg SearcherConfig) *Searcher {
 		}
 	}
 	return s
+}
+
+// SearchCache returns the live-search result cache, or nil when live search is off.
+func (s *Searcher) SearchCache() *meta.Cache[[]storage.File] {
+	if s == nil {
+		return nil
+	}
+	return s.cache
 }
 
 // Start runs the catalogue walks and the peer discovery until stop is called.
@@ -336,6 +351,9 @@ func (s *Searcher) discover() {
 		if p.cancel != nil {
 			p.cancel()
 		}
+		if p.walkDone != nil {
+			<-p.walkDone
+		}
 		if s.mirror != nil {
 			s.mirror.Drop(p.origin)
 		}
@@ -368,9 +386,12 @@ func (s *Searcher) startWalkLocked(p *peer) {
 		return
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
+	done := make(chan struct{})
 	p.cancel = cancel
+	p.walkDone = done
 	s.wg.Add(1)
 	go func() {
+		defer close(done)
 		defer s.wg.Done()
 		s.walkLoop(ctx, p)
 	}()
@@ -426,11 +447,22 @@ func (s *Searcher) walk(ctx context.Context, p *peer, walk *uint32) error {
 		return errNoBrowse
 	}
 	pause := time.Duration(info.BrowseMinIntervalSeconds) * time.Second
+	const maxBrowsePause = 30 * time.Second
+	const maxWalkPages = 10000
+	if pause < 0 {
+		pause = 0
+	} else if pause > maxBrowsePause {
+		pause = maxBrowsePause
+	}
 
 	*walk++
 	var token []byte
-	seen, taken, resets := 0, 0, 0
+	seen, taken, resets, pages := 0, 0, 0, 0
 	for {
+		pages++
+		if pages > maxWalkPages {
+			return errors.New("server search: peer browse exceeded maximum page limit")
+		}
 		pageCtx, cancel := context.WithTimeout(ctx, pageTimeout)
 		res, err := p.client.BrowseFiles(pageCtx, &metav1.BrowseFilesRequest{PageToken: token, Limit: uint32(s.cfg.PageSize)})
 		cancel()
@@ -447,13 +479,16 @@ func (s *Searcher) walk(ctx context.Context, p *peer, walk *uint32) error {
 				return errTooManyResets
 			}
 			*walk++
-			token, seen, taken = nil, 0, 0
+			token, seen, taken, pages = nil, 0, 0, 0
 		} else {
 			files := fromPeer(page.Files)
 			seen += len(files)
 			taken += s.mirror.Put(p.origin, *walk, files)
 			if page.Done() {
 				break
+			}
+			if len(token) > 0 && slices.Equal(token, page.NextPageToken) {
+				return errors.New("server search: peer returned duplicate next_page_token")
 			}
 			token = page.NextPageToken
 		}

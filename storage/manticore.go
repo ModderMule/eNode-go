@@ -2,19 +2,21 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"lukechampine.com/blake3"
 
 	"enode/logging"
 )
@@ -40,6 +42,15 @@ type ManticoreConfig struct {
 	// QueueSize is how many offers and disconnects may wait for the writer. One
 	// that does not fit is dropped and the next reconcile pass repairs it.
 	QueueSize int
+	// Connections sizes Manticore's SQL connection pool (MaxOpenConns and MaxIdleConns).
+	// Zero defaults to DefaultManticoreConnections (24).
+	Connections int
+	// ExpansionLimit caps wildcard infix expansions per query (OPTION expansion_limit).
+	// Zero leaves Manticore's server default.
+	ExpansionLimit int
+	// Columnar appends engine='columnar' docstore_compression='lz4' to TableOptions
+	// when not already set, keeping attributes compressed on disk instead of RAM.
+	Columnar bool
 	// ReconcileInterval is how often the whole index is rewritten from the
 	// database and its orphans removed, counted from the last pass that finished,
 	// across restarts. Zero turns the periodic pass off; the first fill of a table
@@ -55,16 +66,19 @@ type ManticoreConfig struct {
 	// Recreate drops and recreates the table at startup and rebuilds it from the
 	// database: what a changed TableOptions or a drifted table needs.
 	Recreate bool
+	// KeepOnline skips setup's reset of online=1 rows during a graceful handover.
+	KeepOnline bool
 }
 
 // Defaults for the ManticoreConfig fields left zero.
 const (
 	DefaultManticoreDSN               = "tcp(127.0.0.1:9306)/"
 	DefaultManticoreTable             = "enode_sources"
-	DefaultManticoreTableOptions      = "min_infix_len='2' charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
+	DefaultManticoreTableOptions      = "min_infix_len='2' infix_fields='name' charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
 	DefaultManticoreTimeout           = 2 * time.Second
 	DefaultManticoreBatchSize         = 500
 	DefaultManticoreQueueSize         = 20000
+	DefaultManticoreConnections       = 24
 	DefaultManticoreReconcileInterval = 24 * time.Hour
 )
 
@@ -75,14 +89,23 @@ const (
 	// manticoreRetryInterval is how often a Manticore that was unreachable at
 	// startup is tried again.
 	manticoreRetryInterval = 30 * time.Second
-	// manticoreDirtyCheck is how soon a dropped write leads to a reconcile pass.
+	// manticoreDirtyCheck is the base delay before a dirty reconcile pass runs.
 	manticoreDirtyCheck = time.Minute
+	// manticoreDirtyMaxBackoff caps exponential backoff on repeated dirty failures.
+	manticoreDirtyMaxBackoff = 15 * time.Minute
 	// manticoreSetupTimeout bounds connecting and checking the table.
 	manticoreSetupTimeout = 30 * time.Second
 	// manticoreWriteTimeout bounds one write statement.
 	manticoreWriteTimeout = 30 * time.Second
-	// manticoreStateID is the id of the one row of the state table.
+	// manticoreCloseDrainTimeout caps how long Close drains queued writes.
+	manticoreCloseDrainTimeout = 5 * time.Second
+	// manticoreConnMaxIdleTime closes idle pool connections well before Manticore's
+	// default 5-minute client_timeout drops them server-side.
+	manticoreConnMaxIdleTime = 2 * time.Minute
+	// manticoreStateID is the id of the reconcile pass state row.
 	manticoreStateID = 1
+	// manticoreSecretID is the id of the persistent keyed-BLAKE3 secret row.
+	manticoreSecretID = 2
 	// manticoreLogEvery spaces out the warnings a failing Manticore would
 	// otherwise log on every search and every offer.
 	manticoreLogEvery = time.Minute
@@ -90,6 +113,8 @@ const (
 	manticoreStatusTimeout = time.Second
 	// manticoreFieldWeights ranks a hit in the file name above one in the tags.
 	manticoreFieldWeights = "field_weights=(name=10, title=2, artist=2, album=2)"
+	// manticoreMaxORBranches caps top-level OR splitting in searchTree.
+	manticoreMaxORBranches = 16
 )
 
 // ManticoreEngine is a storage engine whose searches Manticore answers. It embeds
@@ -107,12 +132,18 @@ const (
 type ManticoreEngine struct {
 	Engine
 
-	cfg   ManticoreConfig
-	db    *sql.DB
-	guard *dbGuard
+	cfg       ManticoreConfig
+	queryOpts manticoreQueryOpts
+	db        *sql.DB
+	guard     *dbGuard
 	// bumpOnDisconnect mirrors the mongodb engine, which stamps time_offer on the
 	// sources of a client that leaves; mysql keeps the time of the last offer.
 	bumpOnDisconnect bool
+
+	// keySecret keys BLAKE3 for id/file_key/client_key/ed3k doc IDs so an attacker
+	// cannot invert or collide keys across clients or files. Persisted in <table>_state.
+	keyMu     sync.RWMutex
+	keySecret [32]byte
 
 	// up is set once the table is checked; nothing is written before.
 	up atomic.Bool
@@ -126,10 +157,19 @@ type ManticoreEngine struct {
 	// written since it started.
 	pass atomic.Uint64
 
-	queue     chan manticoreOp
-	stop      chan struct{}
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	queue      chan manticoreOp
+	stop       chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	wg         sync.WaitGroup
+	closeOnce  sync.Once
+
+	// reconcileMu/reconciling/reconcileOps record Disconnect/UpdateClient ops that
+	// occur while reconcile() streams snapshots from the DB, so they are replayed
+	// at the end of reconcile() and never reverted by stale BrowseSources pages.
+	reconcileMu  sync.Mutex
+	reconciling  bool
+	reconcileOps map[uint64]manticoreOp
 
 	indexed     atomic.Uint64
 	dropped     atomic.Uint64
@@ -222,10 +262,11 @@ type manticoreOp struct {
 // manticoreDoc is one source row as the table stores it.
 type manticoreDoc struct {
 	id, fileKey, clientKey uint64
-	hash                   string
+	hashHi, hashLo         int64
 	size                   uint64
 	name, title, artist    string
-	album, typ, ext, codec string
+	album, ext, codec      string
+	typeCode               uint32
 	length, bitrate        uint32
 	complete, online       bool
 	timeOffer              int64
@@ -244,21 +285,26 @@ func NewManticoreEngine(inner Engine, cfg ManticoreConfig) (*ManticoreEngine, er
 	if err != nil {
 		return nil, fmt.Errorf("manticore: opening %s: %w", cfg.DSN, err)
 	}
-	// The writer and the reconcile pass hold one connection each; searches are
-	// short. Manticore is less forgiving than MySQL about a large idle pool.
-	db.SetMaxOpenConns(8)
-	db.SetMaxIdleConns(4)
+	db.SetMaxOpenConns(cfg.Connections)
+	db.SetMaxIdleConns(cfg.Connections)
 	db.SetConnMaxLifetime(time.Hour)
+	db.SetConnMaxIdleTime(manticoreConnMaxIdleTime)
 	_, mongo := inner.(*MongoDBEngine)
-	return &ManticoreEngine{
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	m := &ManticoreEngine{
 		Engine:           inner,
 		cfg:              cfg,
+		queryOpts:        parseManticoreQueryOpts(cfg.TableOptions),
 		db:               db,
 		guard:            newDBGuard("manticore", cfg.Guard, mysqlOutage),
 		bumpOnDisconnect: mongo,
 		queue:            make(chan manticoreOp, cfg.QueueSize),
 		stop:             make(chan struct{}),
-	}, nil
+		stopCtx:          stopCtx,
+		stopCancel:       stopCancel,
+	}
+	_, _ = rand.Read(m.keySecret[:])
+	return m, nil
 }
 
 // UnwrapEngine returns the engine underneath any wrapper that has one, for a
@@ -302,10 +348,11 @@ func (m *ManticoreEngine) Init() error {
 	return nil
 }
 
-// Close stops the writer after it has written what is queued, then closes the
-// database engine.
+// Close stops the writer (draining up to manticoreCloseDrainTimeout), cancels any
+// in-flight reconcile or ed3k rebuild, then closes the database engine.
 func (m *ManticoreEngine) Close() error {
 	m.closeOnce.Do(func() {
+		m.stopCancel()
 		close(m.stop)
 		m.wg.Wait()
 		_ = m.db.Close()
@@ -315,17 +362,21 @@ func (m *ManticoreEngine) Close() error {
 
 func (m *ManticoreEngine) AddFile(file File, info ClientInfo) {
 	m.Engine.AddFile(file, info)
-	m.enqueue(manticoreOp{docs: offerDocs([]File{file}, info, time.Now())})
+	m.clearReconcileOp(m.key(info.Hash))
+	m.enqueue(manticoreOp{docs: m.offerDocs([]File{file}, info, time.Now())})
 }
 
 func (m *ManticoreEngine) AddFiles(files []File, info ClientInfo) {
 	m.Engine.AddFiles(files, info)
-	m.enqueue(manticoreOp{docs: offerDocs(files, info, time.Now())})
+	m.clearReconcileOp(m.key(info.Hash))
+	m.enqueue(manticoreOp{docs: m.offerDocs(files, info, time.Now())})
 }
 
 func (m *ManticoreEngine) Disconnect(info ClientInfo) {
 	m.Engine.Disconnect(info)
-	m.enqueue(manticoreOp{offline: true, clientKey: manticoreKey(info.Hash), at: time.Now().Unix()})
+	op := manticoreOp{offline: true, clientKey: m.key(info.Hash), at: time.Now().Unix()}
+	m.recordReconcileOp(op)
+	m.enqueue(op)
 }
 
 // UpdateClient runs the database's update, then moves the client's documents to the
@@ -333,7 +384,9 @@ func (m *ManticoreEngine) Disconnect(info ClientInfo) {
 func (m *ManticoreEngine) UpdateClient(oldID uint32, oldPort uint16, info ClientInfo) error {
 	err := m.Engine.UpdateClient(oldID, oldPort, info)
 	if len(info.Hash) > 0 {
-		m.enqueue(manticoreOp{readdress: true, clientKey: manticoreKey(info.Hash), srcID: info.ID, srcPort: info.Port})
+		op := manticoreOp{readdress: true, clientKey: m.key(info.Hash), srcID: info.ID, srcPort: info.Port}
+		m.recordReconcileOp(op)
+		m.enqueue(op)
 	}
 	return err
 }
@@ -344,7 +397,9 @@ func (m *ManticoreEngine) ReleaseOrphans(held func(hash []byte) bool) ([][]byte,
 	released, err := m.Engine.ReleaseOrphans(held)
 	now := time.Now().Unix()
 	for _, h := range released {
-		m.enqueue(manticoreOp{offline: true, clientKey: manticoreKey(h), at: now})
+		op := manticoreOp{offline: true, clientKey: m.key(h), at: now}
+		m.recordReconcileOp(op)
+		m.enqueue(op)
 	}
 	return released, err
 }
@@ -382,7 +437,7 @@ func (m *ManticoreEngine) FindBySearch(expr *SearchExpr) []File {
 	}
 	// The same guard the database engines apply, so a search does not answer
 	// differently depending on which of them ran it.
-	if SearchNeedsScan(expr, manticoreMinInfix) {
+	if SearchNeedsScan(expr, m.queryOpts.minInfix) {
 		return nil
 	}
 	files, supported, err := m.searchTree(expr)
@@ -465,6 +520,15 @@ func (c ManticoreConfig) withDefaults() ManticoreConfig {
 	if c.TableOptions == "" {
 		c.TableOptions = DefaultManticoreTableOptions
 	}
+	if c.Columnar {
+		lower := strings.ToLower(c.TableOptions)
+		if !strings.Contains(lower, "engine=") {
+			c.TableOptions += " engine='columnar'"
+		}
+		if !strings.Contains(lower, "docstore_compression=") {
+			c.TableOptions += " docstore_compression='lz4'"
+		}
+	}
 	if c.Timeout <= 0 {
 		c.Timeout = DefaultManticoreTimeout
 	}
@@ -474,7 +538,43 @@ func (c ManticoreConfig) withDefaults() ManticoreConfig {
 	if c.QueueSize <= 0 {
 		c.QueueSize = DefaultManticoreQueueSize
 	}
+	if c.Connections <= 0 {
+		c.Connections = DefaultManticoreConnections
+	}
 	return c
+}
+
+// parseManticoreQueryOpts derives min_infix_len and infix_fields from TableOptions.
+func parseManticoreQueryOpts(tableOptions string) manticoreQueryOpts {
+	opts := manticoreQueryOpts{minInfix: manticoreMinInfix}
+	lower := strings.ToLower(tableOptions)
+	if idx := strings.Index(lower, "min_infix_len"); idx >= 0 {
+		rest := lower[idx+len("min_infix_len"):]
+		if _, after, ok := strings.Cut(rest, "="); ok {
+			after = strings.TrimLeft(after, " \t'\"")
+			end := 0
+			for end < len(after) && after[end] >= '0' && after[end] <= '9' {
+				end++
+			}
+			if n, err := strconv.Atoi(after[:end]); err == nil && n > 0 {
+				opts.minInfix = n
+			}
+		}
+	}
+	if idx := strings.Index(lower, "infix_fields"); idx >= 0 {
+		rest := lower[idx+len("infix_fields"):]
+		if _, after, ok := strings.Cut(rest, "="); ok {
+			after = strings.TrimLeft(after, " \t")
+			if len(after) > 0 && (after[0] == '\'' || after[0] == '"') {
+				q := after[0]
+				if end := strings.IndexByte(after[1:], q); end >= 0 {
+					fields := strings.TrimSpace(after[1 : 1+end])
+					opts.infixNameOnly = fields == "name"
+				}
+			}
+		}
+	}
+	return opts
 }
 
 // manticoreDSN fixes up a DSN for Manticore. It has no prepared statements, so
@@ -512,9 +612,15 @@ func (m *ManticoreEngine) setup(ctx context.Context) error {
 	if _, err := m.db.ExecContext(ctx, manticoreStateStatement(m.cfg.Table)); err != nil {
 		return fmt.Errorf("manticore: creating table %s: %w", manticoreStateTable(m.cfg.Table), err)
 	}
-	// The database engines start with every source offline, and so does the index.
-	if _, err := m.db.ExecContext(ctx, "UPDATE "+m.cfg.Table+" SET online = 0 WHERE online = 1"); err != nil {
-		return fmt.Errorf("manticore: resetting the online flags of %s: %w", m.cfg.Table, err)
+	if err := m.ensureKeySecret(ctx); err != nil {
+		return err
+	}
+	// The database engines start with every source offline, and so does the index
+	// (unless KeepOnline is set during a graceful handover).
+	if !m.cfg.KeepOnline {
+		if _, err := m.db.ExecContext(ctx, "UPDATE "+m.cfg.Table+" SET online = 0 WHERE online = 1"); err != nil {
+			return fmt.Errorf("manticore: resetting the online flags of %s: %w", m.cfg.Table, err)
+		}
 	}
 	// Manticore answers MAX over an empty table with no row at all, not a NULL.
 	var pass sql.NullInt64
@@ -557,55 +663,61 @@ func (m *ManticoreEngine) writeLoop() {
 	ticker := time.NewTicker(manticoreFlushInterval)
 	defer ticker.Stop()
 	var pending []manticoreDoc
-	flush := func() {
+	flush := func(ctx context.Context) {
 		if len(pending) > 0 {
-			m.write(pending)
+			m.writeCtx(ctx, pending)
 			pending = pending[:0]
 		}
 	}
-	handle := func(op manticoreOp) {
+	handle := func(ctx context.Context, op manticoreOp) {
 		if op.offline {
-			flush()
-			m.markOffline(op)
+			flush(ctx)
+			m.markOfflineCtx(ctx, op)
 			return
 		}
 		if op.readdress {
-			flush()
-			m.readdress(op)
+			flush(ctx)
+			m.readdressCtx(ctx, op)
 			return
 		}
 		pending = append(pending, op.docs...)
 		if len(pending) >= m.cfg.BatchSize {
-			flush()
+			flush(ctx)
 		}
 	}
 	for {
 		select {
 		case op := <-m.queue:
-			handle(op)
+			handle(m.stopCtx, op)
 		case <-ticker.C:
-			flush()
+			flush(m.stopCtx)
 		case <-m.stop:
-			for {
+			drainCtx, cancel := context.WithTimeout(context.Background(), manticoreCloseDrainTimeout)
+			defer cancel()
+			for drainCtx.Err() == nil {
 				select {
 				case op := <-m.queue:
-					handle(op)
+					handle(drainCtx, op)
 				default:
-					flush()
+					flush(drainCtx)
 					return
 				}
 			}
+			return
 		}
 	}
 }
 
 // reconcileLoop runs a pass when one is due, one per interval after it, and one
-// whenever a write was lost. With retrySetup it first waits for Manticore to come
-// up.
+// whenever a write was lost (with exponential backoff if dirty reconciles fail).
+// With retrySetup it first waits for Manticore to come up.
 func (m *ManticoreEngine) reconcileLoop(retrySetup bool) {
 	defer m.wg.Done()
-	if retrySetup && !m.retrySetup() {
-		return
+	if retrySetup {
+		if !m.retrySetup() {
+			return
+		}
+		m.ed3kOnSetup()
 	}
 	first, scheduled := m.firstPassDelay(time.Now())
 	if scheduled && first > 0 {
@@ -623,20 +735,30 @@ func (m *ManticoreEngine) reconcileLoop(retrySetup bool) {
 	} else {
 		timer.Stop()
 	}
-	dirty := time.NewTicker(manticoreDirtyCheck)
+	dirtyDelay := manticoreDirtyCheck
+	dirty := time.NewTimer(dirtyDelay)
 	defer dirty.Stop()
 	for {
 		select {
 		case <-m.stop:
 			return
 		case <-due:
-			m.reconcile()
+			if m.reconcile() {
+				dirtyDelay = manticoreDirtyCheck
+			}
 			due = m.scheduleNextPass(timer)
 		case <-dirty.C:
 			if m.dirty.Load() {
-				m.reconcile()
+				if m.reconcile() {
+					dirtyDelay = manticoreDirtyCheck
+				} else {
+					dirtyDelay = min(dirtyDelay*2, manticoreDirtyMaxBackoff)
+				}
 				due = m.scheduleNextPass(timer)
+			} else {
+				dirtyDelay = manticoreDirtyCheck
 			}
+			dirty.Reset(dirtyDelay)
 		}
 	}
 }
@@ -652,7 +774,7 @@ func (m *ManticoreEngine) retrySetup() bool {
 			return false
 		case <-ticker.C:
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), manticoreSetupTimeout)
+		ctx, cancel := context.WithTimeout(m.stopCtx, manticoreSetupTimeout)
 		err := m.setup(ctx)
 		cancel()
 		switch {
@@ -665,20 +787,42 @@ func (m *ManticoreEngine) retrySetup() bool {
 			logging.Errorf("%v; searches keep running on the database", err)
 			return false
 		}
+		if m.stopCtx.Err() != nil {
+			return false
+		}
 		m.setError(err)
 		logging.Debugf("manticore: still unreachable: %v", err)
 	}
 }
 
+func (m *ManticoreEngine) recordReconcileOp(op manticoreOp) {
+	m.reconcileMu.Lock()
+	if m.reconciling {
+		if m.reconcileOps == nil {
+			m.reconcileOps = map[uint64]manticoreOp{}
+		}
+		m.reconcileOps[op.clientKey] = op
+	}
+	m.reconcileMu.Unlock()
+}
+
+func (m *ManticoreEngine) clearReconcileOp(clientKey uint64) {
+	m.reconcileMu.Lock()
+	if m.reconciling && m.reconcileOps != nil {
+		delete(m.reconcileOps, clientKey)
+	}
+	m.reconcileMu.Unlock()
+}
+
 // reconcile rewrites every source of the database into the index under a new
 // pass number, then deletes the documents no pass reached: those the database
-// no longer has. A document an offer writes while the pass runs carries the new
-// number or a time_offer after the start, so it survives the delete either way.
-func (m *ManticoreEngine) reconcile() {
+// no longer has. Any Disconnect/UpdateClient that raced with BrowseSources is
+// replayed at the end so stale snapshots never resurrect offline clients.
+func (m *ManticoreEngine) reconcile() bool {
 	browser, ok := m.Engine.(SourceBrowser)
 	if !ok {
 		logging.Warnf("manticore: the storage engine cannot list its sources, so the index is never reconciled")
-		return
+		return false
 	}
 	pass := m.pass.Add(1)
 	start := time.Now()
@@ -686,26 +830,40 @@ func (m *ManticoreEngine) reconcile() {
 	m.passWritten.Store(0)
 	m.passStarted.Store(start.UnixNano())
 	defer m.passStarted.Store(0)
+
+	m.reconcileMu.Lock()
+	m.reconciling = true
+	m.reconcileOps = map[uint64]manticoreOp{}
+	m.reconcileMu.Unlock()
+	defer func() {
+		m.reconcileMu.Lock()
+		m.reconciling = false
+		m.reconcileOps = nil
+		m.reconcileMu.Unlock()
+	}()
+
 	var cursor []byte
 	written := 0
 	for {
 		select {
 		case <-m.stop:
-			return
+			return false
 		default:
 		}
 		sources, next, err := browser.BrowseSources(cursor, MaxBrowsePage)
 		if err != nil {
 			m.lost(0, fmt.Errorf("reconcile pass %d: reading sources: %w", pass, err))
-			return
+			return false
 		}
 		docs := make([]manticoreDoc, len(sources))
 		for i, s := range sources {
-			docs[i] = sourceDoc(s)
+			docs[i] = m.sourceDoc(s)
 		}
-		if err := m.replace(docs, pass); err != nil {
-			m.lost(0, fmt.Errorf("reconcile pass %d: %w", pass, err))
-			return
+		if err := m.replaceCtx(m.stopCtx, docs, pass); err != nil {
+			if m.stopCtx.Err() == nil {
+				m.lost(0, fmt.Errorf("reconcile pass %d: %w", pass, err))
+			}
+			return false
 		}
 		written += len(docs)
 		m.passWritten.Add(uint64(len(docs)))
@@ -714,13 +872,33 @@ func (m *ManticoreEngine) reconcile() {
 		}
 		cursor = next
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), manticoreWriteTimeout)
+	// Replay any Disconnect/UpdateClient that happened while BrowseSources ran.
+	m.reconcileMu.Lock()
+	replays := make([]manticoreOp, 0, len(m.reconcileOps))
+	for _, op := range m.reconcileOps {
+		replays = append(replays, op)
+	}
+	m.reconcileMu.Unlock()
+	for _, op := range replays {
+		if m.stopCtx.Err() != nil {
+			return false
+		}
+		if op.offline {
+			m.markOfflineCtx(m.stopCtx, op)
+		} else if op.readdress {
+			m.readdressCtx(m.stopCtx, op)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(m.stopCtx, manticoreWriteTimeout)
 	defer cancel()
 	res, err := m.db.ExecContext(ctx, "DELETE FROM "+m.cfg.Table+" WHERE pass < ? AND time_offer < ?",
-		pass, start.Unix())
+		uint32(pass), start.Unix())
 	if err != nil {
-		m.lost(0, fmt.Errorf("reconcile pass %d: deleting orphans: %w", pass, err))
-		return
+		if m.stopCtx.Err() == nil {
+			m.lost(0, fmt.Errorf("reconcile pass %d: deleting orphans: %w", pass, err))
+		}
+		return false
 	}
 	orphans, _ := res.RowsAffected()
 	finished := ManticorePass{Number: pass, Written: uint64(written), Orphans: orphans,
@@ -737,6 +915,7 @@ func (m *ManticoreEngine) reconcile() {
 	m.statusMu.Unlock()
 	logging.Infof("manticore: reconcile pass %d wrote %d source(s) and removed %d orphan(s) in %s",
 		pass, written, orphans, time.Since(start).Round(time.Millisecond))
+	return true
 }
 
 // enqueue hands an op to the writer, or drops it when the queue is full: an offer
@@ -754,18 +933,24 @@ func (m *ManticoreEngine) enqueue(op manticoreOp) {
 
 // write stores a batch under the current pass.
 func (m *ManticoreEngine) write(docs []manticoreDoc) {
+	m.writeCtx(m.stopCtx, docs)
+}
+
+func (m *ManticoreEngine) writeCtx(parent context.Context, docs []manticoreDoc) {
 	if !m.up.Load() {
 		m.dropped.Add(uint64(len(docs)))
 		m.dirty.Store(true)
 		return
 	}
-	if err := m.replace(docs, m.pass.Load()); err != nil {
-		m.lost(len(docs), err)
+	if err := m.replaceCtx(parent, docs, m.pass.Load()); err != nil {
+		if parent.Err() == nil {
+			m.lost(len(docs), err)
+		}
 	}
 }
 
 // markOffline mirrors a disconnect.
-func (m *ManticoreEngine) markOffline(op manticoreOp) {
+func (m *ManticoreEngine) markOfflineCtx(parent context.Context, op manticoreOp) {
 	if !m.up.Load() {
 		m.dirty.Store(true)
 		return
@@ -773,26 +958,26 @@ func (m *ManticoreEngine) markOffline(op manticoreOp) {
 	statement := "UPDATE " + m.cfg.Table + " SET online = 0 WHERE client_key = ?"
 	args := []any{op.clientKey}
 	if m.bumpOnDisconnect {
-		statement = "UPDATE " + m.cfg.Table + " SET online = 0, time_offer = ? WHERE client_key = ?"
+		statement = "UPDATE " + m.cfg.Table + " SET online = 0, time_offer = ? WHERE client_key = ? AND online = 1"
 		args = []any{op.at, op.clientKey}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), manticoreWriteTimeout)
+	ctx, cancel := context.WithTimeout(parent, manticoreWriteTimeout)
 	defer cancel()
-	if _, err := m.db.ExecContext(ctx, statement, args...); err != nil {
+	if _, err := m.db.ExecContext(ctx, statement, args...); err != nil && parent.Err() == nil {
 		m.lost(1, fmt.Errorf("marking a client offline: %w", err))
 	}
 }
 
 // readdress mirrors UpdateClient.
-func (m *ManticoreEngine) readdress(op manticoreOp) {
+func (m *ManticoreEngine) readdressCtx(parent context.Context, op manticoreOp) {
 	if !m.up.Load() {
 		m.dirty.Store(true)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), manticoreWriteTimeout)
+	ctx, cancel := context.WithTimeout(parent, manticoreWriteTimeout)
 	defer cancel()
 	if _, err := m.db.ExecContext(ctx, "UPDATE "+m.cfg.Table+" SET src_id = ?, src_port = ? WHERE client_key = ?",
-		op.srcID, op.srcPort, op.clientKey); err != nil {
+		op.srcID, op.srcPort, op.clientKey); err != nil && parent.Err() == nil {
 		m.lost(1, fmt.Errorf("moving a client to a new address: %w", err))
 	}
 }
@@ -800,19 +985,24 @@ func (m *ManticoreEngine) readdress(op manticoreOp) {
 // replace writes documents, BatchSize to a statement. REPLACE, because a re-offer
 // rewrites the same (file, client) document and Manticore has no upsert.
 func (m *ManticoreEngine) replace(docs []manticoreDoc, pass uint64) error {
-	const columns = "id, name, title, artist, album, file_key, file_hash, size, client_key, type, ext, codec, " +
+	return m.replaceCtx(context.Background(), docs, pass)
+}
+
+func (m *ManticoreEngine) replaceCtx(parent context.Context, docs []manticoreDoc, pass uint64) error {
+	const columns = "id, name, title, artist, album, file_key, hash_hi, hash_lo, size, client_key, type, ext, codec, " +
 		"length, bitrate, complete, online, time_offer, src_id, src_port, pass"
-	const row = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	const row = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	p32 := uint32(pass)
 	for start := 0; start < len(docs); start += m.cfg.BatchSize {
 		batch := docs[start:min(start+m.cfg.BatchSize, len(docs))]
-		args := make([]any, 0, 20*len(batch))
+		args := make([]any, 0, 21*len(batch))
 		for _, d := range batch {
-			args = append(args, d.id, d.name, d.title, d.artist, d.album, d.fileKey, d.hash, clampInt64(d.size),
-				d.clientKey, d.typ, d.ext, d.codec, d.length, d.bitrate, boolToTinyInt(d.complete),
-				boolToTinyInt(d.online), d.timeOffer, d.srcID, d.srcPort, pass)
+			args = append(args, d.id, d.name, d.title, d.artist, d.album, d.fileKey, d.hashHi, d.hashLo,
+				clampInt64(d.size), d.clientKey, d.typeCode, d.ext, d.codec, d.length, d.bitrate,
+				boolToTinyInt(d.complete), boolToTinyInt(d.online), d.timeOffer, d.srcID, d.srcPort, p32)
 		}
 		statement := "REPLACE INTO " + m.cfg.Table + " (" + columns + ") VALUES " + sqlRows(row, len(batch))
-		ctx, cancel := context.WithTimeout(context.Background(), manticoreWriteTimeout)
+		ctx, cancel := context.WithTimeout(parent, manticoreWriteTimeout)
 		_, err := m.db.ExecContext(ctx, statement, args...)
 		cancel()
 		if err != nil {
@@ -828,17 +1018,19 @@ func (m *ManticoreEngine) replace(docs []manticoreDoc, pass uint64) error {
 // over all of them, as the database's counter refresh counts them.
 func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File, err error) {
 	var where []string
-	var args []any
+	var whereArgs []any
 	if query.match != "" {
 		where = append(where, "MATCH(?)")
-		args = append(args, query.match)
+		whereArgs = append(whereArgs, query.match)
 	}
 	if query.filter != "" {
 		where = append(where, query.filter)
-		args = append(args, query.args...)
+		whereArgs = append(whereArgs, query.args...)
 	}
+	having, havingArgs := query.having()
+
 	var sb strings.Builder
-	sb.WriteString("SELECT name, file_hash, size, type, title, artist, album, length, bitrate, codec, " +
+	sb.WriteString("SELECT name, hash_hi, hash_lo, size, type, title, artist, album, length, bitrate, codec, " +
 		"src_id, src_port, online, COUNT(*) AS sources, SUM(complete) AS completed, WEIGHT() AS w FROM ")
 	sb.WriteString(m.cfg.Table)
 	if len(where) > 0 {
@@ -846,16 +1038,21 @@ func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File,
 		sb.WriteString(strings.Join(where, " AND "))
 	}
 	sb.WriteString(" GROUP BY file_key WITHIN GROUP ORDER BY online DESC, time_offer DESC")
-	having, havingArgs := query.having()
 	if having != "" {
 		sb.WriteString(" HAVING ")
 		sb.WriteString(having)
-		args = append(args, havingArgs...)
 	}
 	// Ranked by relevance, then by how widely the file is shared: the database
 	// engines return an arbitrary 1000 of a large match, this the best 1000.
 	fmt.Fprintf(&sb, " ORDER BY w DESC, sources DESC LIMIT %d OPTION max_matches=%d, max_query_time=%d, %s",
 		limit, limit, m.cfg.Timeout.Milliseconds(), manticoreFieldWeights)
+	if m.cfg.ExpansionLimit > 0 {
+		fmt.Fprintf(&sb, ", expansion_limit=%d", m.cfg.ExpansionLimit)
+	}
+
+	args := make([]any, 0, len(whereArgs)+len(havingArgs))
+	args = append(args, whereArgs...)
+	args = append(args, havingArgs...)
 
 	ctx, done, err := m.guard.acquire(m.cfg.Timeout + time.Second)
 	if err != nil {
@@ -866,29 +1063,31 @@ func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	postFilter := query.agg != nil && having == ""
+	defer func() {
+		if cerr := rows.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	postFilter := query.needsAggPostFilter()
 	var out []File
 	for rows.Next() {
 		var (
 			f                  File
-			hash               string
+			hashHi, hashLo     int64
+			typeCode           uint32
 			online             int
 			sources, completed uint64
 			weight             sql.RawBytes
 		)
-		if err := rows.Scan(&f.Name, &hash, &f.Size, &f.Type, &f.Title, &f.Artist, &f.Album, &f.Runtime,
+		if err := rows.Scan(&f.Name, &hashHi, &hashLo, &f.Size, &typeCode, &f.Title, &f.Artist, &f.Album, &f.Runtime,
 			&f.Bitrate, &f.Codec, &f.SourceID, &f.SourcePort, &online, &sources, &completed, &weight); err != nil {
 			return nil, err
 		}
 		if postFilter && !query.agg.matches(sources, completed) {
 			continue
 		}
-		raw, err := hex.DecodeString(hash)
-		if err != nil {
-			continue
-		}
-		f.Hash = raw
+		f.Hash = joinHash128(hashHi, hashLo)
+		f.Type = manticoreFileTypeName(typeCode)
 		f.Sources = uint32(min(sources, math.MaxUint32))
 		f.Completed = uint32(min(completed, math.MaxUint32))
 		// Only an online source is one a client can be sent to; the database engines
@@ -928,13 +1127,47 @@ func (m *ManticoreEngine) readFinishedPass(ctx context.Context) (ManticorePass, 
 		Took: time.Duration(tookMs) * time.Millisecond, Finished: time.Unix(finished, 0)}, nil
 }
 
+// ensureKeySecret loads the persistent keyed-BLAKE3 secret from <table>_state
+// (row manticoreSecretID), creating the column and saving the generated secret if
+// absent so document/file/client keys survive restarts without exposing unkeyed hashes.
+func (m *ManticoreEngine) ensureKeySecret(ctx context.Context) error {
+	stateTable := manticoreStateTable(m.cfg.Table)
+	var secretHex string
+	err := m.db.QueryRowContext(ctx, "SELECT key_secret FROM "+stateTable+" WHERE id = ?", manticoreSecretID).Scan(&secretHex)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// Older state tables may lack key_secret; add it in place and retry.
+		if _, aerr := m.db.ExecContext(ctx, "ALTER TABLE "+stateTable+" ADD COLUMN key_secret string"); aerr != nil {
+			return fmt.Errorf("manticore: reading key_secret from %s: %w", stateTable, err)
+		}
+		err = sql.ErrNoRows
+	}
+	if err == nil {
+		if raw, derr := hex.DecodeString(secretHex); derr == nil && len(raw) == 32 {
+			m.keyMu.Lock()
+			copy(m.keySecret[:], raw)
+			m.keyMu.Unlock()
+			return nil
+		}
+	}
+	m.keyMu.RLock()
+	encoded := hex.EncodeToString(m.keySecret[:])
+	m.keyMu.RUnlock()
+	_, err = m.db.ExecContext(ctx, "REPLACE INTO "+stateTable+
+		" (id, pass, written, orphans, took_ms, finished, key_secret) VALUES (?, 0, 0, 0, 0, 0, ?)",
+		manticoreSecretID, encoded)
+	if err != nil {
+		return fmt.Errorf("manticore: saving key_secret to %s: %w", stateTable, err)
+	}
+	return nil
+}
+
 // storeFinishedPass records a pass that finished, so the next start knows the
 // table is complete.
 func (m *ManticoreEngine) storeFinishedPass(p ManticorePass) error {
-	ctx, cancel := context.WithTimeout(context.Background(), manticoreWriteTimeout)
+	ctx, cancel := context.WithTimeout(m.stopCtx, manticoreWriteTimeout)
 	defer cancel()
 	_, err := m.db.ExecContext(ctx, "REPLACE INTO "+manticoreStateTable(m.cfg.Table)+
-		" (id, pass, written, orphans, took_ms, finished) VALUES (?, ?, ?, ?, ?, ?)",
+		" (id, pass, written, orphans, took_ms, finished, key_secret) VALUES (?, ?, ?, ?, ?, ?, '')",
 		manticoreStateID, p.Number, p.Written, p.Orphans, p.Took.Milliseconds(), p.Finished.Unix())
 	if err != nil {
 		return fmt.Errorf("manticore: recording pass %d as finished: %w", p.Number, err)
@@ -995,11 +1228,11 @@ func (m *ManticoreEngine) warn(format string, args ...any) {
 
 // offerDocs turns one client's offer into documents, normalized exactly as the
 // database engines store it.
-func offerDocs(files []File, info ClientInfo, now time.Time) []manticoreDoc {
+func (m *ManticoreEngine) offerDocs(files []File, info ClientInfo, now time.Time) []manticoreDoc {
 	batch := prepareOfferBatch(files)
 	docs := make([]manticoreDoc, len(batch))
 	for i, f := range batch {
-		docs[i] = sourceDoc(IndexedSource{
+		docs[i] = m.sourceDoc(IndexedSource{
 			File:       f,
 			ClientHash: info.Hash,
 			ClientID:   info.ID,
@@ -1012,23 +1245,26 @@ func offerDocs(files []File, info ClientInfo, now time.Time) []manticoreDoc {
 }
 
 // sourceDoc is the document of one source row.
-func sourceDoc(s IndexedSource) manticoreDoc {
+func (m *ManticoreEngine) sourceDoc(s IndexedSource) manticoreDoc {
 	f := s.File
 	var size [8]byte
 	binary.BigEndian.PutUint64(size[:], f.Size)
+	hi, lo, _ := splitHash128(f.Hash)
+	typeCode, _ := manticoreFileType(f.Type)
 	return manticoreDoc{
-		id:        manticoreKey(f.Hash, size[:], s.ClientHash),
-		fileKey:   manticoreKey(f.Hash, size[:]),
-		clientKey: manticoreKey(s.ClientHash),
-		hash:      hex.EncodeToString(f.Hash),
+		id:        m.key(f.Hash, size[:], s.ClientHash),
+		fileKey:   m.key(f.Hash, size[:]),
+		clientKey: m.key(s.ClientHash),
+		hashHi:    hi,
+		hashLo:    lo,
 		size:      f.Size,
 		name:      f.Name,
 		title:     f.Title,
 		artist:    f.Artist,
 		album:     f.Album,
-		typ:       f.Type,
+		typeCode:  typeCode,
 		ext:       NormalizeExt(f.Name),
-		codec:     f.Codec,
+		codec:     strings.ToLower(f.Codec),
 		length:    f.Runtime,
 		bitrate:   f.Bitrate,
 		complete:  f.Completed > 0,
@@ -1039,16 +1275,22 @@ func sourceDoc(s IndexedSource) manticoreDoc {
 	}
 }
 
-// manticoreKey derives a document id or grouping key: FNV-1a over the parts,
-// kept positive and non-zero because Manticore stores both as signed bigints and
-// reserves id 0. The parts are fixed-width where it matters (a 16-byte hash, an
-// 8-byte size), so no two different inputs run together into one.
-func manticoreKey(parts ...[]byte) uint64 {
-	h := fnv.New64a()
+// key derives a document id or grouping key using keyed BLAKE3 with length-prefixed
+// parts, kept positive and non-zero for Manticore's signed bigint ids.
+func (m *ManticoreEngine) key(parts ...[]byte) uint64 {
+	m.keyMu.RLock()
+	secret := m.keySecret
+	m.keyMu.RUnlock()
+	h := blake3.New(8, secret[:])
+	var lenBuf [4]byte
 	for _, p := range parts {
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(p)))
+		_, _ = h.Write(lenBuf[:])
 		_, _ = h.Write(p)
 	}
-	key := h.Sum64() & math.MaxInt64
+	var out [8]byte
+	h.Sum(out[:0])
+	key := binary.LittleEndian.Uint64(out[:]) & math.MaxInt64
 	if key == 0 {
 		return 1
 	}
@@ -1058,9 +1300,30 @@ func manticoreKey(parts ...[]byte) uint64 {
 // searchTree runs a tree on Manticore. A tree one statement cannot state because
 // an OR joins a keyword and an attribute (`ed2k::<hash> OR word`) is run as one
 // statement per side of the top-level ORs and the results merged; anything else
-// Manticore cannot state reports supported false.
+// Manticore cannot state reports supported false. All OR branches are validated
+// (and fan-out capped) before any query runs.
 func (m *ManticoreEngine) searchTree(expr *SearchExpr) (files []File, supported bool, err error) {
-	query, outcome := buildManticoreQuery(expr)
+	branches := 0
+	if !m.canSearchTree(expr, &branches) {
+		return nil, false, nil
+	}
+	return m.runSearchTree(expr)
+}
+
+func (m *ManticoreEngine) canSearchTree(expr *SearchExpr, branches *int) bool {
+	_, outcome := buildManticoreQueryOpts(expr, m.queryOpts)
+	if outcome != manticoreUnsupported {
+		*branches++
+		return *branches <= manticoreMaxORBranches
+	}
+	if expr == nil || expr.Kind != SearchOr {
+		return false
+	}
+	return m.canSearchTree(expr.Left, branches) && m.canSearchTree(expr.Right, branches)
+}
+
+func (m *ManticoreEngine) runSearchTree(expr *SearchExpr) (files []File, supported bool, err error) {
+	query, outcome := buildManticoreQueryOpts(expr, m.queryOpts)
 	switch outcome {
 	case manticoreEmpty:
 		return nil, true, nil
@@ -1071,11 +1334,11 @@ func (m *ManticoreEngine) searchTree(expr *SearchExpr) (files []File, supported 
 	if expr.Kind != SearchOr {
 		return nil, false, nil
 	}
-	left, supported, err := m.searchTree(expr.Left)
+	left, supported, err := m.runSearchTree(expr.Left)
 	if !supported || err != nil {
 		return nil, supported, err
 	}
-	right, supported, err := m.searchTree(expr.Right)
+	right, supported, err := m.runSearchTree(expr.Right)
 	if !supported || err != nil {
 		return nil, supported, err
 	}

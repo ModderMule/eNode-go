@@ -50,8 +50,11 @@ type banList struct {
 
 	// saveMu orders the writes of the ban file: the snapshot is taken and written under
 	// it, so two changes cannot land on disk in the wrong order.
-	saveMu sync.Mutex
-	path   string
+	saveMu    sync.Mutex
+	path      string
+	asyncOnce sync.Once
+	saveCh    chan struct{}
+	asyncWG   sync.WaitGroup
 }
 
 func newBanList(path string) *banList {
@@ -59,6 +62,38 @@ func newBanList(path string) *banList {
 }
 
 func (b *banList) add(userHash []byte, ip net.IP, d time.Duration, reason string) {
+	b.addInMemory(userHash, ip, d, reason)
+	b.save()
+}
+
+func (b *banList) addAsync(userHash []byte, ip net.IP, d time.Duration, reason string) {
+	b.addInMemory(userHash, ip, d, reason)
+	if b.path == "" {
+		return
+	}
+	b.asyncOnce.Do(func() {
+		b.saveCh = make(chan struct{}, 1)
+		go func() {
+			for range b.saveCh {
+				b.save()
+				b.asyncWG.Done()
+			}
+		}()
+	})
+	b.asyncWG.Add(1)
+	select {
+	case b.saveCh <- struct{}{}:
+	default:
+		// A save is already queued and will pick up the latest snapshot.
+		b.asyncWG.Done()
+	}
+}
+
+func (b *banList) flush() {
+	b.asyncWG.Wait()
+}
+
+func (b *banList) addInMemory(userHash []byte, ip net.IP, d time.Duration, reason string) {
 	rec := banRecord{until: b.now().Add(d), reason: cleanReason(reason)}
 	b.mu.Lock()
 	if k := hashKey(userHash); k != "" {
@@ -68,7 +103,6 @@ func (b *banList) add(userHash []byte, ip net.IP, d time.Duration, reason string
 		b.entries[k] = rec
 	}
 	b.mu.Unlock()
-	b.save()
 }
 
 func (b *banList) banned(userHash []byte, ip net.IP) bool {

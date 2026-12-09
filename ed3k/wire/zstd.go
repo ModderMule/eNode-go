@@ -31,6 +31,11 @@ func Decompress(body []byte) ([]byte, error) {
 	framed := make([]byte, 0, len(body)+4)
 	framed = append(framed, zstdMagic...)
 	framed = append(framed, body...)
+	return decompressFramed(framed)
+}
+
+// decompressFramed inflates a zstd frame that already begins with zstdMagic.
+func decompressFramed(framed []byte) ([]byte, error) {
 	var h zstd.Header
 	if err := h.Decode(framed); err != nil || h.Skippable {
 		return nil, ErrNotOneFrame

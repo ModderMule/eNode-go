@@ -174,5 +174,6 @@ func NewEngine(cfg Config) (Engine, error) {
 	if !cfg.Manticore.Enabled {
 		return engine, nil
 	}
+	cfg.Manticore.KeepOnline = cfg.KeepOnline
 	return NewManticoreEngine(engine, cfg.Manticore)
 }

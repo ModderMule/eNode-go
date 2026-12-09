@@ -39,9 +39,10 @@ type Config struct {
 	// NoAssert is accepted for config compatibility with the Node original but is
 	// an intentional no-op: Go bounds-checks every slice/array access, so there is
 	// no assertion layer to disable. Kept so an existing YAML with the key loads.
-	NoAssert bool   `yaml:"noAssert"`
-	LogLevel string `yaml:"logLevel"`
-	LogFile  string `yaml:"logFile"`
+	NoAssert   bool   `yaml:"noAssert"`
+	LogLevel   string `yaml:"logLevel"`
+	LogFile    string `yaml:"logFile"`
+	logFileSet bool
 	// LogRotate bounds the size of LogFile.
 	LogRotate LogRotateConfig `yaml:"logRotate"`
 	// PIDFile is where the server writes its process id once it serves, and where
@@ -1054,13 +1055,18 @@ func (c CleanupConfig) KeepZeroSourceFilesOrDefault() bool {
 }
 
 type MySQLConfig struct {
-	Database      string `yaml:"database"`
-	Host          string `yaml:"host"`
-	Port          int    `yaml:"port"`
-	User          string `yaml:"user"`
-	Pass          string `yaml:"pass"`
-	Connections   int    `yaml:"connections"`
-	DeadlockDelay int    `yaml:"deadlockDelay"`
+	Database               string `yaml:"database"`
+	Host                   string `yaml:"host"`
+	Port                   int    `yaml:"port"`
+	User                   string `yaml:"user"`
+	Pass                   string `yaml:"pass"`
+	Connections            int    `yaml:"connections"`
+	MaxIdleConns           int    `yaml:"maxIdleConns"`
+	ConnMaxLifetimeMinutes int    `yaml:"connMaxLifetimeMinutes"`
+	ConnMaxIdleTimeSeconds int    `yaml:"connMaxIdleTimeSeconds"`
+	TLS                    string `yaml:"tls"`
+	SkipFullTextIndex      bool   `yaml:"skipFullTextIndex"`
+	DeadlockDelay          int    `yaml:"deadlockDelay"`
 	// SchemaFile is the DDL applied on first connect when the tables are missing.
 	// Relative to the working directory; defaults to misc/enode.sql.
 	SchemaFile string `yaml:"schemaFile"`
@@ -1073,10 +1079,13 @@ type MySQLConfig struct {
 }
 
 type MongoDBConfig struct {
-	Host     string `yaml:"host"`
-	Port     int    `yaml:"port"`
-	Database string `yaml:"database"`
-	URI      string `yaml:"uri"`
+	Host                   string `yaml:"host"`
+	Port                   int    `yaml:"port"`
+	Database               string `yaml:"database"`
+	URI                    string `yaml:"uri"`
+	MinPoolSize            uint64 `yaml:"minPoolSize"`
+	MaxConnIdleTimeSeconds int    `yaml:"maxConnIdleTimeSeconds"`
+	SkipFullTextIndex      bool   `yaml:"skipFullTextIndex"`
 }
 
 // ManticoreConfig is storage.manticore. Read at startup.
@@ -1088,10 +1097,13 @@ type ManticoreConfig struct {
 	Table string `yaml:"table"`
 	// TableOptions follow the column list of the CREATE TABLE. Changing them needs
 	// a start with -reindex-manticore.
-	TableOptions string `yaml:"tableOptions"`
-	TimeoutMs    int    `yaml:"timeoutMs"`
-	BatchSize    int    `yaml:"batchSize"`
-	QueueSize    int    `yaml:"queueSize"`
+	TableOptions   string `yaml:"tableOptions"`
+	TimeoutMs      int    `yaml:"timeoutMs"`
+	BatchSize      int    `yaml:"batchSize"`
+	QueueSize      int    `yaml:"queueSize"`
+	Connections    int    `yaml:"connections"`
+	Columnar       bool   `yaml:"columnar"`
+	ExpansionLimit int    `yaml:"expansionLimit"`
 	// ReconcileIntervalMinutes is a *int so that an explicit 0, which turns the
 	// periodic pass off, is told apart from an absent key, which is the default.
 	ReconcileIntervalMinutes *int `yaml:"reconcileIntervalMinutes"`
@@ -1118,6 +1130,28 @@ func (c ManticoreConfig) FallbackToEngineOrDefault() bool {
 	return boolOrDefault(c.FallbackToEngine, true)
 }
 
+func yamlNodeChild(node *yaml.Node, key string) *yaml.Node {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
+		node = node.Content[0]
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return node.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func yamlNodeHasKey(node *yaml.Node, key string) bool {
+	return yamlNodeChild(node, key) != nil
+}
+
 func Load(path string) (Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -1126,6 +1160,11 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(b, &root); err == nil {
+		cfg.logFileSet = yamlNodeHasKey(&root, "logFile")
+		cfg.Memory.keepPercentSet = yamlNodeHasKey(yamlNodeChild(&root, "memory"), "keepPercent")
 	}
 	if err := setDefaults(&cfg); err != nil {
 		return Config{}, err
@@ -1162,7 +1201,7 @@ func setDefaults(cfg *Config) error {
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
 	}
-	if cfg.LogFile == "" {
+	if cfg.LogFile == "" && !cfg.logFileSet {
 		cfg.LogFile = "logs/enode.log"
 	}
 	if cfg.PIDFile == "" {
@@ -1481,14 +1520,17 @@ func (c Config) StorageEngineConfig() storage.Config {
 		mongoTimeout = storage.DefaultGuardOpTimeout
 	}
 	mysqlCfg := storage.MySQLConfig{
-		Host:            c.Storage.MySQL.Host,
-		Port:            c.Storage.MySQL.Port,
-		User:            c.Storage.MySQL.User,
-		Pass:            c.Storage.MySQL.Pass,
-		Database:        c.Storage.MySQL.Database,
-		MaxOpenConns:    c.Storage.MySQL.Connections,
-		MaxIdleConns:    c.Storage.MySQL.Connections / 2,
-		ConnMaxLifetime: 5 * time.Minute,
+		Host:              c.Storage.MySQL.Host,
+		Port:              c.Storage.MySQL.Port,
+		User:              c.Storage.MySQL.User,
+		Pass:              c.Storage.MySQL.Pass,
+		Database:          c.Storage.MySQL.Database,
+		MaxOpenConns:      c.Storage.MySQL.Connections,
+		MaxIdleConns:      c.Storage.MySQL.MaxIdleConns,
+		ConnMaxLifetime:   time.Duration(c.Storage.MySQL.ConnMaxLifetimeMinutes) * time.Minute,
+		ConnMaxIdleTime:   time.Duration(c.Storage.MySQL.ConnMaxIdleTimeSeconds) * time.Second,
+		TLS:               c.Storage.MySQL.TLS,
+		SkipFullTextIndex: c.Storage.MySQL.SkipFullTextIndex,
 		// deadlockDelay was parsed from YAML and then dropped here, so the option
 		// had no effect anywhere in the program.
 		DeadlockDelay: time.Duration(c.Storage.MySQL.DeadlockDelay) * time.Millisecond,
@@ -1501,10 +1543,13 @@ func (c Config) StorageEngineConfig() storage.Config {
 		mongoURI = fmt.Sprintf("mongodb://%s:%d", c.Storage.MongoDB.Host, c.Storage.MongoDB.Port)
 	}
 	mongoCfg := storage.MongoConfig{
-		URI:      mongoURI,
-		Database: c.Storage.MongoDB.Database,
-		Timeout:  mongoTimeout,
-		Guard:    guard,
+		URI:               mongoURI,
+		Database:          c.Storage.MongoDB.Database,
+		Timeout:           mongoTimeout,
+		MinPoolSize:       c.Storage.MongoDB.MinPoolSize,
+		MaxConnIdleTime:   time.Duration(c.Storage.MongoDB.MaxConnIdleTimeSeconds) * time.Second,
+		SkipFullTextIndex: c.Storage.MongoDB.SkipFullTextIndex,
+		Guard:             guard,
 	}
 	mc := c.Storage.Manticore
 	manticoreCfg := storage.ManticoreConfig{
@@ -1515,6 +1560,9 @@ func (c Config) StorageEngineConfig() storage.Config {
 		Timeout:           time.Duration(mc.TimeoutMs) * time.Millisecond,
 		BatchSize:         mc.BatchSize,
 		QueueSize:         mc.QueueSize,
+		Connections:       mc.Connections,
+		Columnar:          mc.Columnar,
+		ExpansionLimit:    mc.ExpansionLimit,
 		ReconcileInterval: time.Duration(mc.ReconcileIntervalMinutesOrDefault()) * time.Minute,
 		FallbackToEngine:  mc.FallbackToEngineOrDefault(),
 		Guard:             guard,

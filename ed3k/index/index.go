@@ -254,7 +254,7 @@ func (x *Index) search(ctx context.Context, req *ed3kpb.KadRequest, target [16]b
 		q := req.Search
 		page, err := x.cfg.Store.SearchEd3kKeywords(ctx, target, storage.Ed3kQuery{
 			All: q.All, None: q.None, MinSize: q.MinSize, MaxSize: q.MaxSize, MinSources: q.MinSources, Ext: q.Ext,
-			Exts: q.Exts, MinDuration: q.MinDuration, MinBitrate: q.MinBitrate, Codec: q.Codec,
+			Exts: q.Exts, MinDuration: q.MinDuration, MinBitrate: q.MinBitrate, Codec: codecOf(q.Codec),
 		}, offset, MaxPerAnswer, now)
 		if err != nil {
 			return nil, nil, err
@@ -402,7 +402,7 @@ func (x *Index) bindSource(src *ed3kpb.Peer, p Peer, host, site string, now time
 	}
 	if len(claimed) > 0 {
 		ep, ok, err := ident.DecodeEndpoint(claimed)
-		if err != nil || !ok || ep.Addr().Is4() == !v4 || !ident.AcceptableEndpoint(ep, x.cfg.Named) {
+		if err != nil || !ok || ep.Addr().Is4() == v4 || !ident.AcceptableEndpoint(ep, x.cfg.Named) {
 			return rec, false
 		}
 	}
@@ -579,7 +579,8 @@ func codecOf(c string) string {
 }
 
 func hasExtensionField(r *ed3kpb.Record) bool {
-	return r.OnAir != nil || r.Joint != nil || r.Part != nil || r.Gates != nil || r.Alias != nil
+	return r.OnAir != nil || r.Joint != nil || r.Part != nil || r.Gates != nil ||
+		r.Alias != nil || r.Name != nil || r.Claim != nil
 }
 
 // usesSigner reports whether a Store of kind is checked under `signer`: the
@@ -588,16 +589,18 @@ func hasExtensionField(r *ed3kpb.Record) bool {
 func usesSigner(kind ed3kpb.Kind) bool {
 	switch kind {
 	case ed3kpb.Kind_KEYWORD, ed3kpb.Kind_NOTE, ed3kpb.Kind_HEAD, ed3kpb.Kind_MEMBER, ed3kpb.Kind_HIDDEN,
-		ed3kpb.Kind_PART, ed3kpb.Kind_ANON, ed3kpb.Kind_GATE, ed3kpb.Kind_ALIAS:
+		ed3kpb.Kind_PART, ed3kpb.Kind_ANON, ed3kpb.Kind_GATE, ed3kpb.Kind_ALIAS,
+		ed3kpb.Kind_NAME, ed3kpb.Kind_CLAIM:
 		return true
 	}
 	return false
 }
 
-// otherRecords lists the record fields of kinds this node does not store: head
-// (5), members (7), sealed (9), anon (10), aliases (11).
+// otherRecords lists the record fields of kinds this node does not store: http
+// (4), head (5), members (7), sealed (9), anon (10), aliases (11), links (12),
+// names (13), mail (15).
 func otherRecords(s *ed3kpb.Store) []struct{} {
-	n := len(s.Members) + len(s.Aliases)
+	n := len(s.Http) + len(s.Members) + len(s.Aliases) + len(s.Links) + len(s.Names) + len(s.Mail)
 	if s.Head != nil {
 		n++
 	}

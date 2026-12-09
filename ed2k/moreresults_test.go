@@ -80,10 +80,10 @@ func TestMoreResultsExpire(t *testing.T) {
 	client.handleED2K(OpSearchRequest, searchFor(t, "paging-"))
 	_ = conn.takeWritten()
 	kept := client.pendingResults.Load()
-	if kept == nil || len(kept.rows) != 40 {
+	if kept == nil || kept.count != 40 {
 		t.Fatalf("pending = %v, want 40 rows", kept)
 	}
-	t.Logf("output: pending=%d expires in %s", len(kept.rows), time.Until(kept.expires).Round(time.Second))
+	t.Logf("output: pending=%d expires in %s", kept.count, time.Until(kept.expires).Round(time.Second))
 
 	client.dropExpiredResults(kept.expires.Add(-time.Second))
 	t.Logf("input: sweep before the deadline; output: pending=%d", len(client.pendingRows()))
@@ -97,7 +97,7 @@ func TestMoreResultsExpire(t *testing.T) {
 	}
 
 	// Expired rows not yet swept: the More handler checks the deadline itself.
-	client.pendingResults.Store(&pendingSearch{rows: kept.rows, expires: time.Now().Add(-time.Second)})
+	client.keepPendingResults(kept.rows(), time.Now().Add(-time.Second))
 	client.handleED2K(OpQueryMoreResult, NewBufferFromBytes(nil))
 	count, more, _ := decodeSearchResult(t, conn.takeWritten())
 	t.Logf("input: More after the deadline; output: count=%d more=0x%02x", count, more)
@@ -118,7 +118,7 @@ func TestMoreResultsKeepDeadlineAcrossPages(t *testing.T) {
 	_ = conn.takeWritten()
 	second := client.pendingResults.Load()
 	t.Logf("output: deadline after search=%s, after More=%s, pending=%d",
-		first.Format(time.RFC3339Nano), second.expires.Format(time.RFC3339Nano), len(second.rows))
+		first.Format(time.RFC3339Nano), second.expires.Format(time.RFC3339Nano), second.count)
 	if !second.expires.Equal(first) {
 		t.Fatal("a More request moved the deadline")
 	}

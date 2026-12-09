@@ -37,6 +37,9 @@ type sessionExporter struct {
 func (e *sessionExporter) Quiesce() error {
 	e.quiesced = time.Now()
 	e.d.tcpGate.Close()
+	if e.d.udpGate != nil {
+		e.d.udpGate.Close()
+	}
 	e.parked = e.d.runtime.ParkSessions(parkTimeout)
 	if e.parked.Stragglers > 0 {
 		logging.Warnf("handoff: %d session(s) did not park within %s and were dropped", e.parked.Stragglers, parkTimeout)
@@ -98,6 +101,9 @@ func (e *sessionExporter) Resume() {
 	if e.parked != nil {
 		e.parked.Resume()
 	}
+	if e.d.udpGate != nil {
+		e.d.udpGate.Open()
+	}
 	e.d.tcpGate.Open()
 }
 
@@ -147,6 +153,11 @@ func (i *sessionImporter) Start() {
 	i.restored.Start()
 	i.d.tcpGate.Open()
 	i.d.udpGate.Open()
+	if i.d.startAux != nil {
+		if err := i.d.startAux(); err != nil {
+			logging.Errorf("handoff: starting auxiliary services after commit failed: %v", err)
+		}
+	}
 	if unused := handoff.CloseUnclaimed(); len(unused) > 0 {
 		logging.Infof("handoff: closed inherited sockets this configuration does not use: %v", unused)
 	}
@@ -171,14 +182,29 @@ func watchHandoff(ctx context.Context, d handoffDeps) {
 			case <-ctx.Done():
 				return
 			case <-sig:
+				if d.handoffMu != nil {
+					d.handoffMu.Lock()
+				}
+				if ctx.Err() != nil {
+					if d.handoffMu != nil {
+						d.handoffMu.Unlock()
+					}
+					return
+				}
 				_ = os.Remove(handoffStatusPath(d.pidFile))
-				if err := handOver(d); err != nil {
+				err := handOver(d)
+				if err == nil {
+					d.handedOff.Store(true)
+					d.cancel()
+				}
+				if d.handoffMu != nil {
+					d.handoffMu.Unlock()
+				}
+				if err != nil {
 					logging.Errorf("handoff failed, still serving: %v", err)
 					writeHandoffStatus(d.pidFile, err)
 					continue
 				}
-				d.handedOff.Store(true)
-				d.cancel()
 				return
 			}
 		}

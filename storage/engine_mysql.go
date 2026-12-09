@@ -33,6 +33,12 @@ type MySQLConfig struct {
 	MaxOpenConns    int
 	MaxIdleConns    int
 	ConnMaxLifetime time.Duration
+	ConnMaxIdleTime time.Duration
+	// TLS is the go-sql-driver/mysql tls parameter ("true", "false", "skip-verify", "preferred").
+	TLS string
+	// SkipFullTextIndex drops sources.name_ft on fresh schema creation when Manticore
+	// serves all searches (fallbackToEngine: false), avoiding InnoDB FTS RAM and write overhead.
+	SkipFullTextIndex bool
 	// DeadlockDelay is the base pause between retries of a deadlocked statement,
 	// doubled on each further attempt and randomized; see lockRetryDelay.
 	// AddFile touches files and sources in an order two concurrent offers of the
@@ -69,10 +75,11 @@ const (
 )
 
 type MySQLEngine struct {
-	cfg     MySQLConfig
-	db      *sql.DB
-	guard   *dbGuard
-	servers []Server
+	cfg       MySQLConfig
+	db        *sql.DB
+	guard     *dbGuard
+	serversMu sync.RWMutex
+	servers   []Server
 
 	// offered counts, per clients.id of a connected session, the files it sources
 	// now: what OfferedCount answers without a round-trip. Connect starts it,
@@ -94,11 +101,14 @@ func NewMySQLEngine(cfg MySQLConfig) (*MySQLEngine, error) {
 	if cfg.MaxOpenConns <= 0 {
 		cfg.MaxOpenConns = 10
 	}
-	if cfg.MaxIdleConns < 0 {
-		cfg.MaxIdleConns = 0
+	if cfg.MaxIdleConns <= 0 {
+		cfg.MaxIdleConns = cfg.MaxOpenConns
 	}
 	if cfg.ConnMaxLifetime <= 0 {
-		cfg.ConnMaxLifetime = 5 * time.Minute
+		cfg.ConnMaxLifetime = 30 * time.Minute
+	}
+	if cfg.ConnMaxIdleTime <= 0 {
+		cfg.ConnMaxIdleTime = 2 * time.Minute
 	}
 	if cfg.DeadlockDelay <= 0 {
 		cfg.DeadlockDelay = defaultDeadlockDelay
@@ -172,8 +182,28 @@ const (
 // max_allowed_packet once interpolated falls back to a prepared statement inside
 // the driver.
 func (m *MySQLEngine) dsn() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&charset=utf8mb4,utf8&collation=utf8mb4_unicode_ci&interpolateParams=true&timeout=%s",
-		m.cfg.User, m.cfg.Pass, m.cfg.Host, m.cfg.Port, m.cfg.Database, mysqlDialTimeout)
+	return m.dsnConfig(false).FormatDSN()
+}
+
+func (m *MySQLEngine) dsnConfig(multiStatements bool) *mysqldriver.Config {
+	cfg := mysqldriver.NewConfig()
+	cfg.User = m.cfg.User
+	cfg.Passwd = m.cfg.Pass
+	cfg.Net = "tcp"
+	cfg.Addr = fmt.Sprintf("%s:%d", m.cfg.Host, m.cfg.Port)
+	cfg.DBName = m.cfg.Database
+	cfg.ParseTime = true
+	cfg.Collation = "utf8mb4_unicode_ci"
+	cfg.InterpolateParams = true
+	cfg.Timeout = mysqlDialTimeout
+	cfg.MultiStatements = multiStatements
+	if m.cfg.TLS != "" {
+		cfg.TLSConfig = m.cfg.TLS
+	}
+	cfg.Params = map[string]string{
+		"time_zone": "'+00:00'",
+	}
+	return cfg
 }
 
 func (m *MySQLEngine) ensureDB() error {
@@ -191,6 +221,7 @@ func (m *MySQLEngine) Init() error {
 	db.SetMaxOpenConns(m.cfg.MaxOpenConns)
 	db.SetMaxIdleConns(m.cfg.MaxIdleConns)
 	db.SetConnMaxLifetime(m.cfg.ConnMaxLifetime)
+	db.SetConnMaxIdleTime(m.cfg.ConnMaxIdleTime)
 	// The connect gets a short deadline of its own: an unreachable database should
 	// fail the start quickly. What follows is bounded by startupResetTimeout
 	// instead, because it scales with the tables, not with the network.
@@ -274,16 +305,18 @@ func (m *MySQLEngine) Connect(info ClientInfo) (uint64, error) {
 		return 0, err
 	}
 	defer m.sessions.lock(info.Hash)()
-	_, err := m.exec(
+	res, err := m.exec(
 		`INSERT INTO clients(hash, id_ed2k, ipv4, port, crypt_options, ipv6, ipv6_reachable, online) VALUES(?,?,?,?,?,?,?,1)
-		 ON DUPLICATE KEY UPDATE id_ed2k=VALUES(id_ed2k), ipv4=VALUES(ipv4), port=VALUES(port), crypt_options=VALUES(crypt_options), ipv6=VALUES(ipv6), ipv6_reachable=VALUES(ipv6_reachable), online=1`,
+		 ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id), id_ed2k=VALUES(id_ed2k), ipv4=VALUES(ipv4), port=VALUES(port), crypt_options=VALUES(crypt_options), ipv6=VALUES(ipv6), ipv6_reachable=VALUES(ipv6_reachable), online=1`,
 		info.Hash, info.ID, info.IPv4, info.Port, info.CryptOptions, nullableIPv6(info.IPv6), boolToTinyInt(info.IPv6Reachable),
 	)
 	if err != nil {
 		return 0, err
 	}
 	var id uint64
-	if err := m.queryRow(`SELECT id FROM clients WHERE hash = ? LIMIT 1`, info.Hash).Scan(&id); err != nil {
+	if lastID, lidErr := res.LastInsertId(); lidErr == nil && lastID > 0 {
+		id = uint64(lastID)
+	} else if err := m.queryRow(`SELECT id FROM clients WHERE hash = ? LIMIT 1`, info.Hash).Scan(&id); err != nil {
 		return 0, err
 	}
 	// A client row is reused across sessions and keeps its sources, offline. None
@@ -317,6 +350,7 @@ func (m *MySQLEngine) Disconnect(info ClientInfo) {
 		}
 	}
 	m.offeredMu.Lock()
+	offered, offeredKnown := m.offered[info.StoreID]
 	delete(m.offered, info.StoreID)
 	m.offeredMu.Unlock()
 	// All through execRetry: marking a client's sources offline locks the same
@@ -334,6 +368,7 @@ func (m *MySQLEngine) Disconnect(info ClientInfo) {
 	// offer of one of those files waited behind it. The client row is offline
 	// already, so no lookup returns a source that is still waiting its turn.
 	large := false
+	updatedSources := int64(0)
 	for {
 		var affected int64
 		err := m.execRetry("disconnect sources", func() error {
@@ -349,6 +384,7 @@ func (m *MySQLEngine) Disconnect(info ClientInfo) {
 			logging.Errorf("mysql disconnect sources storeID=%d failed: %v", info.StoreID, err)
 			break
 		}
+		updatedSources += affected
 		if affected < disconnectChunk {
 			break
 		}
@@ -356,8 +392,9 @@ func (m *MySQLEngine) Disconnect(info ClientInfo) {
 	}
 	// A search result names files.source_id/source_port as one source. Left on a
 	// client that is gone, it points at whoever holds that LowID next; clear it on
-	// the files this client offered (the id_client index keeps this to its own).
-	if info.ID == 0 {
+	// the files this client offered. Skip when we know this session never offered
+	// any files and had no online sources.
+	if info.ID == 0 || (offeredKnown && offered == 0 && updatedSources == 0) {
 		return
 	}
 	if large {
@@ -611,17 +648,23 @@ func (m *MySQLEngine) AddFiles(files []File, clientInfo ClientInfo) {
 		if err == nil {
 			continue
 		}
-		if len(chunk) > 1 {
+		if len(chunk) > 1 && isDataFallbackError(err, mysqlOutage) {
 			logging.Warnf("mysql add files batch of %d clientID=%d failed, retrying one by one: %v",
 				len(chunk), clientInfo.StoreID, err)
 			for _, file := range chunk {
 				if err := m.addFilesChunk([]File{file}, clientInfo); err != nil {
 					logMySQLAddFileError(file, clientInfo, err)
+					if !isDataFallbackError(err, mysqlOutage) {
+						return
+					}
 				}
 			}
 			continue
 		}
 		logMySQLAddFileError(chunk[0], clientInfo, err)
+		if !isDataFallbackError(err, mysqlOutage) {
+			return
+		}
 	}
 }
 
@@ -635,7 +678,7 @@ func (m *MySQLEngine) GetSources(fileHash []byte, fileSize uint64) []Source {
 		 INNER JOIN clients c ON c.id = s.id_client
 		 INNER JOIN files f ON f.id = s.id_file
 		 WHERE f.hash = ? AND f.size = ? AND s.online = 1 AND c.online = 1
-		 ORDER BY s.online DESC, s.time_offer DESC
+		 ORDER BY s.time_offer DESC
 		 LIMIT 255`,
 		fileHash, fileSize,
 	)
@@ -657,7 +700,7 @@ func (m *MySQLEngine) GetSourcesByHash(fileHash []byte) []Source {
 		 INNER JOIN clients c ON c.id = s.id_client
 		 INNER JOIN files f ON f.id = s.id_file
 		 WHERE f.hash = ? AND s.online = 1 AND c.online = 1
-		 ORDER BY s.online DESC, s.time_offer DESC
+		 ORDER BY s.time_offer DESC
 		 LIMIT 255`,
 		fileHash,
 	)
@@ -1049,20 +1092,28 @@ func (m *MySQLEngine) FindBySearch(expr *SearchExpr) []File {
 }
 
 func (m *MySQLEngine) ServersCount() int {
+	m.serversMu.RLock()
+	defer m.serversMu.RUnlock()
 	return len(m.servers)
 }
 
 func (m *MySQLEngine) AddServer(server Server) {
+	m.serversMu.Lock()
+	defer m.serversMu.Unlock()
 	m.servers, _ = appendUniqueServer(m.servers, server)
 }
 
 func (m *MySQLEngine) RemoveServer(server Server) bool {
+	m.serversMu.Lock()
+	defer m.serversMu.Unlock()
 	var removed bool
 	m.servers, removed = removeServer(m.servers, server)
 	return removed
 }
 
 func (m *MySQLEngine) ServersAll() []Server {
+	m.serversMu.RLock()
+	defer m.serversMu.RUnlock()
 	return append([]Server(nil), m.servers...)
 }
 
@@ -1148,12 +1199,17 @@ func (m *MySQLEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (C
 }
 
 // staleAffectedFileIDs lists the files that will lose at least one source.
+// Split into a UNION of two indexed branches rather than a cross-table OR over
+// a LEFT JOIN, so both online_time_offer and online_time_login + id_client_online
+// indexes apply instead of scanning the full sources table.
 func (m *MySQLEngine) staleAffectedFileIDs(cutoff time.Time) ([]uint64, error) {
 	rows, err := m.query(
-		`SELECT DISTINCT s.id_file FROM sources s
-		 LEFT JOIN clients c ON c.id = s.id_client
-		 WHERE (s.online = 0 AND s.time_offer < ?)
-		    OR (c.online = 0 AND c.time_login < ?)`,
+		`SELECT DISTINCT id_file FROM sources
+		 WHERE online = 0 AND time_offer < ?
+		 UNION
+		 SELECT DISTINCT s.id_file FROM clients c
+		 INNER JOIN sources s ON s.id_client = c.id
+		 WHERE c.online = 0 AND c.time_login < ?`,
 		cutoff, cutoff,
 	)
 	if err != nil {
@@ -1420,6 +1476,13 @@ func (m *MySQLEngine) ensureSchema(ctx context.Context, db *sql.DB) error {
 	if err := m.applySchema(ctx); err != nil {
 		return err
 	}
+	if m.cfg.SkipFullTextIndex {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE sources DROP INDEX name_ft"); err != nil {
+			return fmt.Errorf("mysql drop sources.name_ft (skipFullTextIndex): %w", err)
+		}
+		logging.Infof("mysql: dropped sources.name_ft full-text index (skipFullTextIndex enabled)")
+		return nil
+	}
 	return m.specializeFulltextIndex(ctx, db)
 }
 
@@ -1487,7 +1550,7 @@ func (m *MySQLEngine) applySchema(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("mysql schema file %q unreadable (needed to create tables on first connect): %w", m.cfg.SchemaFile, err)
 	}
-	db, err := sql.Open("mysql", m.dsn()+"&multiStatements=true")
+	db, err := sql.Open("mysql", m.dsnConfig(true).FormatDSN())
 	if err != nil {
 		return err
 	}
@@ -1653,29 +1716,29 @@ func (m *MySQLEngine) clearResultSourceInChunks(info ClientInfo) {
 }
 
 // setResultSourceInChunks names newID:newPort as the result source of the files of
-// session info.StoreID that name info.ID:info.Port, disconnectChunk source rows at a time.
+// session info.StoreID that name info.ID:info.Port, disconnectChunk file rows at a time.
 func (m *MySQLEngine) setResultSourceInChunks(info ClientInfo, newID uint32, newPort uint16) {
 	after := uint64(0)
 	for {
 		fileIDs := make([]any, 0, disconnectChunk)
 		err := m.execRetry("disconnect result source page", func() error {
 			fileIDs = fileIDs[:0]
-			// By primary key, which the id_client index carries, so a page is an
-			// index range and not a sort of all the client's rows.
+			// Served by files.source_addr (source_id, source_port) with InnoDB's
+			// trailing primary key id, touching only files that still name this address.
 			rows, err := m.query(
-				`SELECT id, id_file FROM sources WHERE id_client = ? AND id > ? ORDER BY id LIMIT ?`,
-				info.StoreID, after, disconnectChunk)
+				`SELECT id FROM files WHERE source_id = ? AND source_port = ? AND id > ? ORDER BY id LIMIT ?`,
+				info.ID, info.Port, after, disconnectChunk)
 			if err != nil {
 				return err
 			}
 			defer rows.Close()
 			last := after
 			for rows.Next() {
-				var id, fileID uint64
-				if err := rows.Scan(&id, &fileID); err != nil {
+				var fileID uint64
+				if err := rows.Scan(&fileID); err != nil {
 					return err
 				}
-				last = id
+				last = fileID
 				fileIDs = append(fileIDs, fileID)
 			}
 			if err := rows.Err(); err != nil {
@@ -1692,11 +1755,12 @@ func (m *MySQLEngine) setResultSourceInChunks(info ClientInfo, newID uint32, new
 			return
 		}
 		args := append([]any{newID, newPort}, fileIDs...)
-		args = append(args, info.ID, info.Port)
+		args = append(args, info.ID, info.Port, info.StoreID)
 		if err := m.execRetry("disconnect result source", func() error {
 			_, err := m.exec(
 				`UPDATE files SET source_id = ?, source_port = ?
-				 WHERE id IN (`+sqlPlaceholders(len(fileIDs))+`) AND source_id = ? AND source_port = ?`,
+				 WHERE id IN (`+sqlPlaceholders(len(fileIDs))+`) AND source_id = ? AND source_port = ?
+				 AND EXISTS (SELECT 1 FROM sources s WHERE s.id_file = files.id AND s.id_client = ?)`,
 				args...)
 			return err
 		}); err != nil {
@@ -1804,8 +1868,30 @@ type guardedRows struct {
 
 func (r *guardedRows) Close() error {
 	err := r.Rows.Close()
-	r.done(r.Rows.Err())
+	reportErr := r.Rows.Err()
+	if reportErr == nil {
+		reportErr = err
+	}
+	r.done(reportErr)
 	return err
+}
+
+// isDataFallbackError reports whether a batch failure looks like a single-record
+// data/constraint error (where per-file fallback helps isolate the bad record)
+// rather than an outage, timeout, cancellation, or guard refusal (where per-file
+// retries would amplify the outage by 200-500x).
+func isDataFallbackError(err error, isOutage func(error) bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrStorageUnavailable) || errors.Is(err, ErrStorageBusy) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if isOutage != nil && isOutage(err) {
+		return false
+	}
+	return true
 }
 
 // guardedRow is the row of MySQLEngine.queryRow.

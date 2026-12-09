@@ -88,13 +88,17 @@ func (c *tcpClient) handleIPv6Update(data *Buffer) {
 		c.info.IPv6 = addr
 		c.info.IPv6Reachable = addr != nil && !probe
 		c.v6Probing, c.v6Probed = false, false
+		c.v6ProbeGen++
 		if addr != nil && probe {
 			dial = c.takeV6DialLocked()
 			capped = !dial
 		}
 	}
+	var probeGen uint32
 	if dial {
 		c.v6Probing = true
+		c.v6ProbeGen++
+		probeGen = c.v6ProbeGen
 	}
 	info := c.info
 	c.infoMu.Unlock()
@@ -109,17 +113,16 @@ func (c *tcpClient) handleIPv6Update(data *Buffer) {
 		c.remoteHost(), net.IP(addr), withdraw, public, changed, dial, capped)
 	switch {
 	case dial:
-		go c.runIPv6Probe(addr)
+		go c.runIPv6Probe(addr, probeGen)
 	case changed && addr != nil && !probe:
 		// Published on trust: the verdict (0x03) is known now.
 		c.sendServerIdent(nil)
 	}
 }
 
-// runIPv6Probe dials addr back and applies the verdict, unless the session's
-// address is no longer addr or the session is gone. The verdict is always about the
-// address it is applied to, however the updates interleave.
-func (c *tcpClient) runIPv6Probe(addr []byte) {
+// runIPv6Probe dials addr back and applies the verdict, unless a newer update or
+// probe generation superseded this one or the session is gone.
+func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
 	reachable := c.server.isIPv6ReachableAt(c, addr)
 
 	// Lock order writeMu → storeMu → infoMu, as promoteSession: writeMu keeps a
@@ -128,13 +131,13 @@ func (c *tcpClient) runIPv6Probe(addr []byte) {
 	defer c.writeMu.Unlock()
 	c.storeMu.Lock()
 	c.infoMu.Lock()
-	if !c.v6Probing || !bytes.Equal(c.info.IPv6, addr) {
+	if !c.v6Probing || c.v6ProbeGen != gen || !bytes.Equal(c.info.IPv6, addr) {
 		c.infoMu.Unlock()
 		c.storeMu.Unlock()
 		return
 	}
 	c.v6Probing = false
-	if c.released || c.handedOff.Load() {
+	if c.released || c.handedOff.Load() || c.server.parking.Load() != nil {
 		c.infoMu.Unlock()
 		c.storeMu.Unlock()
 		return
@@ -164,9 +167,12 @@ func (c *tcpClient) redialHeldIPv6() {
 	}
 	c.infoMu.Lock()
 	var addr []byte
+	var probeGen uint32
 	held := len(c.info.IPv6) == 16 && !c.v6Probing && !c.v6Probed && !c.info.IPv6Reachable
 	if held && c.takeV6DialLocked() {
 		c.v6Probing = true
+		c.v6ProbeGen++
+		probeGen = c.v6ProbeGen
 		addr = c.info.IPv6
 	} else {
 		// Keeps the 16-bit clock within reach of now.
@@ -178,7 +184,7 @@ func (c *tcpClient) redialHeldIPv6() {
 	}
 	logging.Infof("tcp ipv6 held address redial remote=%s ipv6=%s", c.remoteHost(), net.IP(addr))
 	// runIPv6Probe drops the verdict of a session released or handed off meanwhile.
-	go c.runIPv6Probe(addr)
+	go c.runIPv6Probe(addr, probeGen)
 }
 
 // ipv6StatusLocked is the TagIPv6Status bitfield for the session's IPv6: 0 without
@@ -206,7 +212,11 @@ func (c *tcpClient) ipv6StatusLocked() uint8 {
 // It wraps after ~45 days; the status loop refills every session far more often, so
 // two readings that are compared are never that far apart.
 func (c *tcpClient) v6DialClock() uint16 {
-	return uint16(time.Since(c.connectedAt)/time.Minute) + 1
+	v := uint16(time.Since(c.connectedAt)/time.Minute) + 1
+	if v == 0 {
+		return 1
+	}
+	return v
 }
 
 // takeV6DialLocked refills, then spends one dial if any is left. The caller holds

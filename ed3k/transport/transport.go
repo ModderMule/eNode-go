@@ -130,13 +130,17 @@ func Dial(ctx context.Context, pc net.PacketConn, addr net.Addr, priv ed25519.Pr
 // QUICConfig is the QUIC profile; idle is IdleIndex for an index node.
 func QUICConfig(idle time.Duration) *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:          idle,
-		KeepAlivePeriod:         0,
-		HandshakeIdleTimeout:    10 * time.Second,
-		InitialPacketSize:       1200,
-		DisablePathMTUDiscovery: true,
-		MaxIncomingStreams:      MaxStreams,
-		MaxIncomingUniStreams:   -1,
+		MaxIdleTimeout:                 idle,
+		KeepAlivePeriod:                0,
+		HandshakeIdleTimeout:           10 * time.Second,
+		InitialPacketSize:              1200,
+		DisablePathMTUDiscovery:        true,
+		MaxIncomingStreams:             MaxStreams,
+		MaxIncomingUniStreams:          -1,
+		InitialStreamReceiveWindow:     32 << 10,
+		MaxStreamReceiveWindow:         1 << 20,
+		InitialConnectionReceiveWindow: 64 << 10,
+		MaxConnectionReceiveWindow:     2 << 20,
 	}
 }
 

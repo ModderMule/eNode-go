@@ -3,6 +3,7 @@ package serverlink
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,9 +41,10 @@ type CatalogConfig struct {
 	Window int
 	// Timeout bounds one peer's answer.
 	Timeout time.Duration
-	// MaxEntries and TTL size the cache of answers; an entry is one search's
-	// whole list.
+	// MaxEntries, MaxBytes and TTL size the cache of answers; an entry is one
+	// search's whole list.
 	MaxEntries int
+	MaxBytes   int64
 	TTL        time.Duration
 }
 
@@ -59,15 +61,50 @@ type catalogAnswer struct {
 	exact bool
 }
 
+func catalogAnswerBytes(a catalogAnswer) int64 {
+	return meta.ChunkBytes(meta.Chunk{Releases: a.releases}) + 16
+}
+
 // EnableCatalog turns on SearchCatalog. Call it before Start.
 func (s *Searcher) EnableCatalog(cfg CatalogConfig) {
 	if cfg.Window <= 0 {
 		cfg.Window = storage.MaxSearchResults
 	}
-	s.catalog = &catalog{
-		cfg:   cfg,
-		cache: meta.NewValueCache[catalogAnswer](meta.CacheLimits{MaxEntries: cfg.MaxEntries}, cfg.TTL, nil, nil),
+	maxBytes := cfg.MaxBytes
+	if maxBytes <= 0 && cfg.MaxEntries > 0 {
+		maxBytes = defaultCacheMaxBytes
 	}
+	s.catalog = &catalog{
+		cfg: cfg,
+		cache: meta.NewValueCache[catalogAnswer](
+			meta.CacheLimits{MaxEntries: cfg.MaxEntries, MaxBytes: maxBytes},
+			cfg.TTL, nil, catalogAnswerBytes,
+		),
+	}
+}
+
+// CatalogCacheBytes reports the estimated bytes held by the catalog cache.
+func (s *Searcher) CatalogCacheBytes() int64 {
+	if s == nil || s.catalog == nil {
+		return 0
+	}
+	return s.catalog.cache.Bytes()
+}
+
+// CatalogCacheLen reports how many cached answers the catalog cache holds.
+func (s *Searcher) CatalogCacheLen() int {
+	if s == nil || s.catalog == nil {
+		return 0
+	}
+	return s.catalog.cache.Len()
+}
+
+// ShedCatalogCache drops entries from the catalog cache under memory pressure.
+func (s *Searcher) ShedCatalogCache(keep float64) int64 {
+	if s == nil || s.catalog == nil {
+		return 0
+	}
+	return s.catalog.cache.Shed(keep)
 }
 
 // CatalogEnabled reports whether EnableCatalog was called. Nil-receiver safe.
@@ -83,14 +120,25 @@ func (s *Searcher) CatalogEnabled() bool {
 // and a page is the same on every call while the cache holds it. Entries are
 // eD2K files shaped like a Kad row. None names a client: they are built from a
 // file's description and its two counts.
+var errIncompleteCatalog = errors.New("serverlink: incomplete empty catalog answer")
+
 func (s *Searcher) SearchCatalog(ctx context.Context, req *metav1.SearchRequest, k int) (meta.Chunk, error) {
 	if s.catalog == nil {
 		return meta.Chunk{}, meta.ErrCatalogOff
 	}
 	answer, err := s.catalog.cache.Get(ctx, meta.CatalogKey(req), func() (catalogAnswer, error) {
-		return s.catalogAnswer(ctx, req), nil
+		ans := s.catalogAnswer(ctx, req)
+		// Do not cache empty incomplete answers (all peers timed out or failed)
+		// for the full cache TTL.
+		if !ans.exact && len(ans.releases) == 0 {
+			return ans, errIncompleteCatalog
+		}
+		return ans, nil
 	})
 	if err != nil {
+		if errors.Is(err, errIncompleteCatalog) {
+			return meta.Chunk{TotalExact: false}, nil
+		}
 		return meta.Chunk{}, err
 	}
 	start := min(k*meta.ChunkSize, len(answer.releases))

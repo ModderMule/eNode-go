@@ -8,15 +8,15 @@ import (
 )
 
 type LowIDClients struct {
-	mu    sync.Mutex
-	min   uint32
-	max   uint32
-	count uint32
-	// oddCount is how many of count are odd. Kept so a parity-bound Add can tell
-	// that its half of the range is full without scanning it.
-	oddCount    uint32
-	allowLowIDs bool
-	clients     map[uint32]any
+	mu              sync.Mutex
+	min             uint32
+	max             uint32
+	count           uint32
+	oddCount        uint32
+	inRangeCount    uint32
+	inRangeOddCount uint32
+	allowLowIDs     bool
+	clients         map[uint32]any
 }
 
 // LowID parity requests for AddByAddress. Lugdunum eserver and ed2k-server give an
@@ -75,8 +75,26 @@ func (l *LowIDClients) addByKeyLocked(key []byte, client any, parity int) (uint3
 	if parity != LowIDAnyParity {
 		step = 2
 	}
-	for nonce := uint32(0); nonce < span; nonce++ {
-		id := first + step*(hashLowIDSeed(key, nonce)%span)
+	const randomProbes = 16
+	probes := min(span, uint32(randomProbes))
+	var startSlot uint32
+	for nonce := uint32(0); nonce < probes; nonce++ {
+		slot := hashLowIDSeed(key, nonce) % span
+		if nonce == 0 {
+			startSlot = slot
+		}
+		id := first + step*slot
+		if _, ok := l.clients[id]; ok {
+			continue
+		}
+		l.putLocked(id, client)
+		return id, true
+	}
+	// Deterministic linear probe from startSlot guarantees allocation succeeds
+	// whenever any slot in [first, max] is free.
+	for off := uint32(1); off < span; off++ {
+		slot := (startSlot + off) % span
+		id := first + step*slot
 		if _, ok := l.clients[id]; ok {
 			continue
 		}
@@ -163,6 +181,9 @@ func (l *LowIDClients) Restore(id uint32, client any) bool {
 }
 
 func (l *LowIDClients) Remove(id uint32) {
+	if id == 0 {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if _, ok := l.clients[id]; ok {
@@ -170,6 +191,12 @@ func (l *LowIDClients) Remove(id uint32) {
 		l.count--
 		if id&1 == 1 {
 			l.oddCount--
+		}
+		if id >= l.min && id <= l.max {
+			l.inRangeCount--
+			if id&1 == 1 {
+				l.inRangeOddCount--
+			}
 		}
 	}
 }
@@ -179,6 +206,12 @@ func (l *LowIDClients) putLocked(id uint32, client any) {
 	l.count++
 	if id&1 == 1 {
 		l.oddCount++
+	}
+	if id >= l.min && id <= l.max {
+		l.inRangeCount++
+		if id&1 == 1 {
+			l.inRangeOddCount++
+		}
 	}
 }
 
@@ -204,11 +237,11 @@ func (l *LowIDClients) paritySpanLocked(parity int) (first, span uint32) {
 func (l *LowIDClients) usedLocked(parity int) uint32 {
 	switch parity {
 	case LowIDOddParity:
-		return l.oddCount
+		return l.inRangeOddCount
 	case LowIDEvenParity:
-		return l.count - l.oddCount
+		return l.inRangeCount - l.inRangeOddCount
 	default:
-		return l.count
+		return l.inRangeCount
 	}
 }
 

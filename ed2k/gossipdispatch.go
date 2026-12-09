@@ -157,7 +157,7 @@ func (s *ServerRuntime) udpServerListRes(b *Buffer, remote *net.UDPAddr, isIPv6,
 // puts a ServerKey on: measured against the real binary, a plain 0x96 comes back as a
 // 32-byte payload with no key. A plaintext 0x97 is still recorded as a successful
 // contact, since it does prove the peer is alive.
-func (s *ServerRuntime) udpGlobServStatRes(b *Buffer, remote *net.UDPAddr, module string) {
+func (s *ServerRuntime) udpGlobServStatRes(b *Buffer, remote *net.UDPAddr, obfuscated bool, module string) {
 	fields, err := ParseGlobServStatRes(b)
 	if err != nil {
 		logging.Debugf("[module=%s] malformed OP_GLOBSERVSTATRES from %s: %v", module, remote, err)
@@ -173,32 +173,65 @@ func (s *ServerRuntime) udpGlobServStatRes(b *Buffer, remote *net.UDPAddr, modul
 			module, remote, fields.Challenge, fields.Users, fields.Files)
 		return
 	}
-	// Either outstanding challenge is a valid match. A round fires the plain 0x96 and the
-	// obfuscated ping back to back and their replies arrive independently on different
-	// sockets, so requiring the phase-2 value alone would reject every plain 0x97 — and
-	// requiring the phase-1 value alone would reject every keyed reply.
-	matches := fields.Challenge == peer.OurChallenge ||
-		(peer.PlainChallenge != 0 && fields.Challenge == peer.PlainChallenge)
+	var matches bool
+	if obfuscated {
+		matches = fields.Challenge == peer.OurChallenge ||
+			(peer.PlainChallenge != 0 && fields.Challenge == peer.PlainChallenge)
+	} else {
+		// Plaintext 0x97 cannot establish a ServerKey or advance a peer to peerKeyed;
+		// only a matching plain phase-1 challenge counts as a liveness pong.
+		fields.Extended = false
+		fields.ServerKey = 0
+		matches = peer.PlainChallenge != 0 && fields.Challenge == peer.PlainChallenge
+	}
 	g.NoteStatRes(remote.IP, fields, matches)
 }
 
 // udpServerDescRes handles an inbound 0xA3 — a peer answering our name/description
-// probe. A valid reply is the admission test that promotes the peer; a malformed one
-// leaves it where it is, matching eserver's "(bad name)"/"(bad desc)" rejections.
-func (s *ServerRuntime) udpServerDescRes(b *Buffer, remote *net.UDPAddr, module string) {
+// probe. Requires an obfuscated reply from a keyed peer, and when the extended
+// form carries a challenge it must match one we sent to that peer.
+func (s *ServerRuntime) udpServerDescRes(b *Buffer, remote *net.UDPAddr, obfuscated bool, module string) {
+	if !obfuscated {
+		logging.Debugf("[module=%s] ignoring non-obfuscated OP_SERVER_DESC_RES from %s", module, remote)
+		return
+	}
 	d, err := ParseServerDesc(b)
 	if err != nil {
 		logging.Debugf("[module=%s] malformed OP_SERVER_DESC_RES from %s: %v", module, remote, err)
 		return
 	}
-	if g := s.gossip(); g != nil {
-		// Only a reply that passed the admission test may say where the peer's search
-		// service is, and every reply says it afresh: a peer that stops advertising
-		// stops being called.
-		if g.NoteDescription(remote.IP, d.Name, d.Desc) {
-			g.NoteServerSearch(remote.IP, d.ServerSearch)
-			g.NoteEd3k(remote.IP, d.Ed3k)
+	g := s.gossip()
+	if g == nil {
+		return
+	}
+	peer, known := g.PeerByIP(remote.IP)
+	if !known || peer.State < peerKeyed {
+		logging.Debugf("[module=%s] ignoring OP_SERVER_DESC_RES from unkeyed server %s", module, remote)
+		return
+	}
+	if d.HasChallenge {
+		challenges := g.PingChallengesFor(remote.IP)
+		if len(challenges) > 0 {
+			matched := false
+			for _, ch := range challenges {
+				if d.Challenge == ch {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				logging.Debugf("[module=%s] ignoring OP_SERVER_DESC_RES from %s: challenge 0x%08x mismatch",
+					module, remote, d.Challenge)
+				return
+			}
 		}
+	}
+	// Only a reply that passed the admission test may say where the peer's search
+	// service is, and every reply says it afresh: a peer that stops advertising
+	// stops being called.
+	if g.NoteDescription(remote.IP, d.Name, d.Desc) {
+		g.NoteServerSearch(remote.IP, d.ServerSearch)
+		g.NoteEd3k(remote.IP, d.Ed3k)
 	}
 }
 
@@ -259,6 +292,9 @@ func GossipSeedsFromServers(servers []storage.Server) []PeerAddr {
 type ServerDesc struct {
 	Name string
 	Desc string
+	// Challenge is the echoed 32-bit challenge from an extended 0xA3 reply.
+	Challenge    uint32
+	HasChallenge bool
 	// ServerSearch is where its server-to-server search service is, when the reply
 	// carried the tags. Only the extended form can.
 	ServerSearch ServerSearchAdvert
@@ -290,9 +326,9 @@ func ParseServerDesc(b *Buffer) (ServerDesc, error) {
 	start := b.Pos()
 
 	if b.Remaining() >= 8 {
-		if _, e := b.GetUInt32LE(); e == nil {
+		if ch, e := b.GetUInt32LE(); e == nil {
 			if tags, e := b.GetTags(); e == nil {
-				var d ServerDesc
+				d := ServerDesc{Challenge: ch, HasChallenge: true}
 				var gotName bool
 				for _, t := range tags {
 					s, ok := t.Value.(string)

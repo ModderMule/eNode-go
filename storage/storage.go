@@ -60,21 +60,21 @@ const offerBatchSize = 500
 const disconnectChunk = 1000
 
 type ClientInfo struct {
-	ID    uint32
-	IPv4  uint32
-	Port  uint16
-	Hash  []byte
-	LowID bool
+	Hash []byte
+	// IPv6 is the client's public IPv6 as 16 network-order bytes, or nil. Learned
+	// from the CT_MOD_IP_V6 login tag or a v6-family connection.
+	IPv6 []byte
 	// StoreID is the storage primary key for this client (clients.id, a
 	// bigint unsigned), assigned by Connect. uint64 per the project's PK rule.
 	StoreID uint64
+	ID      uint32
+	IPv4    uint32
+	Port    uint16
+	LowID   bool
 	// CryptOptions holds the client's obfuscation capabilities as the eMule
 	// OP_FOUNDSOURCES_OBFU byte: 0x01 supports, 0x02 requests, 0x04 requires crypt.
 	// Parsed from the CT_SERVER_FLAGS login tag and re-published per source.
 	CryptOptions byte
-	// IPv6 is the client's public IPv6 as 16 network-order bytes, or nil. Learned
-	// from the CT_MOD_IP_V6 login tag or a v6-family connection.
-	IPv6 []byte
 	// IPv6Reachable is set once the server has verified the client answers on its
 	// IPv6:port. Only a reachable v6 is published as a source.
 	IPv6Reachable bool
@@ -921,27 +921,34 @@ func (m *MemoryEngine) putSourceLocked(head uint32, src memSource) (had bool) {
 		return false
 	}
 	more := m.more[head]
-	taken := -1
-	if same(&rec.first) {
-		taken = 0
-	}
 	had = own != 0 && rec.first.peer.storeID == own
-	for i := range more {
-		if taken < 0 && same(&more[i]) {
-			taken = i + 1
-		}
-		had = had || (own != 0 && more[i].peer.storeID == own)
-	}
-	switch {
-	case taken == 0:
+	firstMatch := same(&rec.first)
+	if firstMatch {
 		m.forgetOfferLocked(rec.first.peer.storeID, own, head)
-		rec.first = more[0]
-		more = slices.Delete(more, 0, 1)
-	case taken > 0:
-		m.forgetOfferLocked(more[taken-1].peer.storeID, own, head)
-		more = slices.Delete(more, taken-1, taken)
 	}
-	m.more[head] = append(more, src)
+	kept := more[:0]
+	for i := range more {
+		if own != 0 && more[i].peer.storeID == own {
+			had = true
+		}
+		if same(&more[i]) {
+			m.forgetOfferLocked(more[i].peer.storeID, own, head)
+			continue
+		}
+		kept = append(kept, more[i])
+	}
+	clear(more[len(kept):])
+	if firstMatch {
+		if len(kept) == 0 {
+			rec.first = src
+			delete(m.more, head)
+			rec.flags &^= recMore
+			return had
+		}
+		rec.first = kept[0]
+		kept = slices.Delete(kept, 0, 1)
+	}
+	m.more[head] = append(kept, src)
 	return had
 }
 
@@ -1291,7 +1298,7 @@ func (m *MemoryEngine) maintainIndexLocked() {
 		m.free = append(m.free, m.dead...)
 		m.dead = m.dead[:0]
 	}
-	if m.names.needsRebuild() {
+	if m.names.needsRebuild() || (len(m.free) > 1024 && len(m.free) > m.recs.len()/4) {
 		m.rebuildIndexLocked()
 	}
 }
@@ -1316,9 +1323,11 @@ func (m *MemoryEngine) rebuildIndexLocked() {
 		}
 		m.names.indexName(uint32(id), rec.name)
 	}
+	files := make(map[[hashLen]byte]uint32, len(m.files))
 	for key, head := range m.files {
-		m.files[key] = renumber[head] - 1
+		files[key] = renumber[head] - 1
 	}
+	m.files = files
 	more := make(map[uint32][]memSource, len(m.more))
 	for head, sources := range m.more {
 		more[renumber[head]-1] = sources

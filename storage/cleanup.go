@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"sync"
 	"time"
 
 	"enode/logging"
@@ -24,7 +25,9 @@ func StartCleanup(engine Engine, interval, maxAge time.Duration, opts CleanupOpt
 		maxAge = defaultCleanupMaxAge
 	}
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -36,7 +39,11 @@ func StartCleanup(engine Engine, interval, maxAge time.Duration, opts CleanupOpt
 			}
 		}
 	}()
-	return func() { close(stop) }
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(stop) })
+		<-done
+	}
 }
 
 const (

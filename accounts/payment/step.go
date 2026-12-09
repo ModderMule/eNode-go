@@ -343,6 +343,10 @@ func (s *Step) handleCheckout(w http.ResponseWriter, r *http.Request, portal acc
 		portal.Redirect(w, r, "/account/login", "")
 		return
 	}
+	if acct.State == storage.AccountDisabled {
+		portal.Redirect(w, r, "/account", accounts.CodeDisabled)
+		return
+	}
 	page := accounts.StepPath(s.id)
 	if !portal.CheckCSRF(r) {
 		portal.Redirect(w, r, page, accounts.CodeInvalidForm)
@@ -401,7 +405,7 @@ func (s *Step) handleReturn(w http.ResponseWriter, r *http.Request, portal accou
 		portal.Redirect(w, r, "/account", "")
 		return
 	}
-	credited, err := s.reconcile(r.Context(), &p, true)
+	credited, err := s.reconcileWithInterval(r.Context(), &p, false, returnFetchInterval)
 	switch {
 	case err != nil:
 		portal.Redirect(w, r, "/account", CodeUnavailable)
@@ -468,10 +472,16 @@ func (s *Step) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+const returnFetchInterval = 5 * time.Second
+
 // reconcile fetches p from its provider when due (always when force), stores a
 // changed status, and grants the plan once when p is paid. It reports whether this
 // call granted it. p is updated in place.
 func (s *Step) reconcile(ctx context.Context, p *storage.Payment, force bool) (bool, error) {
+	return s.reconcileWithInterval(ctx, p, force, fetchInterval)
+}
+
+func (s *Step) reconcileWithInterval(ctx context.Context, p *storage.Payment, force bool, interval time.Duration) (bool, error) {
 	if p.ExternalID == "" {
 		return false, nil
 	}
@@ -481,7 +491,7 @@ func (s *Step) reconcile(ctx context.Context, p *storage.Payment, force bool) (b
 	if p.Status == storage.PaymentPaid {
 		return s.credit(ctx, p)
 	}
-	if !p.Status.Open() || !s.due(p.ID, force, fetchInterval) {
+	if !p.Status.Open() || !s.due(p.ID, force, interval) {
 		return false, nil
 	}
 	provider, ok := s.providers[p.Provider]
@@ -550,13 +560,16 @@ func (s *Step) recheckRefund(ctx context.Context, p *storage.Payment, force bool
 	default:
 		return nil
 	}
-	p.Status = res.Status
-	if err := s.host.Store().UpdatePayment(ctx, p); err != nil {
-		return err
-	}
+	// MarkPaymentRevoked BEFORE flipping p.Status so a transient DB error on
+	// MarkPaymentRevoked leaves p.Status == PaymentPaid and remains retryable.
 	won, err := s.host.Store().MarkPaymentRevoked(ctx, p.ID, s.host.Now())
 	if err != nil || !won {
 		return err
+	}
+	p.Status = res.Status
+	if err := s.host.Store().UpdatePayment(ctx, p); err != nil {
+		logging.Warnf("payment %s: payment %d marked revoked, but recording status %s failed: %v",
+			s.id, p.ID, p.Status, err)
 	}
 	logging.Infof("payment %s: payment %d (%s %s) was %s after crediting; revoking %d days from account %d",
 		s.id, p.ID, p.Provider, p.ExternalID, p.Status, p.PeriodDays, p.AccountID)

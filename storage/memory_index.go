@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unsafe"
 )
 
 // nameIndex is the memory engine's inverted index over file names. It narrows a
@@ -24,8 +25,11 @@ import (
 // under the read lock.
 type nameIndex struct {
 	vocab map[string]uint32
-	// words[wid] is the word, sharing its bytes with the vocab key.
+	// words[wid] is the word, sharing its bytes with the vocab key in arena.
 	words []string
+	// arena holds immutable byte chunks backing words and vocab keys so adding
+	// millions of words does not allocate millions of tiny heap strings.
+	arena [][]byte
 	// post[wid] is the sorted list of file ids whose name has the word.
 	post [][]uint32
 	// tails holds out-of-order ids of a long posting list (see add), kept sorted and
@@ -36,9 +40,12 @@ type nameIndex struct {
 	grams map[uint32][]uint32
 	// entries counts posting entries, live the words of the names files hold now.
 	// The difference is what renames left behind: stale entries the re-check filters
-	// out and a rebuild drops.
-	entries, live int
+	// out and a rebuild drops. emptyWords counts words whose posting lists were
+	// emptied by deletions so churn triggers a rebuild too.
+	entries, live, emptyWords int
 }
+
+const vocabArenaChunk = 64 << 10
 
 const (
 	// postingInlineMax is the longest posting list that takes an out-of-order id by
@@ -148,13 +155,23 @@ func (x *nameIndex) purge(dead func(uint32) bool) {
 		}
 		x.tails[wid] = kept
 	}
+	empty := 0
+	for wid, ids := range x.post {
+		if len(ids) == 0 && len(x.tails[uint32(wid)]) == 0 {
+			empty++
+		}
+	}
+	x.emptyWords = empty
 }
 
-// needsRebuild reports whether renames have left so many stale entries that
-// rebuilding from the live names is worth it.
+// needsRebuild reports whether renames or deletions have left so many stale entries
+// or dead words that rebuilding from the live names is worth it.
 func (x *nameIndex) needsRebuild() bool {
 	stale := x.entries - x.live
-	return stale > 1024 && stale > x.entries/4
+	if stale > 1024 && stale > x.entries/4 {
+		return true
+	}
+	return x.emptyWords > 1024 && x.emptyWords > len(x.words)/4
 }
 
 // candidates returns the ids expr can match, ascending and without duplicates, or
@@ -288,12 +305,31 @@ func (x *nameIndex) wordsContaining(run string) []uint32 {
 	return out
 }
 
+// internWord copies w into the append-only byte arena so all vocabulary strings
+// live in a handful of pointer-free chunks instead of per-word heap allocations.
+func (x *nameIndex) internWord(w string) string {
+	if len(w) == 0 {
+		return ""
+	}
+	n := len(x.arena)
+	if n == 0 || cap(x.arena[n-1])-len(x.arena[n-1]) < len(w) {
+		chunk := make([]byte, 0, max(vocabArenaChunk, len(w)))
+		x.arena = append(x.arena, chunk)
+		n++
+	}
+	chunk := x.arena[n-1]
+	off := len(chunk)
+	chunk = append(chunk, w...)
+	x.arena[n-1] = chunk
+	return unsafe.String(&chunk[off], len(w))
+}
+
 // wordID returns w's id, adding it to the vocabulary and the trigram lists if new.
 func (x *nameIndex) wordID(w string) uint32 {
 	if wid, ok := x.vocab[w]; ok {
 		return wid
 	}
-	w = strings.Clone(w)
+	w = x.internWord(w)
 	wid := uint32(len(x.words))
 	x.vocab[w] = wid
 	x.words = append(x.words, w)

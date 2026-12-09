@@ -218,7 +218,9 @@ func (c *catalogSearch) streams(ctx context.Context, req *metav1.SearchRequest, 
 		}
 		nreq := proto.Clone(req).(*metav1.SearchRequest)
 		if len(req.GetKinds()) > 0 {
-			nreq.Kinds = kinds
+			canonical := slices.Clone(kinds)
+			slices.Sort(canonical)
+			nreq.Kinds = slices.Compact(canonical)
 		}
 		// Only the web daemon answers with several kinds (amendment 27); the
 		// others are of one kind, which the request's kinds already chose.

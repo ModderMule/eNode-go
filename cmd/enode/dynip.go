@@ -98,6 +98,9 @@ func fetchPublicIP(kind, network string, testURLs []string, timeout time.Duratio
 	}
 
 	client := newDynIPClientNet(timeout, network)
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	type probeResult struct {
 		ip  string
 		url string
@@ -107,7 +110,7 @@ func fetchPublicIP(kind, network string, testURLs []string, timeout time.Duratio
 	for _, url := range urls {
 		go func(url string) {
 			logging.Debugf("fetchPublic%s try: url=%s", kind, url)
-			ip, err := fetchIPFromURL(client, url, valid)
+			ip, err := fetchIPFromURLContext(ctx, client, url, valid)
 			results <- probeResult{ip: ip, url: url, err: err}
 		}(url)
 	}
@@ -115,6 +118,7 @@ func fetchPublicIP(kind, network string, testURLs []string, timeout time.Duratio
 	for range urls {
 		res := <-results
 		if res.err == nil {
+			cancel()
 			logging.Debugf("fetchPublic%s response: ip=%s resolvedBy=%s err=<nil>", kind, res.ip, res.url)
 			return res.ip, res.url, nil
 		}
@@ -131,7 +135,11 @@ func fetchIPv4FromURL(client *http.Client, url string) (string, error) {
 }
 
 func fetchIPFromURL(client *http.Client, url string, valid func(net.IP) bool) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	return fetchIPFromURLContext(context.Background(), client, url, valid)
+}
+
+func fetchIPFromURLContext(ctx context.Context, client *http.Client, url string, valid func(net.IP) bool) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", err
 	}

@@ -194,14 +194,14 @@ func TestProfileTemplateGroupsAreBounded(t *testing.T) {
 	for i := 0; i < 5000; i++ {
 		p.Add(Record{Name: fmt.Sprintf("first second third fourth%d fifth%d.bin", i, i), Size: 1000})
 	}
-	t.Logf("input: 5000 names with distinct endings output: files=%d groups=%d", p.Files(), len(p.templates))
-	if len(p.templates) != templateMaxGroups {
-		t.Errorf("groups = %d, want the cap of %d", len(p.templates), templateMaxGroups)
+	t.Logf("input: 5000 names with distinct endings output: files=%d groups=%d", p.Files(), p.activeGroups())
+	if p.activeGroups() > templateMaxGroups {
+		t.Errorf("groups = %d, want <= %d", p.activeGroups(), templateMaxGroups)
 	}
 }
 
 // TestProfileFirstsAreSampled: a large template share is still flagged, a large series
-// is not, and neither keeps more than firstsSample first words.
+// is not, and neither estimates more than firstsSample first words.
 func TestProfileFirstsAreSampled(t *testing.T) {
 	template, series := &Profile{}, &Profile{}
 	for i := range 5000 {
@@ -213,18 +213,15 @@ func TestProfileFirstsAreSampled(t *testing.T) {
 		p    *Profile
 		want bool
 	}{{"template", template, true}, {"series", series, false}} {
-		var g *templateGroup
-		for _, v := range tc.p.templates {
-			g = v
+		if tc.p.activeGroups() != 1 {
+			t.Fatalf("%s: %d template groups, want 1", tc.name, tc.p.activeGroups())
 		}
-		if len(tc.p.templates) != 1 {
-			t.Fatalf("%s: %d template groups, want 1", tc.name, len(tc.p.templates))
-		}
+		g := &tc.p.templates[0]
 		got := hasReason(tc.p.Reasons(), ReasonPublisherTemplate)
-		t.Logf("input: %s share of %d files output: count=%d distinct=%d mapKept=%t flagged=%t",
-			tc.name, tc.p.Files(), g.count, g.distinctFirsts(), g.firsts != nil, got)
-		if g.firsts != nil || g.distinctFirsts() > firstsSample {
-			t.Errorf("%s: firsts kept after the sample (distinct=%d)", tc.name, g.distinctFirsts())
+		t.Logf("input: %s share of %d files output: count=%d distinct=%d flagged=%t",
+			tc.name, tc.p.Files(), g.count, g.distinctFirsts(), got)
+		if g.distinctFirsts() > firstsSample {
+			t.Errorf("%s: distinct=%d exceeds firstsSample=%d", tc.name, g.distinctFirsts(), firstsSample)
 		}
 		if got != tc.want {
 			t.Errorf("%s: flagged=%t, want %t", tc.name, got, tc.want)

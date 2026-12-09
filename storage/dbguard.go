@@ -9,6 +9,7 @@ import (
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"enode/logging"
 )
@@ -220,7 +221,8 @@ func (g *dbGuard) acquireFrom(parent context.Context, timeout time.Duration) (ct
 		once.Do(func() {
 			// The caller's own deadline counts too: the database did not answer
 			// within the time the caller had.
-			timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+			timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(opErr, context.DeadlineExceeded)
+			callerCanceled := !timedOut && (errors.Is(parent.Err(), context.Canceled) || errors.Is(opErr, context.Canceled))
 			cancel()
 			<-g.slots
 			if timedOut {
@@ -228,6 +230,12 @@ func (g *dbGuard) acquireFrom(parent context.Context, timeout time.Duration) (ct
 				if opErr == nil {
 					opErr = context.DeadlineExceeded
 				}
+			}
+			if callerCanceled {
+				if probe {
+					g.abortProbe()
+				}
+				return
 			}
 			g.record(probe, timedOut || g.isOutage(opErr), opErr)
 		})
@@ -292,6 +300,14 @@ func (g *dbGuard) record(probe, failed bool, err error) {
 	}
 }
 
+// abortProbe releases a half-open probe whose caller cancelled before the
+// database answered, leaving the circuit open and ready for the next probe.
+func (g *dbGuard) abortProbe() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.probing = false
+}
+
 // endProbe closes the circuit after a probe that succeeded, and opens it again
 // after one that did not.
 func (g *dbGuard) endProbe(ok bool, err error) {
@@ -327,6 +343,57 @@ func mysqlOutage(err error) bool {
 	}
 	var serverErr *mysqldriver.MySQLError
 	return !errors.As(err, &serverErr)
+}
+
+// mongoOutage reports whether err from the MongoDB driver means the server is
+// unreachable or stepping down rather than answering with an application/data error.
+func mongoOutage(err error) bool {
+	if err == nil || errors.Is(err, mongo.ErrNoDocuments) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || mongo.IsTimeout(err) || mongo.IsNetworkError(err) {
+		return true
+	}
+	if mongo.IsDuplicateKeyError(err) {
+		return false
+	}
+	var marshalErr mongo.MarshalError
+	if errors.As(err, &marshalErr) {
+		return false
+	}
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) {
+		return cmdErr.HasErrorLabel("ResetPool") || cmdErr.HasErrorLabel("NetworkError") || isMongoOutageCode(cmdErr.Code)
+	}
+	var writeErr mongo.WriteException
+	if errors.As(err, &writeErr) {
+		return writeErr.WriteConcernError != nil && isMongoOutageCode(int32(writeErr.WriteConcernError.Code))
+	}
+	var bulkErr mongo.BulkWriteException
+	if errors.As(err, &bulkErr) {
+		return bulkErr.WriteConcernError != nil && isMongoOutageCode(int32(bulkErr.WriteConcernError.Code))
+	}
+	// Any other error (EOF, connection reset, server selection, topology failure) is an outage.
+	return true
+}
+
+func isMongoOutageCode(code int32) bool {
+	switch code {
+	case 6, // HostUnreachable
+		7,     // HostNotFound
+		50,    // MaxTimeMSExpired
+		89,    // NetworkTimeout
+		91,    // ShutdownInProgress
+		189,   // PrimarySteppedDown
+		9001,  // SocketException
+		10107, // NotWritablePrimary
+		11600, // InterruptedAtShutdown
+		11602, // InterruptedDueToReplStateChange
+		13435, // NotPrimaryNoSecondaryOk
+		13436: // NotPrimaryOrSecondary
+		return true
+	}
+	return false
 }
 
 func errString(err error) string {

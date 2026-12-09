@@ -26,19 +26,22 @@ type fragMsg struct {
 	have    int
 	size    int
 	started time.Time
+	prev    *fragMsg
+	next    *fragMsg
 }
 
-// reassembler keeps incomplete fragment sets. It is not safe for concurrent
-// use; Conn holds its lock.
+// reassembler keeps incomplete fragment sets in an intrusive O(1) FIFO list.
+// It is not safe for concurrent use; Conn holds its lock.
 type reassembler struct {
-	msgs   map[fragKey]*fragMsg
-	order  []*fragMsg // oldest first
-	perSrc map[netip.AddrPort]int
-	bytes  int
+	msgs  map[fragKey]*fragMsg
+	head  *fragMsg // oldest
+	tail  *fragMsg // newest
+	bySrc map[netip.AddrPort][]*fragMsg
+	bytes int
 }
 
 func newReassembler() *reassembler {
-	return &reassembler{msgs: map[fragKey]*fragMsg{}, perSrc: map[netip.AddrPort]int{}}
+	return &reassembler{msgs: map[fragKey]*fragMsg{}, bySrc: map[netip.AddrPort][]*fragMsg{}}
 }
 
 // add takes one FRAGMENT body (msg_id ‖ frag ‖ piece) and returns the whole
@@ -56,13 +59,13 @@ func (r *reassembler) add(from netip.AddrPort, body []byte, now time.Time) []byt
 		m = nil
 	}
 	if m == nil {
-		if r.perSrc[from] >= fragPerSource {
+		if len(r.bySrc[from]) >= fragPerSource {
 			r.dropOldestOf(from)
 		}
 		m = &fragMsg{key: k, total: total, pieces: make([][]byte, total), started: now}
 		r.msgs[k] = m
-		r.order = append(r.order, m)
-		r.perSrc[from]++
+		r.appendOrder(m)
+		r.bySrc[from] = append(r.bySrc[from], m)
 	}
 	if total != m.total || m.pieces[idx] != nil {
 		return nil
@@ -75,8 +78,8 @@ func (r *reassembler) add(from netip.AddrPort, body []byte, now time.Time) []byt
 	m.have++
 	m.size += len(piece)
 	r.bytes += len(piece)
-	for r.bytes > fragMaxBytes || len(r.msgs) > fragMaxMsgs {
-		r.drop(r.order[0])
+	for (r.bytes > fragMaxBytes || len(r.msgs) > fragMaxMsgs) && r.head != nil {
+		r.drop(r.head)
 	}
 	if m.have < m.total || r.msgs[k] != m {
 		return nil
@@ -94,18 +97,40 @@ func (r *reassembler) add(from netip.AddrPort, body []byte, now time.Time) []byt
 	return out
 }
 
+func (r *reassembler) appendOrder(m *fragMsg) {
+	m.prev = r.tail
+	m.next = nil
+	if r.tail != nil {
+		r.tail.next = m
+	} else {
+		r.head = m
+	}
+	r.tail = m
+}
+
+func (r *reassembler) removeOrder(m *fragMsg) {
+	if m.prev != nil {
+		m.prev.next = m.next
+	} else if r.head == m {
+		r.head = m.next
+	}
+	if m.next != nil {
+		m.next.prev = m.prev
+	} else if r.tail == m {
+		r.tail = m.prev
+	}
+	m.prev, m.next = nil, nil
+}
+
 func (r *reassembler) expire(now time.Time) {
-	for len(r.order) > 0 && now.Sub(r.order[0].started) > fragTimeout {
-		r.drop(r.order[0])
+	for r.head != nil && now.Sub(r.head.started) > fragTimeout {
+		r.drop(r.head)
 	}
 }
 
 func (r *reassembler) dropOldestOf(from netip.AddrPort) {
-	for _, m := range r.order {
-		if m.key.from == from {
-			r.drop(m)
-			return
-		}
+	if list := r.bySrc[from]; len(list) > 0 {
+		r.drop(list[0])
 	}
 }
 
@@ -115,13 +140,19 @@ func (r *reassembler) drop(m *fragMsg) {
 	}
 	delete(r.msgs, m.key)
 	r.bytes -= m.size
-	if r.perSrc[m.key.from]--; r.perSrc[m.key.from] <= 0 {
-		delete(r.perSrc, m.key.from)
-	}
-	for i, x := range r.order {
+	r.removeOrder(m)
+	list := r.bySrc[m.key.from]
+	for i, x := range list {
 		if x == m {
-			r.order = append(r.order[:i], r.order[i+1:]...)
+			copy(list[i:], list[i+1:])
+			list[len(list)-1] = nil
+			list = list[:len(list)-1]
 			break
 		}
+	}
+	if len(list) == 0 {
+		delete(r.bySrc, m.key.from)
+	} else {
+		r.bySrc[m.key.from] = list
 	}
 }

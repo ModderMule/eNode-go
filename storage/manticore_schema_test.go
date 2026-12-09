@@ -9,7 +9,7 @@ func TestManticoreCreateStatement(t *testing.T) {
 	got := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions)
 	t.Logf("output: %s", got)
 	if !strings.HasPrefix(got, "CREATE TABLE IF NOT EXISTS enode_sources (name text, title text, ") ||
-		!strings.HasSuffix(got, "pass bigint) "+DefaultManticoreTableOptions) {
+		!strings.HasSuffix(got, "pass uint) "+DefaultManticoreTableOptions) {
 		t.Fatalf("unexpected statement %q", got)
 	}
 }
