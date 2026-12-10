@@ -41,6 +41,7 @@ func (e *sessionExporter) Quiesce() error {
 		e.d.udpGate.Close()
 	}
 	e.parked = e.d.runtime.ParkSessions(parkTimeout)
+	e.d.runtime.DrainDisconnects(5 * time.Second)
 	if e.parked.Stragglers > 0 {
 		logging.Warnf("handoff: %d session(s) did not park within %s and were dropped", e.parked.Stragglers, parkTimeout)
 	}

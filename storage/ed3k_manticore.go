@@ -51,9 +51,17 @@ type ed3kManticore struct {
 	secret   []byte // the paging secret the documents were written with
 	fileGate hashGate
 
+	writeOnce sync.Once
+	writeCh   chan Ed3kKeyword
+
 	matched  atomic.Uint64
 	fallback atomic.Uint64
 }
+
+const (
+	ed3kWriteQueueSize     = 8192
+	ed3kWriteFlushInterval = 100 * time.Millisecond
+)
 
 // Ed3kTable is the name of the ed3k keyword table beside the eD2K one.
 func (m *ManticoreEngine) Ed3kTable() string { return m.cfg.Table + "_ed3k" }
@@ -128,8 +136,10 @@ func (m *ManticoreEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim
 	return inner.StoreEd3kSource(ctx, r, lim, now)
 }
 
-// StoreEd3kKeyword stores on the database engine and copies the file's kept
-// records to Manticore.
+// StoreEd3kKeyword stores on the database engine and mirrors to Manticore.
+// For remote database engines, Manticore writes are batched asynchronously to
+// avoid stalling stores on WAN round-trips; for MemoryEngine tests they sync
+// immediately so subsequent reads observe the update deterministically.
 func (m *ManticoreEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, lim Ed3kLimits, now time.Time, verify func() error) (Ed3kResult, error) {
 	inner, src, err := m.ed3kInner()
 	if err != nil {
@@ -142,13 +152,75 @@ func (m *ManticoreEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, l
 	if !m.up.Load() || !m.ed3k.tableReady.Load() {
 		return res, nil
 	}
-	if err := m.ed3kSyncFile(ctx, src, r.Target, r.Root); err != nil {
-		// The mirror is behind: searches go to the database until it is rebuilt.
-		m.ed3k.ready.Store(false)
-		m.setError(fmt.Errorf("ed3k mirror write: %w", err))
-		m.spawnEd3kRebuild(src)
+	if !m.ed3kAsyncWrites() {
+		if err := m.ed3kSyncFile(ctx, src, r.Target, r.Root); err != nil {
+			m.ed3k.ready.Store(false)
+			m.setError(fmt.Errorf("ed3k mirror write: %w", err))
+			m.spawnEd3kRebuild(src)
+		}
+		return res, nil
 	}
+	m.enqueueEd3kKeyword(r, src)
 	return res, nil
+}
+
+// StoreEd3kKeywordsBatch stores multiple KEYWORD records in bulk on the inner
+// engine and mirrors stored records to Manticore.
+func (m *ManticoreEngine) StoreEd3kKeywordsBatch(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	inner, src, err := m.ed3kInner()
+	if err != nil {
+		return nil, err
+	}
+	results, err := StoreEd3kKeywordsBatch(ctx, inner, items, lim, now)
+	if err != nil || !m.up.Load() || !m.ed3k.tableReady.Load() {
+		return results, err
+	}
+	if !m.ed3kAsyncWrites() {
+		seen := make(map[[48]byte]struct{}, len(items))
+		for i, res := range results {
+			if res != Ed3kStored {
+				continue
+			}
+			var k [48]byte
+			copy(k[:16], items[i].Record.Target[:])
+			copy(k[16:], items[i].Record.Root[:])
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			if serr := m.ed3kSyncFile(ctx, src, items[i].Record.Target, items[i].Record.Root); serr != nil {
+				m.ed3k.ready.Store(false)
+				m.setError(fmt.Errorf("ed3k mirror write: %w", serr))
+				m.spawnEd3kRebuild(src)
+				break
+			}
+		}
+		return results, nil
+	}
+	for i, res := range results {
+		if res == Ed3kStored {
+			m.enqueueEd3kKeyword(items[i].Record, src)
+		}
+	}
+	return results, nil
+}
+
+// StoreEd3kSourcesBatch delegates batched source stores to the inner engine.
+func (m *ManticoreEngine) StoreEd3kSourcesBatch(ctx context.Context, recs []Ed3kSource, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	inner, _, err := m.ed3kInner()
+	if err != nil {
+		return nil, err
+	}
+	return StoreEd3kSourcesBatch(ctx, inner, recs, lim, now)
+}
+
+// KeepEd3kSourcesBatch delegates batched keep renewals to the inner engine.
+func (m *ManticoreEngine) KeepEd3kSourcesBatch(ctx context.Context, keptBys []string, until time.Time) error {
+	inner, _, err := m.ed3kInner()
+	if err != nil {
+		return err
+	}
+	return KeepEd3kSourcesBatch(ctx, inner, keptBys, until)
 }
 
 // StoreEd3kNote is the database engine's.
@@ -497,11 +569,19 @@ func (m *ManticoreEngine) ed3kReplace(ctx context.Context, secret []byte, recs [
 }
 
 func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, target [16]byte, q Ed3kQuery, offset, limit int, now time.Time) (p Ed3kKeywordPage, err error) {
-	files, spill, err := src.Ed3kTarget(ctx, Ed3kKindKeyword, target, now)
-	if err != nil {
-		return p, err
+	// Run Ed3kTarget (remote DB) concurrently with the Manticore keyword query so
+	// search latency is max(DB RTT, Manticore RTT) instead of their sum.
+	type targetRes struct {
+		files int
+		spill bool
+		err   error
 	}
-	p.Files, p.Spill = files, spill
+	tCh := make(chan targetRes, 1)
+	go func() {
+		files, spill, terr := src.Ed3kTarget(ctx, Ed3kKindKeyword, target, now)
+		tCh <- targetRes{files: files, spill: spill, err: terr}
+	}()
+
 	match := make([]string, 0, len(q.All)+len(q.None))
 	for _, w := range q.All {
 		match = append(match, ed3kTerm(w))
@@ -541,6 +621,7 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 	// searches as well, and they fall back to the database at once.
 	sctx, done, err := m.guard.acquireFrom(ctx, m.cfg.Timeout+time.Second)
 	if err != nil {
+		<-tCh
 		return p, err
 	}
 	defer func() { done(err) }()
@@ -548,6 +629,7 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 		size, sources, expires, duration, bitrate FROM `+m.Ed3kTable()+` WHERE `+strings.Join(where, " AND ")+
 		` ORDER BY page_key ASC LIMIT ?,? OPTION max_matches=?, max_query_time=?`, args...)
 	if err != nil {
+		<-tCh
 		return p, err
 	}
 	defer rows.Close()
@@ -557,15 +639,19 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 		r := Ed3kKeyword{Target: target}
 		if err := rows.Scan(&root, &pub, &signedB64, &r.Ext, &r.Codec,
 			&size, &sources, &exp, &duration, &bitrate); err != nil {
+			<-tCh
 			return p, err
 		}
 		if err := ed3kUnhex(r.Root[:], root); err != nil {
+			<-tCh
 			return p, err
 		}
 		if err := ed3kUnhex(r.PubKey[:], pub); err != nil {
+			<-tCh
 			return p, err
 		}
 		if r.Signed, err = base64.RawStdEncoding.DecodeString(signedB64); err != nil {
+			<-tCh
 			return p, err
 		}
 		r.Size, r.Sources = uint64(size), uint32(sources)
@@ -574,11 +660,17 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 		p.Records = append(p.Records, r)
 	}
 	if err := rows.Err(); err != nil {
+		<-tCh
 		return p, err
 	}
 	if len(p.Records) > limit {
 		p.Records, p.More = p.Records[:limit], true
 	}
+	tr := <-tCh
+	if tr.err != nil {
+		return p, tr.err
+	}
+	p.Files, p.Spill = tr.files, tr.spill
 	return p, nil
 }
 
@@ -651,4 +743,88 @@ func (m *ManticoreEngine) ed3kOldTable(ctx context.Context) bool {
 		}
 	}
 	return seen && !(hasTargetHi && hasFileKey)
+}
+
+func (m *ManticoreEngine) ed3kAsyncWrites() bool {
+	switch UnwrapEngine(m.Engine).(type) {
+	case *MySQLEngine, *MongoDBEngine:
+		return true
+	}
+	return false
+}
+
+func (m *ManticoreEngine) enqueueEd3kKeyword(r Ed3kKeyword, src ed3kMirrorSource) {
+	m.ed3k.writeOnce.Do(func() {
+		m.ed3k.writeCh = make(chan Ed3kKeyword, ed3kWriteQueueSize)
+		m.wg.Add(1)
+		go m.ed3kWriteLoop(src)
+	})
+	select {
+	case m.ed3k.writeCh <- r:
+	default:
+		// Queue full: trigger a background rebuild so the mirror stays consistent.
+		m.ed3k.ready.Store(false)
+		m.spawnEd3kRebuild(src)
+	}
+}
+
+func (m *ManticoreEngine) ed3kWriteLoop(src ed3kMirrorSource) {
+	defer m.wg.Done()
+	ticker := time.NewTicker(ed3kWriteFlushInterval)
+	defer ticker.Stop()
+	var pending []Ed3kKeyword
+	flush := func(ctx context.Context) {
+		if len(pending) == 0 {
+			return
+		}
+		batch := pending
+		pending = nil
+		if !m.up.Load() || !m.ed3k.tableReady.Load() {
+			return
+		}
+		m.ed3k.mu.Lock()
+		secret := m.ed3k.secret
+		m.ed3k.mu.Unlock()
+		if secret == nil {
+			return
+		}
+		for start := 0; start < len(batch); start += m.cfg.BatchSize {
+			chunk := batch[start:min(start+m.cfg.BatchSize, len(batch))]
+			if err := m.ed3kReplace(ctx, secret, chunk); err != nil {
+				if m.stopCtx.Err() == nil {
+					m.ed3k.ready.Store(false)
+					m.setError(fmt.Errorf("ed3k mirror write: %w", err))
+					m.spawnEd3kRebuild(src)
+				}
+				return
+			}
+		}
+	}
+	for {
+		select {
+		case r := <-m.ed3k.writeCh:
+			pending = append(pending, r)
+			if len(pending) >= m.cfg.BatchSize {
+				flush(m.stopCtx)
+			}
+		case <-ticker.C:
+			flush(m.stopCtx)
+		case <-m.stop:
+			drainCtx, cancel := context.WithTimeout(context.Background(), manticoreCloseDrainTimeout)
+			defer cancel()
+			for drainCtx.Err() == nil {
+				select {
+				case r := <-m.ed3k.writeCh:
+					pending = append(pending, r)
+					if len(pending) >= m.cfg.BatchSize {
+						flush(drainCtx)
+					}
+				default:
+					flush(drainCtx)
+					return
+				}
+			}
+			return
+		}
+	}
 }

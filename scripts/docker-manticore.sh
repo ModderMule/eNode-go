@@ -27,6 +27,9 @@ case "$1" in
     docker run --rm -d \
       -p ${MANTICORE_SQL_PORT}:9306 \
       -p ${MANTICORE_HTTP_PORT}:9308 \
+      -e searchd_qcache_thresh_msec=50 \
+      -e searchd_qcache_max_bytes=128M \
+      -e searchd_qcache_ttl_sec=60 \
       --name enode_manticore \
       manticoresearch/manticore:latest
 

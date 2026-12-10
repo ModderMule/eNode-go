@@ -66,30 +66,41 @@ func (s *ServerRuntime) metaSearchFor(capable bool) bool {
 // startMetaSearch begins the meta half of a search alongside the storage query, so
 // the two run concurrently and the reply waits for the slower of them, not their
 // sum. A requester that gets no pseudo-hash rows is still answered with the native
-// ones. It returns nil when no meta searcher is attached.
-func (s *ServerRuntime) startMetaSearch(expr *storage.SearchExpr, capable, udp bool) <-chan []storage.File {
+// ones. Returns nil, nil when no meta searcher is attached; callers cancel the
+// returned func immediately if local results already fill the result cap.
+func (s *ServerRuntime) startMetaSearch(expr *storage.SearchExpr, capable, udp bool) (<-chan []storage.File, context.CancelFunc) {
 	if s.meta == nil {
-		return nil
+		return nil, nil
 	}
 	nativeOnly := !s.metaSearchFor(capable)
+	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan []storage.File, 1)
 	go func() {
-		ch <- s.meta.Search(context.Background(), expr, udp, nativeOnly)
+		ch <- s.meta.Search(ctx, expr, udp, nativeOnly)
 	}()
-	return ch
+	return ch, cancel
 }
 
-// mergeMetaResults appends the meta rows to the eD2K results. eD2K files come first
-// — they are what the server has sources for — and the total stays within
-// storage.MaxSearchResults, the ceiling paging and every engine already assume.
-//
-// A meta row whose hash an eD2K row already has is dropped. For a Kad row that is
-// the ordinary case: the file is one a user shares here, and the server's own row
-// — its name, its real sources, no prefix and no FT_META_NETWORK tag — is the one
-// sent. files is the whole answer, not one page, so this holds on every page. For a
-// pseudo-hash the OP_OFFERFILES guard makes a clash impossible.
+// mergeMetaResults appends the meta rows to the eD2K results up to storage.MaxSearchResults.
 func mergeMetaResults(files []storage.File, metaCh <-chan []storage.File) []storage.File {
+	return mergeMetaResultsCapped(files, metaCh, nil, storage.MaxSearchResults)
+}
+
+// mergeMetaResultsCapped appends meta rows to files up to limit. When files
+// already reaches limit, cancel is called immediately and metaCh is not waited
+// on — eliminating up to 800–1500 ms tail latency waiting on crawlers whose rows
+// would be discarded anyway.
+func mergeMetaResultsCapped(files []storage.File, metaCh <-chan []storage.File, cancel context.CancelFunc, limit int) []storage.File {
+	if cancel != nil {
+		defer cancel()
+	}
 	if metaCh == nil {
+		return files
+	}
+	if limit > 0 && len(files) >= limit {
+		if cancel != nil {
+			cancel()
+		}
 		return files
 	}
 	meta := <-metaCh
@@ -100,8 +111,11 @@ func mergeMetaResults(files []storage.File, metaCh <-chan []storage.File) []stor
 	for _, f := range files {
 		seen[string(f.Hash)] = struct{}{}
 	}
+	if limit <= 0 || limit > storage.MaxSearchResults {
+		limit = storage.MaxSearchResults
+	}
 	for _, m := range meta {
-		if len(files) >= storage.MaxSearchResults {
+		if len(files) >= limit {
 			break
 		}
 		if _, dup := seen[string(m.Hash)]; dup {

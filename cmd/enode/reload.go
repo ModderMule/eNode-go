@@ -369,6 +369,13 @@ func buildRuntimeConfigs(cfg config.Config, d bootDerived) (ed2k.TCPRuntimeConfi
 		RelatedMinClients:       cfg.TCP.RelatedSearch.MinClientsOrDefault(),
 		FirewallRecheck:         tcpCfg.FirewallRecheck,
 		FirewallRecheckInterval: cfg.TCP.FirewallRecheckIntervalOrDefault(),
+		SearchRateLimitPerMinute: func() int {
+			if n := cfg.TCP.SearchRateLimitPerMinuteOrDefault(); n <= 0 {
+				return -1
+			} else {
+				return n
+			}
+		}(),
 	}
 	udp := ed2k.UDPRuntimeConfig{
 		Name:        cfg.Name,

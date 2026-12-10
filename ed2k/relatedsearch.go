@@ -30,7 +30,7 @@ func (s *ServerRuntime) relatedSearch(expr *storage.SearchExpr, seeds []storage.
 	if minClients <= 0 {
 		minClients = defaultRelatedMinClients
 	}
-	files := s.Storage.RelatedFiles(seeds, minClients, relatedMaxClients)
+	files := s.readCache.relatedFiles(s.Storage, seeds, minClients, relatedMaxClients)
 	kept := files[:0]
 	for _, f := range files {
 		if storage.MatchRelatedFilter(expr, f) {

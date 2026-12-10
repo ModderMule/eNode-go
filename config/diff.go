@@ -30,6 +30,7 @@ var reloadableKeys = []string{
 	"tcp.loginTimeout",
 	"tcp.maxConnectionsPerIP",
 	"tcp.moreResults",
+	"tcp.searchRateLimitPerMinute",
 	"udp.getSources",
 	"udp.getFiles",
 	"udp.rateLimitPerIPPerMinute",
@@ -90,6 +91,7 @@ func OverlayReloadable(base, next Config) Config {
 	out.TCP.LoginTimeout = next.TCP.LoginTimeout
 	out.TCP.MaxConnectionsPerIP = next.TCP.MaxConnectionsPerIP
 	out.TCP.MoreResults = next.TCP.MoreResults
+	out.TCP.SearchRateLimitPerMinute = next.TCP.SearchRateLimitPerMinute
 	out.UDP.GetSources = next.UDP.GetSources
 	out.UDP.GetFiles = next.UDP.GetFiles
 	out.UDP.RateLimitPerIPPerMinute = next.UDP.RateLimitPerIPPerMinute

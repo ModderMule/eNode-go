@@ -37,13 +37,52 @@ func (e *ed3kBridgeEngine) GetSourcesByHash(hash []byte) []storage.Source {
 	return e.add(hash, e.Engine.GetSourcesByHash(hash))
 }
 
+// GetSourcesBatch forwards batched source lookups to the wrapped engine and
+// appends bridged ed3k nodes up to storage.MaxWireSources per key.
+func (e *ed3kBridgeEngine) GetSourcesBatch(keys []storage.SourceLookupKey) map[storage.SourceLookupKey][]storage.Source {
+	res := storage.GetSourcesBatch(e.Engine, keys)
+	if res == nil {
+		res = make(map[storage.SourceLookupKey][]storage.Source, len(keys))
+	}
+	for _, k := range keys {
+		if srcs := e.add(k.Hash[:], res[k]); len(srcs) > 0 {
+			res[k] = srcs
+		}
+	}
+	return res
+}
+
+// GetSourcesByHashes forwards batched hash lookups to the wrapped engine and
+// appends bridged ed3k nodes up to storage.MaxWireSources per hash.
+func (e *ed3kBridgeEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]storage.Source {
+	res := storage.GetSourcesByHashes(e.Engine, hashes)
+	if res == nil {
+		res = make(map[[16]byte][]storage.Source, len(hashes))
+	}
+	for _, h := range hashes {
+		if len(h) != 16 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], h)
+		if srcs := e.add(h, res[hk]); len(srcs) > 0 {
+			res[hk] = srcs
+		}
+	}
+	return res
+}
+
 func (e *ed3kBridgeEngine) add(hash []byte, srcs []storage.Source) []storage.Source {
-	if len(hash) != 16 {
+	if len(hash) != 16 || len(srcs) >= storage.MaxWireSources {
+		return srcs
+	}
+	need := min(e.max, storage.MaxWireSources-len(srcs))
+	if need <= 0 {
 		return srcs
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	bridged := e.node.BridgeSources(ctx, [16]byte(hash), e.max)
+	bridged := e.node.BridgeSources(ctx, [16]byte(hash), need)
 	if len(bridged) == 0 {
 		return srcs
 	}
@@ -52,6 +91,9 @@ func (e *ed3kBridgeEngine) add(hash []byte, srcs []storage.Source) []storage.Sou
 		have[sourceKey(s.ID, s.Port)] = true
 	}
 	for _, b := range bridged {
+		if len(srcs) >= storage.MaxWireSources {
+			break
+		}
 		ip := b.EP4.Addr().As4()
 		id := binary.LittleEndian.Uint32(ip[:])
 		if have[sourceKey(id, b.EP4.Port())] {

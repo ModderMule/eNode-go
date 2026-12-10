@@ -43,7 +43,7 @@ type ManticoreConfig struct {
 	// that does not fit is dropped and the next reconcile pass repairs it.
 	QueueSize int
 	// Connections sizes Manticore's SQL connection pool (MaxOpenConns and MaxIdleConns).
-	// Zero defaults to DefaultManticoreConnections (24).
+	// Zero defaults to DefaultManticoreConnections (8).
 	Connections int
 	// ExpansionLimit caps wildcard infix expansions per query (OPTION expansion_limit).
 	// Zero leaves Manticore's server default.
@@ -78,7 +78,7 @@ const (
 	DefaultManticoreTimeout           = 2 * time.Second
 	DefaultManticoreBatchSize         = 500
 	DefaultManticoreQueueSize         = 20000
-	DefaultManticoreConnections       = 24
+	DefaultManticoreConnections       = 8
 	DefaultManticoreReconcileInterval = 24 * time.Hour
 )
 
@@ -115,6 +115,16 @@ const (
 	manticoreFieldWeights = "field_weights=(name=10, title=2, artist=2, album=2)"
 	// manticoreMaxORBranches caps top-level OR splitting in searchTree.
 	manticoreMaxORBranches = 16
+	// manticoreORConcurrency caps parallel OR branch queries so one search cannot
+	// starve an 8-connection Manticore pool.
+	manticoreORConcurrency = 3
+	// manticoreWriteWorkers caps concurrent REPLACE batches in writeLoop and
+	// reconcile so writes leave headroom for live searches within 8 connections.
+	manticoreWriteWorkers = 2
+	// manticoreOfflineBatch caps client_key entries in one coalesced UPDATE IN (...).
+	manticoreOfflineBatch = 500
+	// manticoreReconcileBatchSize writes larger batches during reconcile passes.
+	manticoreReconcileBatchSize = 1000
 )
 
 // ManticoreEngine is a storage engine whose searches Manticore answers. It embeds
@@ -361,19 +371,46 @@ func (m *ManticoreEngine) Close() error {
 }
 
 func (m *ManticoreEngine) AddFile(file File, info ClientInfo) {
-	m.Engine.AddFile(file, info)
+	batch := prepareOfferBatch([]File{file})
+	if len(batch) == 0 {
+		return
+	}
+	if p, ok := m.Engine.(preparedOfferEngine); ok {
+		p.addPreparedFiles(batch, info)
+	} else {
+		m.Engine.AddFile(batch[0], info)
+	}
 	m.clearReconcileOp(m.key(info.Hash))
-	m.enqueue(manticoreOp{docs: m.offerDocs([]File{file}, info, time.Now())})
+	m.enqueue(manticoreOp{docs: m.offerDocsPrepared(batch, info, time.Now())})
 }
 
 func (m *ManticoreEngine) AddFiles(files []File, info ClientInfo) {
-	m.Engine.AddFiles(files, info)
+	batch := prepareOfferBatch(files)
+	if len(batch) == 0 {
+		return
+	}
+	if p, ok := m.Engine.(preparedOfferEngine); ok {
+		p.addPreparedFiles(batch, info)
+	} else {
+		m.Engine.AddFiles(batch, info)
+	}
 	m.clearReconcileOp(m.key(info.Hash))
-	m.enqueue(manticoreOp{docs: m.offerDocs(files, info, time.Now())})
+	m.enqueue(manticoreOp{docs: m.offerDocsPrepared(batch, info, time.Now())})
+}
+
+func (m *ManticoreEngine) GetSourcesBatch(keys []SourceLookupKey) map[SourceLookupKey][]Source {
+	return GetSourcesBatch(m.Engine, keys)
+}
+
+func (m *ManticoreEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Source {
+	return GetSourcesByHashes(m.Engine, hashes)
 }
 
 func (m *ManticoreEngine) Disconnect(info ClientInfo) {
 	m.Engine.Disconnect(info)
+	if len(info.Hash) == 0 {
+		return
+	}
 	op := manticoreOp{offline: true, clientKey: m.key(info.Hash), at: time.Now().Unix()}
 	m.recordReconcileOp(op)
 	m.enqueue(op)
@@ -491,8 +528,7 @@ func (m *ManticoreEngine) Status() ManticoreStatus {
 	if st.Up {
 		ctx, cancel := context.WithTimeout(context.Background(), manticoreStatusTimeout)
 		defer cancel()
-		var count int64
-		if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+m.cfg.Table).Scan(&count); err == nil {
+		if count, err := m.tableDocCount(ctx, true); err == nil {
 			st.Documents = count
 		}
 	}
@@ -633,8 +669,8 @@ func (m *ManticoreEngine) setup(ctx context.Context) error {
 		return err
 	}
 	m.pass.Store(max(uint64(max(pass.Int64, 0)), finished.Number))
-	var count int64
-	if err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+m.cfg.Table).Scan(&count); err != nil {
+	count, err := m.tableDocCount(ctx, false)
+	if err != nil {
 		return fmt.Errorf("manticore: counting %s: %w", m.cfg.Table, err)
 	}
 	// A table a pass has filled serves searches at once; the startup pass only
@@ -656,33 +692,91 @@ func (m *ManticoreEngine) setup(ctx context.Context) error {
 	return nil
 }
 
-// writeLoop drains the queue: documents are batched, and a disconnect writes the
-// batch before it so the order of the queue is the order of the writes.
+// writeLoop drains the queue: documents are batched across up to
+// manticoreWriteWorkers concurrent REPLACE workers, and disconnects are
+// coalesced into a single `WHERE client_key IN (...)` UPDATE while preserving
+// per-client ordering across offers and disconnects.
 func (m *ManticoreEngine) writeLoop() {
 	defer m.wg.Done()
 	ticker := time.NewTicker(manticoreFlushInterval)
 	defer ticker.Stop()
-	var pending []manticoreDoc
-	flush := func(ctx context.Context) {
-		if len(pending) > 0 {
-			m.writeCtx(ctx, pending)
-			pending = pending[:0]
+
+	var pendingDocs []manticoreDoc
+	pendingDocClients := map[uint64]struct{}{}
+	pendingOffline := map[uint64]int64{}
+	writeSem := make(chan struct{}, manticoreWriteWorkers)
+	var writeWG sync.WaitGroup
+
+	flushDocs := func(ctx context.Context, syncWait bool) {
+		if len(pendingDocs) > 0 {
+			batch := pendingDocs
+			pendingDocs = nil
+			clear(pendingDocClients)
+			writeSem <- struct{}{}
+			writeWG.Add(1)
+			go func() {
+				defer func() {
+					<-writeSem
+					writeWG.Done()
+				}()
+				m.writeCtx(ctx, batch)
+			}()
 		}
+		if syncWait {
+			writeWG.Wait()
+		}
+	}
+	flushOffline := func(ctx context.Context) {
+		if len(pendingOffline) == 0 {
+			return
+		}
+		// Ensure any in-flight REPLACE completes before marking clients offline so
+		// an older offer cannot overwrite online = 0.
+		writeWG.Wait()
+		keys := make([]uint64, 0, len(pendingOffline))
+		var maxAt int64
+		for k, at := range pendingOffline {
+			keys = append(keys, k)
+			if at > maxAt {
+				maxAt = at
+			}
+		}
+		clear(pendingOffline)
+		m.markOfflineBatchCtx(ctx, keys, maxAt)
 	}
 	handle := func(ctx context.Context, op manticoreOp) {
 		if op.offline {
-			flush(ctx)
-			m.markOfflineCtx(ctx, op)
+			if _, hasDocs := pendingDocClients[op.clientKey]; hasDocs {
+				flushDocs(ctx, true)
+			}
+			if prev, ok := pendingOffline[op.clientKey]; !ok || op.at > prev {
+				pendingOffline[op.clientKey] = op.at
+			}
+			if len(pendingOffline) >= manticoreOfflineBatch {
+				flushOffline(ctx)
+			}
 			return
 		}
 		if op.readdress {
-			flush(ctx)
+			flushDocs(ctx, true)
+			flushOffline(ctx)
 			m.readdressCtx(ctx, op)
 			return
 		}
-		pending = append(pending, op.docs...)
-		if len(pending) >= m.cfg.BatchSize {
-			flush(ctx)
+		if len(pendingOffline) > 0 {
+			for _, d := range op.docs {
+				if _, ok := pendingOffline[d.clientKey]; ok {
+					flushOffline(ctx)
+					break
+				}
+			}
+		}
+		pendingDocs = append(pendingDocs, op.docs...)
+		for _, d := range op.docs {
+			pendingDocClients[d.clientKey] = struct{}{}
+		}
+		if len(pendingDocs) >= m.cfg.BatchSize {
+			flushDocs(ctx, false)
 		}
 	}
 	for {
@@ -690,7 +784,8 @@ func (m *ManticoreEngine) writeLoop() {
 		case op := <-m.queue:
 			handle(m.stopCtx, op)
 		case <-ticker.C:
-			flush(m.stopCtx)
+			flushDocs(m.stopCtx, false)
+			flushOffline(m.stopCtx)
 		case <-m.stop:
 			drainCtx, cancel := context.WithTimeout(context.Background(), manticoreCloseDrainTimeout)
 			defer cancel()
@@ -699,10 +794,13 @@ func (m *ManticoreEngine) writeLoop() {
 				case op := <-m.queue:
 					handle(drainCtx, op)
 				default:
-					flush(drainCtx)
+					flushDocs(drainCtx, true)
+					flushOffline(drainCtx)
+					writeWG.Wait()
 					return
 				}
 			}
+			writeWG.Wait()
 			return
 		}
 	}
@@ -842,52 +940,114 @@ func (m *ManticoreEngine) reconcile() bool {
 		m.reconcileMu.Unlock()
 	}()
 
-	var cursor []byte
-	written := 0
-	for {
-		select {
-		case <-m.stop:
-			return false
-		default:
+	passCtx, passCancel := context.WithCancel(m.stopCtx)
+	defer passCancel()
+
+	reconcileBatch := max(m.cfg.BatchSize, manticoreReconcileBatchSize)
+	chunks := make(chan []manticoreDoc, manticoreWriteWorkers)
+	var (
+		errMu    sync.Mutex
+		firstErr error
+		written  atomic.Int64
+		workerWG sync.WaitGroup
+	)
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			passCancel()
 		}
+		errMu.Unlock()
+	}
+
+	// Pipeline BrowseSources against manticoreWriteWorkers concurrent REPLACE
+	// workers so DB page fetches overlap remote Manticore writes while staying
+	// within an 8-connection Manticore pool.
+	for range manticoreWriteWorkers {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			for docs := range chunks {
+				if passCtx.Err() != nil {
+					continue
+				}
+				if err := m.replaceBatchCtx(passCtx, docs, pass, reconcileBatch); err != nil {
+					if m.stopCtx.Err() == nil {
+						setErr(fmt.Errorf("reconcile pass %d: %w", pass, err))
+					} else {
+						passCancel()
+					}
+					continue
+				}
+				written.Add(int64(len(docs)))
+				m.passWritten.Add(uint64(len(docs)))
+			}
+		}()
+	}
+
+	var cursor []byte
+	for passCtx.Err() == nil {
 		sources, next, err := browser.BrowseSources(cursor, MaxBrowsePage)
 		if err != nil {
-			m.lost(0, fmt.Errorf("reconcile pass %d: reading sources: %w", pass, err))
-			return false
+			setErr(fmt.Errorf("reconcile pass %d: reading sources: %w", pass, err))
+			break
 		}
-		docs := make([]manticoreDoc, len(sources))
-		for i, s := range sources {
-			docs[i] = m.sourceDoc(s)
-		}
-		if err := m.replaceCtx(m.stopCtx, docs, pass); err != nil {
-			if m.stopCtx.Err() == nil {
-				m.lost(0, fmt.Errorf("reconcile pass %d: %w", pass, err))
+		if len(sources) > 0 {
+			docs := make([]manticoreDoc, len(sources))
+			for i, s := range sources {
+				docs[i] = m.sourceDoc(s)
 			}
-			return false
+			for off := 0; off < len(docs); off += reconcileBatch {
+				chunk := docs[off:min(off+reconcileBatch, len(docs))]
+				select {
+				case chunks <- chunk:
+				case <-passCtx.Done():
+					off = len(docs)
+				}
+			}
 		}
-		written += len(docs)
-		m.passWritten.Add(uint64(len(docs)))
 		if next == nil {
 			break
 		}
 		cursor = next
 	}
+	close(chunks)
+	workerWG.Wait()
+	if firstErr != nil {
+		m.lost(0, firstErr)
+		return false
+	}
+	if m.stopCtx.Err() != nil {
+		return false
+	}
+
 	// Replay any Disconnect/UpdateClient that happened while BrowseSources ran.
 	m.reconcileMu.Lock()
-	replays := make([]manticoreOp, 0, len(m.reconcileOps))
+	var offlineKeys []uint64
+	var offlineMaxAt int64
+	var readdresses []manticoreOp
 	for _, op := range m.reconcileOps {
-		replays = append(replays, op)
+		if op.offline {
+			offlineKeys = append(offlineKeys, op.clientKey)
+			if op.at > offlineMaxAt {
+				offlineMaxAt = op.at
+			}
+		} else if op.readdress {
+			readdresses = append(readdresses, op)
+		}
 	}
 	m.reconcileMu.Unlock()
-	for _, op := range replays {
+	if len(offlineKeys) > 0 {
 		if m.stopCtx.Err() != nil {
 			return false
 		}
-		if op.offline {
-			m.markOfflineCtx(m.stopCtx, op)
-		} else if op.readdress {
-			m.readdressCtx(m.stopCtx, op)
+		m.markOfflineBatchCtx(m.stopCtx, offlineKeys, offlineMaxAt)
+	}
+	for _, op := range readdresses {
+		if m.stopCtx.Err() != nil {
+			return false
 		}
+		m.readdressCtx(m.stopCtx, op)
 	}
 
 	ctx, cancel := context.WithTimeout(m.stopCtx, manticoreWriteTimeout)
@@ -901,7 +1061,8 @@ func (m *ManticoreEngine) reconcile() bool {
 		return false
 	}
 	orphans, _ := res.RowsAffected()
-	finished := ManticorePass{Number: pass, Written: uint64(written), Orphans: orphans,
+	totalWritten := written.Load()
+	finished := ManticorePass{Number: pass, Written: uint64(totalWritten), Orphans: orphans,
 		Took: time.Since(start), Finished: time.Now()}
 	// The index is complete either way; a lost record only costs the next start a
 	// pass on the database.
@@ -914,7 +1075,7 @@ func (m *ManticoreEngine) reconcile() bool {
 	m.lastPass = finished
 	m.statusMu.Unlock()
 	logging.Infof("manticore: reconcile pass %d wrote %d source(s) and removed %d orphan(s) in %s",
-		pass, written, orphans, time.Since(start).Round(time.Millisecond))
+		pass, totalWritten, orphans, time.Since(start).Round(time.Millisecond))
 	return true
 }
 
@@ -951,20 +1112,44 @@ func (m *ManticoreEngine) writeCtx(parent context.Context, docs []manticoreDoc) 
 
 // markOffline mirrors a disconnect.
 func (m *ManticoreEngine) markOfflineCtx(parent context.Context, op manticoreOp) {
+	m.markOfflineBatchCtx(parent, []uint64{op.clientKey}, op.at)
+}
+
+// markOfflineBatchCtx takes up to manticoreOfflineBatch clients offline per UPDATE
+// statement using `WHERE client_key IN (...)`, collapsing bursts of disconnects
+// from hundreds of RTTs to one.
+func (m *ManticoreEngine) markOfflineBatchCtx(parent context.Context, keys []uint64, at int64) {
+	if len(keys) == 0 {
+		return
+	}
 	if !m.up.Load() {
 		m.dirty.Store(true)
 		return
 	}
-	statement := "UPDATE " + m.cfg.Table + " SET online = 0 WHERE client_key = ?"
-	args := []any{op.clientKey}
-	if m.bumpOnDisconnect {
-		statement = "UPDATE " + m.cfg.Table + " SET online = 0, time_offer = ? WHERE client_key = ? AND online = 1"
-		args = []any{op.at, op.clientKey}
-	}
-	ctx, cancel := context.WithTimeout(parent, manticoreWriteTimeout)
-	defer cancel()
-	if _, err := m.db.ExecContext(ctx, statement, args...); err != nil && parent.Err() == nil {
-		m.lost(1, fmt.Errorf("marking a client offline: %w", err))
+	for start := 0; start < len(keys); start += manticoreOfflineBatch {
+		chunk := keys[start:min(start+manticoreOfflineBatch, len(keys))]
+		ph := sqlPlaceholders(len(chunk))
+		var (
+			statement string
+			args      []any
+		)
+		if m.bumpOnDisconnect {
+			statement = "UPDATE " + m.cfg.Table + " SET online = 0, time_offer = ? WHERE client_key IN (" + ph + ") AND online = 1"
+			args = make([]any, 0, len(chunk)+1)
+			args = append(args, at)
+		} else {
+			statement = "UPDATE " + m.cfg.Table + " SET online = 0 WHERE client_key IN (" + ph + ")"
+			args = make([]any, 0, len(chunk))
+		}
+		for _, k := range chunk {
+			args = append(args, k)
+		}
+		ctx, cancel := context.WithTimeout(parent, manticoreWriteTimeout)
+		_, err := m.db.ExecContext(ctx, statement, args...)
+		cancel()
+		if err != nil && parent.Err() == nil {
+			m.lost(len(chunk), fmt.Errorf("marking %d client(s) offline: %w", len(chunk), err))
+		}
 	}
 }
 
@@ -989,12 +1174,19 @@ func (m *ManticoreEngine) replace(docs []manticoreDoc, pass uint64) error {
 }
 
 func (m *ManticoreEngine) replaceCtx(parent context.Context, docs []manticoreDoc, pass uint64) error {
+	return m.replaceBatchCtx(parent, docs, pass, m.cfg.BatchSize)
+}
+
+func (m *ManticoreEngine) replaceBatchCtx(parent context.Context, docs []manticoreDoc, pass uint64, batchSize int) error {
+	if batchSize <= 0 {
+		batchSize = m.cfg.BatchSize
+	}
 	const columns = "id, name, title, artist, album, file_key, hash_hi, hash_lo, size, client_key, type, ext, codec, " +
 		"length, bitrate, complete, online, time_offer, src_id, src_port, pass"
 	const row = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	p32 := uint32(pass)
-	for start := 0; start < len(docs); start += m.cfg.BatchSize {
-		batch := docs[start:min(start+m.cfg.BatchSize, len(docs))]
+	for start := 0; start < len(docs); start += batchSize {
+		batch := docs[start:min(start+batchSize, len(docs))]
 		args := make([]any, 0, 21*len(batch))
 		for _, d := range batch {
 			args = append(args, d.id, d.name, d.title, d.artist, d.album, d.fileKey, d.hashHi, d.hashLo,
@@ -1229,7 +1421,10 @@ func (m *ManticoreEngine) warn(format string, args ...any) {
 // offerDocs turns one client's offer into documents, normalized exactly as the
 // database engines store it.
 func (m *ManticoreEngine) offerDocs(files []File, info ClientInfo, now time.Time) []manticoreDoc {
-	batch := prepareOfferBatch(files)
+	return m.offerDocsPrepared(prepareOfferBatch(files), info, now)
+}
+
+func (m *ManticoreEngine) offerDocsPrepared(batch []File, info ClientInfo, now time.Time) []manticoreDoc {
 	docs := make([]manticoreDoc, len(batch))
 	for i, f := range batch {
 		docs[i] = m.sourceDoc(IndexedSource{
@@ -1242,6 +1437,43 @@ func (m *ManticoreEngine) offerDocs(files []File, info ClientInfo, now time.Time
 		})
 	}
 	return docs
+}
+
+// tableDocCount reads Manticore's O(1) indexed_documents metadata from
+// SHOW TABLE <table> STATUS instead of scanning the table with SELECT COUNT(*).
+func (m *ManticoreEngine) tableDocCount(ctx context.Context, useGuard bool) (int64, error) {
+	run := func(qctx context.Context) (int64, error) {
+		rows, err := m.db.QueryContext(qctx, "SHOW TABLE "+m.cfg.Table+" STATUS")
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var name, val string
+				if serr := rows.Scan(&name, &val); serr != nil {
+					break
+				}
+				if name == "indexed_documents" {
+					if n, perr := strconv.ParseInt(val, 10, 64); perr == nil {
+						return n, nil
+					}
+				}
+			}
+		}
+		var count int64
+		if err := m.db.QueryRowContext(qctx, "SELECT COUNT(*) FROM "+m.cfg.Table).Scan(&count); err != nil {
+			return -1, err
+		}
+		return count, nil
+	}
+	if !useGuard {
+		return run(ctx)
+	}
+	gctx, done, err := m.guard.acquireFrom(ctx, manticoreStatusTimeout)
+	if err != nil {
+		return -1, err
+	}
+	n, err := run(gctx)
+	done(err)
+	return n, err
 }
 
 // sourceDoc is the document of one source row.
@@ -1298,64 +1530,82 @@ func (m *ManticoreEngine) key(parts ...[]byte) uint64 {
 }
 
 // searchTree runs a tree on Manticore. A tree one statement cannot state because
-// an OR joins a keyword and an attribute (`ed2k::<hash> OR word`) is run as one
-// statement per side of the top-level ORs and the results merged; anything else
-// Manticore cannot state reports supported false. All OR branches are validated
-// (and fan-out capped) before any query runs.
+// an OR joins a keyword and an attribute (`ed2k::<hash> OR word`) is flattened
+// across top-level ORs, validated up front, and run concurrently (bounded by
+// manticoreORConcurrency so an 8-connection pool is not starved).
 func (m *ManticoreEngine) searchTree(expr *SearchExpr) (files []File, supported bool, err error) {
-	branches := 0
-	if !m.canSearchTree(expr, &branches) {
+	var branches []manticoreQuery
+	if !m.collectSearchBranches(expr, &branches) {
 		return nil, false, nil
 	}
-	return m.runSearchTree(expr)
+	if len(branches) == 0 {
+		return nil, true, nil
+	}
+	if len(branches) == 1 {
+		files, err = m.search(branches[0], MaxSearchResults)
+		return files, true, err
+	}
+	results := make([][]File, len(branches))
+	errs := make([]error, len(branches))
+	sem := make(chan struct{}, min(len(branches), manticoreORConcurrency))
+	var wg sync.WaitGroup
+	for i, q := range branches {
+		wg.Add(1)
+		go func(idx int, mq manticoreQuery) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[idx], errs[idx] = m.search(mq, MaxSearchResults)
+		}(i, q)
+	}
+	wg.Wait()
+	for _, berr := range errs {
+		if berr != nil {
+			return nil, true, berr
+		}
+	}
+	return mergeFileLists(results, MaxSearchResults), true, nil
 }
 
-func (m *ManticoreEngine) canSearchTree(expr *SearchExpr, branches *int) bool {
-	_, outcome := buildManticoreQueryOpts(expr, m.queryOpts)
-	if outcome != manticoreUnsupported {
-		*branches++
-		return *branches <= manticoreMaxORBranches
+func (m *ManticoreEngine) collectSearchBranches(expr *SearchExpr, out *[]manticoreQuery) bool {
+	query, outcome := buildManticoreQueryOpts(expr, m.queryOpts)
+	switch outcome {
+	case manticoreEmpty:
+		return true
+	case manticoreRun:
+		if len(*out) >= manticoreMaxORBranches {
+			return false
+		}
+		*out = append(*out, query)
+		return true
 	}
 	if expr == nil || expr.Kind != SearchOr {
 		return false
 	}
-	return m.canSearchTree(expr.Left, branches) && m.canSearchTree(expr.Right, branches)
-}
-
-func (m *ManticoreEngine) runSearchTree(expr *SearchExpr) (files []File, supported bool, err error) {
-	query, outcome := buildManticoreQueryOpts(expr, m.queryOpts)
-	switch outcome {
-	case manticoreEmpty:
-		return nil, true, nil
-	case manticoreRun:
-		files, err = m.search(query, MaxSearchResults)
-		return files, true, err
-	}
-	if expr.Kind != SearchOr {
-		return nil, false, nil
-	}
-	left, supported, err := m.runSearchTree(expr.Left)
-	if !supported || err != nil {
-		return nil, supported, err
-	}
-	right, supported, err := m.runSearchTree(expr.Right)
-	if !supported || err != nil {
-		return nil, supported, err
-	}
-	return mergeFiles(left, right, MaxSearchResults), true, nil
+	return m.collectSearchBranches(expr.Left, out) && m.collectSearchBranches(expr.Right, out)
 }
 
 // mergeFiles is a followed by the files of b it does not hold, one per hash and
 // size as a single statement groups them, at most limit.
 func mergeFiles(a, b []File, limit int) []File {
-	seen := make(map[string]struct{}, len(a)+len(b))
-	out := make([]File, 0, min(len(a)+len(b), limit))
-	for _, list := range [][]File{a, b} {
+	return mergeFileLists([][]File{a, b}, limit)
+}
+
+func mergeFileLists(lists [][]File, limit int) []File {
+	total := 0
+	for _, list := range lists {
+		total += len(list)
+	}
+	seen := make(map[SourceLookupKey]struct{}, min(total, limit))
+	out := make([]File, 0, min(total, limit))
+	for _, list := range lists {
 		for _, f := range list {
 			if len(out) >= limit {
 				return out
 			}
-			key := fmt.Sprintf("%x/%d", f.Hash, f.Size)
+			var key SourceLookupKey
+			copy(key.Hash[:], f.Hash)
+			key.Size = f.Size
 			if _, dup := seen[key]; dup {
 				continue
 			}

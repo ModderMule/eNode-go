@@ -125,10 +125,8 @@ func (c *tcpClient) handleIPv6Update(data *Buffer) {
 func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
 	reachable := c.server.isIPv6ReachableAt(c, addr)
 
-	// Lock order writeMu → storeMu → infoMu, as promoteSession: writeMu keeps a
-	// handover from exporting the session between the verdict and its packet.
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	// Hold storeMu only across the DB update so writeMu is never blocked behind
+	// remote DB latency; acquire writeMu briefly afterwards for the wire write.
 	c.storeMu.Lock()
 	c.infoMu.Lock()
 	if !c.v6Probing || c.v6ProbeGen != gen || !bytes.Equal(c.info.IPv6, addr) {
@@ -154,6 +152,11 @@ func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
 	}
 	c.storeMu.Unlock()
 	logging.Infof("tcp ipv6 update verdict remote=%s ipv6=%s reachable=%t", c.remoteHost(), net.IP(info.IPv6), reachable)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handedOff.Load() || c.server.parking.Load() != nil {
+		return
+	}
 	_ = c.writePacketLocked(c.buildServerIdent(nil))
 }
 

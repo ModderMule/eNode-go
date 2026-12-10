@@ -1,12 +1,15 @@
 package ed3k
 
 import (
+	"container/list"
 	"context"
 	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"enode/ed3k/ident"
 	"enode/storage"
@@ -27,6 +30,9 @@ const (
 	bridgeTests          = 16 // concurrent TCP tests
 	maxBridgeTested      = 16384
 	bridgeSweepCooldown  = time.Minute
+	bridgeCacheMax       = 16384
+	bridgePosCacheTTL    = 10 * time.Second
+	bridgeNegCacheTTL    = 30 * time.Second
 )
 
 // BridgeSource is an ed3k node listed on eD2K.
@@ -41,6 +47,13 @@ type bridgeTest struct {
 	running bool
 }
 
+type bridgeCacheEntry struct {
+	key       [16]byte
+	cands     []storage.Ed3kBridgeSource
+	limit     int
+	expiresAt time.Time
+}
+
 type bridge struct {
 	store     storage.Ed3kStore
 	dial      func(ctx context.Context, ep netip.AddrPort) error
@@ -53,6 +66,11 @@ type bridge struct {
 	lastSweep time.Time
 	tested    map[netip.AddrPort]*bridgeTest
 	listed    atomic.Uint64
+
+	cacheMu sync.Mutex
+	cache   map[[16]byte]*list.Element
+	lru     *list.List
+	sf      singleflight.Group
 }
 
 // SetBridgeTestTTL sets how long a TCP test result is kept.
@@ -73,7 +91,7 @@ func (n *Node) BridgeSources(ctx context.Context, ed2k [16]byte, limit int) []Br
 	}
 	b := n.bridge
 	now := time.Now()
-	cands, err := b.store.Ed3kBridge(ctx, ed2k, limit*2, now)
+	cands, err := b.lookupCandidates(ctx, ed2k, limit*2, now)
 	if err != nil || len(cands) == 0 {
 		return nil
 	}
@@ -110,7 +128,85 @@ func newBridge(store storage.Ed3kStore) *bridge {
 		ctx:    ctx,
 		cancel: cancel,
 		tested: map[netip.AddrPort]*bridgeTest{},
+		cache:  make(map[[16]byte]*list.Element),
+		lru:    list.New(),
 	}
+}
+
+func (b *bridge) lookupCandidates(ctx context.Context, ed2k [16]byte, want int, now time.Time) ([]storage.Ed3kBridgeSource, error) {
+	if cands, ok := b.cacheGet(ed2k, want, now); ok {
+		return cands, nil
+	}
+	v, err, _ := b.sf.Do(string(ed2k[:]), func() (any, error) {
+		now2 := time.Now()
+		if cands, ok := b.cacheGet(ed2k, want, now2); ok {
+			return cands, nil
+		}
+		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		cands, err := b.store.Ed3kBridge(qctx, ed2k, want, now2)
+		if err != nil {
+			return nil, err
+		}
+		b.cachePut(ed2k, cands, want, time.Now())
+		return cands, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	cands, _ := v.([]storage.Ed3kBridgeSource)
+	return cands, nil
+}
+
+func (b *bridge) cacheGet(key [16]byte, want int, now time.Time) ([]storage.Ed3kBridgeSource, bool) {
+	b.cacheMu.Lock()
+	defer b.cacheMu.Unlock()
+	el, ok := b.cache[key]
+	if !ok {
+		return nil, false
+	}
+	ent := el.Value.(*bridgeCacheEntry)
+	if now.After(ent.expiresAt) {
+		b.lru.Remove(el)
+		delete(b.cache, key)
+		return nil, false
+	}
+	if ent.limit < want && len(ent.cands) >= ent.limit {
+		return nil, false
+	}
+	b.lru.MoveToFront(el)
+	return ent.cands, true
+}
+
+func (b *bridge) cachePut(key [16]byte, cands []storage.Ed3kBridgeSource, limit int, now time.Time) {
+	ttl := bridgePosCacheTTL
+	if len(cands) == 0 {
+		ttl = bridgeNegCacheTTL
+	}
+	b.cacheMu.Lock()
+	defer b.cacheMu.Unlock()
+	if el, ok := b.cache[key]; ok {
+		ent := el.Value.(*bridgeCacheEntry)
+		ent.cands = cands
+		ent.limit = limit
+		ent.expiresAt = now.Add(ttl)
+		b.lru.MoveToFront(el)
+		return
+	}
+	if b.lru.Len() >= bridgeCacheMax {
+		if back := b.lru.Back(); back != nil {
+			ev := back.Value.(*bridgeCacheEntry)
+			delete(b.cache, ev.key)
+			b.lru.Remove(back)
+		}
+	}
+	ent := &bridgeCacheEntry{
+		key:       key,
+		cands:     cands,
+		limit:     limit,
+		expiresAt: now.Add(ttl),
+	}
+	b.cache[key] = b.lru.PushFront(ent)
 }
 
 func (b *bridge) close() {

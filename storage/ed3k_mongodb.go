@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -157,35 +158,73 @@ func (m *MongoDBEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim E
 	nowMs := now.UnixMilli()
 	v := ed3kSourceView{Total: m.ed3kTotal(ctx, now)}
 	var held mongoEd3kSource
-	switch err := c.FindOne(ctx, bson.M{"target": r.Target[:], "node_id": r.NodeID[:]}).Decode(&held); {
+	switch err := c.FindOne(ctx, bson.M{"target": r.Target[:], "node_id": r.NodeID[:]},
+		options.FindOne().SetProjection(bson.M{"_id": 0, "host": 1, "site": 1})).Decode(&held); {
 	case err == nil:
 		v.Held = &Ed3kSource{Host: held.Host, Site: held.Site}
 	case !errors.Is(err, mongo.ErrNoDocuments):
 		return 0, err
 	}
 	others := bson.M{"target": r.Target[:], "node_id": bson.M{"$ne": r.NodeID[:]}}
-	counts := []struct {
-		dst    *int
-		filter bson.M
-	}{
-		{&v.Count, bson.M{"target": r.Target[:]}},
-		{&v.HostCount, with(others, "host", r.Host)},
-		{&v.SiteCount, with(others, "site", r.Site)},
-	}
-	for _, q := range counts {
-		n, err := c.CountDocuments(ctx, q.filter)
-		if err != nil {
-			return 0, err
+	// Renewal from the same host and site always succeeds without counting.
+	if v.Held == nil || v.Held.Host != r.Host || v.Held.Site != r.Site {
+		var (
+			wg       sync.WaitGroup
+			firstErr error
+			errMu    sync.Mutex
+		)
+		setErr := func(e error) {
+			if e == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = e
+			}
+			errMu.Unlock()
 		}
-		*q.dst = int(n)
-	}
-	ev, err := c.CountDocuments(ctx, with(others, "lifetime_end", bson.M{"$lt": nowMs}), options.Count().SetLimit(1))
-	if err != nil {
-		return 0, err
-	}
-	v.Evictable = ev > 0
-	if v.HostTotal, v.SiteTotal, err = m.ed3kAddressTotals(ctx, r.Host, r.Site); err != nil {
-		return 0, err
+		counts := []struct {
+			dst    *int
+			filter bson.M
+		}{
+			{&v.Count, bson.M{"target": r.Target[:]}},
+			{&v.HostCount, with(others, "host", r.Host)},
+			{&v.SiteCount, with(others, "site", r.Site)},
+		}
+		for _, q := range counts {
+			wg.Add(1)
+			go func(dst *int, filter bson.M) {
+				defer wg.Done()
+				n, cerr := c.CountDocuments(ctx, filter)
+				if cerr != nil {
+					setErr(cerr)
+					return
+				}
+				*dst = int(n)
+			}(q.dst, q.filter)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ht, st, cerr := m.ed3kAddressTotals(ctx, r.Host, r.Site)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			v.HostTotal, v.SiteTotal = ht, st
+		}()
+		wg.Wait()
+		if firstErr != nil {
+			return 0, firstErr
+		}
+		// Only probe evictable kept records when the target is actually full.
+		if v.Held == nil && v.Count >= lim.SourcesPerTarget {
+			ev, err := c.CountDocuments(ctx, with(others, "lifetime_end", bson.M{"$lt": nowMs}), options.Count().SetLimit(1))
+			if err != nil {
+				return 0, err
+			}
+			v.Evictable = ev > 0
+		}
 	}
 	d := decideSource(v, r, lim)
 	if d.Full {
@@ -223,100 +262,334 @@ func (m *MongoDBEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim E
 
 // StoreEd3kKeyword stores a KEYWORD record.
 func (m *MongoDBEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, lim Ed3kLimits, now time.Time, verify func() error) (res Ed3kResult, err error) {
-	if err := m.ensureDB(); err != nil {
-		return 0, err
-	}
-	ctx, done, err := m.callAcquire(ctx)
+	out, err := m.StoreEd3kKeywordsBatch(ctx, []Ed3kKeywordBatchItem{{Record: r, Verify: verify}}, lim, now)
 	if err != nil {
 		return 0, err
+	}
+	return out[0], nil
+}
+
+// StoreEd3kKeywordsBatch stores multiple KEYWORD records under one target lease,
+// pre-checking byte-identical records and running Ed25519 verify() outside the
+// lease, fetching held rows + counts once, deciding in memory, and writing via
+// BulkWrite.
+func (m *MongoDBEngine) StoreEd3kKeywordsBatch(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) (out []Ed3kResult, err error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil, err
+	}
+	lim = lim.WithDefaults()
+	target := items[0].Record.Target
+	pubKey := items[0].Record.PubKey
+	host := items[0].Record.Host
+	site := items[0].Record.Site
+	uniform := true
+	for _, it := range items[1:] {
+		if it.Record.Target != target || it.Record.PubKey != pubKey || it.Record.Host != host || it.Record.Site != site {
+			uniform = false
+			break
+		}
+	}
+	if !uniform {
+		out = make([]Ed3kResult, len(items))
+		for i, it := range items {
+			res, serr := m.storeEd3kKeywordsSingleTarget(ctx, []Ed3kKeywordBatchItem{it}, lim, now)
+			if serr != nil {
+				return out, serr
+			}
+			out[i] = res[0]
+		}
+		return out, nil
+	}
+	return m.storeEd3kKeywordsSingleTarget(ctx, items, lim, now)
+}
+
+// StoreEd3kSourcesBatch stores multiple SOURCE records (primary target + Also)
+// in bulk with grouped per-target stats and one BulkWrite.
+func (m *MongoDBEngine) StoreEd3kSourcesBatch(ctx context.Context, recs []Ed3kSource, lim Ed3kLimits, now time.Time) (out []Ed3kResult, err error) {
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	if len(recs) == 1 {
+		r, serr := m.StoreEd3kSource(ctx, recs[0], lim, now)
+		if serr != nil {
+			return nil, serr
+		}
+		return []Ed3kResult{r}, nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil, err
+	}
+	nodeID := recs[0].NodeID
+	host := recs[0].Host
+	site := recs[0].Site
+	for _, r := range recs[1:] {
+		if r.NodeID != nodeID || r.Host != host || r.Site != site {
+			out = make([]Ed3kResult, len(recs))
+			for i, rec := range recs {
+				res, serr := m.StoreEd3kSource(ctx, rec, lim, now)
+				if serr != nil {
+					return out, serr
+				}
+				out[i] = res
+			}
+			return out, nil
+		}
+	}
+
+	ctx, done, err := m.callAcquire(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { done(err) }()
 	lim = lim.WithDefaults()
 	secret, err := m.ed3kSecret(ctx, now, false)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	unlock, files, err := m.ed3kLock(ctx, Ed3kKindKeyword, r.Target)
-	if err != nil {
-		return 0, err
-	}
-	defer unlock()
-	c := m.db.Collection(collEd3kKeywords)
-	hash := Ed3kSignedHash(r.Signed)
+	c := m.db.Collection(collEd3kSources)
 	nowMs := now.UnixMilli()
-	cur, err := c.Find(ctx, bson.M{"target": r.Target[:], "root": r.Root[:]})
+	total := m.ed3kTotal(ctx, now)
+
+	uniqueTargets := make([][16]byte, 0, len(recs))
+	seenTgt := make(map[[16]byte]struct{}, len(recs))
+	tgtIn := make([]any, 0, len(recs))
+	for _, r := range recs {
+		if _, dup := seenTgt[r.Target]; !dup {
+			seenTgt[r.Target] = struct{}{}
+			uniqueTargets = append(uniqueTargets, r.Target)
+			tb := make([]byte, 16)
+			copy(tb, r.Target[:])
+			tgtIn = append(tgtIn, tb)
+		}
+	}
+
+	// Read existing held rows for this node across all targets in 1 Find RTT.
+	heldCur, err := c.Find(ctx, bson.M{"node_id": nodeID[:], "target": bson.M{"$in": tgtIn}},
+		options.Find().SetProjection(bson.M{"_id": 0, "target": 1, "host": 1, "site": 1}))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var heldDocs []mongoEd3kKeyword
-	if err := cur.All(ctx, &heldDocs); err != nil {
-		return 0, err
+	var heldDocs []mongoEd3kSource
+	if err := heldCur.All(ctx, &heldDocs); err != nil {
+		_ = heldCur.Close(ctx)
+		return nil, err
 	}
-	v := ed3kKeywordView{Files: files, Total: m.ed3kTotal(ctx, now)}
-	for _, h := range heldDocs {
-		var x ed3kHeldKeyword
-		copy(x.PubKey[:], h.PubKey)
-		copy(x.SignedHash[:], h.SignedHash)
-		x.Site, x.Host = h.Site, h.Host
-		x.StoredAt, x.Expires = time.UnixMilli(h.StoredAt), time.UnixMilli(h.Expires)
-		if x.PubKey == r.PubKey && x.SignedHash == hash {
-			return Ed3kOlder, nil
-		}
-		v.Held = append(v.Held, x)
+	_ = heldCur.Close(ctx)
+	heldByTgt := make(map[[16]byte]*Ed3kSource, len(heldDocs))
+	for _, d := range heldDocs {
+		var k [16]byte
+		copy(k[:], d.Target)
+		heldByTgt[k] = &Ed3kSource{Host: d.Host, Site: d.Site}
 	}
-	if verify != nil {
-		if err := verify(); err != nil {
-			return Ed3kRejected, nil
-		}
-	}
-	n, err := c.CountDocuments(ctx, bson.M{"target": r.Target[:], "pubkey": r.PubKey[:]})
-	if err != nil {
-		return 0, err
-	}
-	v.KeyFiles = int(n)
-	roots, err := c.Distinct(ctx, "root", bson.M{"target": r.Target[:], "site": r.Site}).Raw()
-	if err != nil {
-		return 0, err
-	}
-	vals, _ := roots.Values()
-	v.SiteFiles = len(vals)
-	if v.HostTotal, v.SiteTotal, err = m.ed3kAddressTotals(ctx, r.Host, r.Site); err != nil {
-		return 0, err
-	}
-	d := decideKeyword(v, r, lim)
-	if d.Full {
-		if err := m.ed3kMarkFull(ctx, Ed3kKindKeyword, r.Target, nowMs); err != nil {
-			return 0, err
+
+	needCounts := false
+	for _, r := range recs {
+		if h := heldByTgt[r.Target]; h == nil || h.Host != r.Host || h.Site != r.Site {
+			needCounts = true
+			break
 		}
 	}
-	if d.Result != Ed3kStored {
-		return d.Result, nil
+	type tgtStat struct {
+		count, hostCount, siteCount int
+		evictable                   bool
 	}
-	if d.Replace != nil {
-		if _, err := c.DeleteOne(ctx, bson.M{"target": r.Target[:], "root": r.Root[:], "pubkey": d.Replace[:]}); err != nil {
-			return 0, err
+	stats := make(map[[16]byte]*tgtStat, len(uniqueTargets))
+	var hostTotal, siteTotal int
+	if needCounts {
+		var (
+			wg       sync.WaitGroup
+			firstErr error
+			errMu    sync.Mutex
+		)
+		setErr := func(e error) {
+			if e == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = e
+			}
+			errMu.Unlock()
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			ht, st, cerr := m.ed3kAddressTotals(ctx, host, site)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			hostTotal, siteTotal = ht, st
+		}()
+		go func() {
+			defer wg.Done()
+			pipe := mongo.Pipeline{
+				{{Key: "$match", Value: bson.M{"target": bson.M{"$in": tgtIn}}}},
+				{{Key: "$group", Value: bson.M{
+					"_id":   "$target",
+					"count": bson.M{"$sum": 1},
+					"host_count": bson.M{"$sum": bson.M{"$cond": bson.A{
+						bson.M{"$and": bson.A{
+							bson.M{"$ne": bson.A{"$node_id", nodeID[:]}},
+							bson.M{"$eq": bson.A{"$host", host}},
+						}}, 1, 0,
+					}}},
+					"site_count": bson.M{"$sum": bson.M{"$cond": bson.A{
+						bson.M{"$and": bson.A{
+							bson.M{"$ne": bson.A{"$node_id", nodeID[:]}},
+							bson.M{"$eq": bson.A{"$site", site}},
+						}}, 1, 0,
+					}}},
+					"evictable": bson.M{"$max": bson.M{"$cond": bson.A{
+						bson.M{"$and": bson.A{
+							bson.M{"$ne": bson.A{"$node_id", nodeID[:]}},
+							bson.M{"$lt": bson.A{"$lifetime_end", nowMs}},
+						}}, 1, 0,
+					}}},
+				}}},
+			}
+			cur, cerr := c.Aggregate(ctx, pipe)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			var aggRows []struct {
+				Target    []byte `bson:"_id"`
+				Count     int    `bson:"count"`
+				HostCount int    `bson:"host_count"`
+				SiteCount int    `bson:"site_count"`
+				Evictable int    `bson:"evictable"`
+			}
+			cerr = cur.All(ctx, &aggRows)
+			_ = cur.Close(ctx)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			for _, ar := range aggRows {
+				var k [16]byte
+				copy(k[:], ar.Target)
+				stats[k] = &tgtStat{
+					count:     ar.Count,
+					hostCount: ar.HostCount,
+					siteCount: ar.SiteCount,
+					evictable: ar.Evictable > 0,
+				}
+			}
+		}()
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
-	page := Ed3kPageKey(secret, r.Root[:], r.PubKey[:])
-	words := r.Words
-	if words == nil {
-		words = []string{}
+
+	out = make([]Ed3kResult, len(recs))
+	var fullTargets []any
+	var evictTargets [][16]byte
+	upserts := make(map[[16]byte]Ed3kSource, len(recs))
+	upsertOrder := make([][16]byte, 0, len(recs))
+	for i, r := range recs {
+		st := stats[r.Target]
+		if st == nil {
+			st = &tgtStat{}
+			stats[r.Target] = st
+		}
+		v := ed3kSourceView{
+			Held:      heldByTgt[r.Target],
+			Count:     st.count,
+			HostCount: st.hostCount,
+			SiteCount: st.siteCount,
+			HostTotal: hostTotal,
+			SiteTotal: siteTotal,
+			Total:     total,
+			Evictable: st.evictable,
+		}
+		d := decideSource(v, r, lim)
+		out[i] = d.Result
+		if d.Full {
+			tb := make([]byte, 16)
+			copy(tb, r.Target[:])
+			fullTargets = append(fullTargets, tb)
+		}
+		if d.Result != Ed3kStored {
+			continue
+		}
+		if d.Evict {
+			evictTargets = append(evictTargets, r.Target)
+			st.evictable = false
+		} else if v.Held == nil {
+			st.count++
+			total++
+			hostTotal++
+			siteTotal++
+		} else {
+			if v.Held.Host != r.Host {
+				hostTotal++
+			}
+			if v.Held.Site != r.Site {
+				siteTotal++
+			}
+		}
+		cp := r
+		heldByTgt[r.Target] = &cp
+		if _, exists := upserts[r.Target]; !exists {
+			upsertOrder = append(upsertOrder, r.Target)
+		}
+		upserts[r.Target] = r
 	}
-	doc := mongoEd3kKeyword{Target: r.Target[:], Root: r.Root[:], RootTarget: r.Root[:16], PubKey: r.PubKey[:],
-		PublisherID: r.PublisherID[:], Signed: r.Signed, SignedHash: hash[:], Words: words, Ext: r.Ext,
-		Size: int64(clampInt64(r.Size)), Sources: int64(r.Sources), Duration: int64(r.Duration), Bitrate: int64(r.Bitrate), Codec: r.Codec,
-		ED2K: r.ED2K, Host: r.Host, Site: r.Site, ViaSigner: r.ViaSigner,
-		StoredAt: nowMs, Expires: r.Expires.UnixMilli(), PageKey: page[:]}
-	if _, err := c.InsertOne(ctx, doc); err != nil {
-		return 0, err
-	}
-	if len(v.Held) == 0 {
-		if _, err := m.db.Collection(collEd3kTargets).UpdateOne(ctx, bson.M{"kind": Ed3kKindKeyword, "target": r.Target[:]},
-			bson.M{"$inc": bson.M{"files": 1}}); err != nil {
-			return 0, err
+
+	if len(fullTargets) > 0 {
+		tModels := make([]mongo.WriteModel, len(fullTargets))
+		for i, tb := range fullTargets {
+			tModels[i] = mongo.NewUpdateOneModel().
+				SetFilter(bson.M{"kind": Ed3kKindSource, "target": tb}).
+				SetUpdate(bson.M{"$set": bson.M{"full_at": nowMs}, "$setOnInsert": bson.M{"files": 0, "lock_until": int64(0)}}).
+				SetUpsert(true)
+		}
+		if _, err := m.db.Collection(collEd3kTargets).BulkWrite(ctx, tModels, options.BulkWrite().SetOrdered(false)); err != nil {
+			return out, err
 		}
 	}
-	return Ed3kStored, nil
+	for _, et := range evictTargets {
+		var victim struct {
+			ID bson.ObjectID `bson:"_id"`
+		}
+		if ferr := c.FindOne(ctx, bson.M{"target": et[:], "node_id": bson.M{"$ne": nodeID[:]}, "lifetime_end": bson.M{"$lt": nowMs}},
+			options.FindOne().SetSort(bson.D{{Key: "lifetime_end", Value: 1}}).SetProjection(bson.M{"_id": 1})).Decode(&victim); ferr == nil {
+			if _, derr := c.DeleteOne(ctx, bson.M{"_id": victim.ID}); derr != nil {
+				return out, derr
+			}
+		}
+	}
+	if len(upsertOrder) > 0 {
+		page := Ed3kPageKey(secret, nodeID[:])
+		models := make([]mongo.WriteModel, 0, len(upsertOrder))
+		for _, t := range upsertOrder {
+			r := upserts[t]
+			doc := mongoEd3kSource{
+				Target: append([]byte(nil), r.Target[:]...),
+				NodeID: append([]byte(nil), r.NodeID[:]...),
+				Peer:   r.Peer, Host: r.Host, Site: r.Site,
+				ED2K: r.ED2K, LifetimeEnd: r.LifetimeEnd.UnixMilli(),
+				Expires: r.LifetimeEnd.UnixMilli(), KeptBy: r.KeptBy,
+				PageKey: append([]byte(nil), page[:]...),
+			}
+			if r.EP4.IsValid() {
+				doc.EP4 = ident.EncodeEndpoint(r.EP4)
+			}
+			models = append(models, mongo.NewReplaceOneModel().
+				SetFilter(bson.M{"target": doc.Target, "node_id": doc.NodeID}).
+				SetReplacement(doc).
+				SetUpsert(true))
+		}
+		if _, err := c.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false)); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }
 
 // StoreEd3kNote stores a NOTE record.
@@ -334,46 +607,93 @@ func (m *MongoDBEngine) StoreEd3kNote(ctx context.Context, r Ed3kNote, lim Ed3kL
 	if err != nil {
 		return 0, err
 	}
+	c := m.db.Collection(collEd3kNotes)
+	hash := Ed3kSignedHash(r.Signed)
+	// Pre-check byte-identical note and run Ed25519 verify() outside the distributed lease.
+	if verify != nil {
+		var pre struct {
+			SignedHash []byte `bson:"signed_hash"`
+		}
+		ferr := c.FindOne(ctx, bson.M{"target": r.Target[:], "pubkey": r.PubKey[:]},
+			options.FindOne().SetProjection(bson.M{"_id": 0, "signed_hash": 1})).Decode(&pre)
+		if ferr == nil && bytes.Equal(pre.SignedHash, hash[:]) {
+			return Ed3kOlder, nil
+		}
+		if ferr != nil && !errors.Is(ferr, mongo.ErrNoDocuments) {
+			return 0, ferr
+		}
+		if err := verify(); err != nil {
+			return Ed3kRejected, nil
+		}
+	}
 	unlock, _, err := m.ed3kLock(ctx, Ed3kKindNote, r.Target)
 	if err != nil {
 		return 0, err
 	}
 	defer unlock()
-	c := m.db.Collection(collEd3kNotes)
-	hash := Ed3kSignedHash(r.Signed)
 	v := ed3kNoteView{Total: m.ed3kTotal(ctx, now)}
 	var held mongoEd3kNote
-	switch err := c.FindOne(ctx, bson.M{"target": r.Target[:], "pubkey": r.PubKey[:]}).Decode(&held); {
+	switch err := c.FindOne(ctx, bson.M{"target": r.Target[:], "pubkey": r.PubKey[:]},
+		options.FindOne().SetProjection(bson.M{"_id": 0, "signed_hash": 1, "host": 1, "site": 1, "expires": 1})).Decode(&held); {
 	case err == nil:
-		if string(held.SignedHash) == string(hash[:]) {
+		if bytes.Equal(held.SignedHash, hash[:]) {
 			return Ed3kOlder, nil
 		}
 		v.Held = &Ed3kNote{Host: held.Host, Site: held.Site, Expires: time.UnixMilli(held.Expires)}
 	case !errors.Is(err, mongo.ErrNoDocuments):
 		return 0, err
 	}
-	if verify != nil {
-		if err := verify(); err != nil {
-			return Ed3kRejected, nil
+	// Renewal from the same host and site (or older expires) needs no counts.
+	if v.Held == nil || (r.Expires.After(v.Held.Expires) && (v.Held.Host != r.Host || v.Held.Site != r.Site)) {
+		others := bson.M{"target": r.Target[:], "pubkey": bson.M{"$ne": r.PubKey[:]}}
+		var (
+			wg       sync.WaitGroup
+			firstErr error
+			errMu    sync.Mutex
+		)
+		setErr := func(e error) {
+			if e == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = e
+			}
+			errMu.Unlock()
 		}
-	}
-	others := bson.M{"target": r.Target[:], "pubkey": bson.M{"$ne": r.PubKey[:]}}
-	for _, q := range []struct {
-		dst    *int
-		filter bson.M
-	}{
-		{&v.Count, bson.M{"target": r.Target[:]}},
-		{&v.HostCount, with(others, "host", r.Host)},
-		{&v.SiteCount, with(others, "site", r.Site)},
-	} {
-		n, err := c.CountDocuments(ctx, q.filter)
-		if err != nil {
-			return 0, err
+		for _, q := range []struct {
+			dst    *int
+			filter bson.M
+		}{
+			{&v.Count, bson.M{"target": r.Target[:]}},
+			{&v.HostCount, with(others, "host", r.Host)},
+			{&v.SiteCount, with(others, "site", r.Site)},
+		} {
+			wg.Add(1)
+			go func(dst *int, filter bson.M) {
+				defer wg.Done()
+				n, cerr := c.CountDocuments(ctx, filter)
+				if cerr != nil {
+					setErr(cerr)
+					return
+				}
+				*dst = int(n)
+			}(q.dst, q.filter)
 		}
-		*q.dst = int(n)
-	}
-	if v.HostTotal, v.SiteTotal, err = m.ed3kAddressTotals(ctx, r.Host, r.Site); err != nil {
-		return 0, err
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ht, st, cerr := m.ed3kAddressTotals(ctx, r.Host, r.Site)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			v.HostTotal, v.SiteTotal = ht, st
+		}()
+		wg.Wait()
+		if firstErr != nil {
+			return 0, firstErr
+		}
 	}
 	d := decideNote(v, r, lim)
 	if d.Full {
@@ -412,7 +732,9 @@ func (m *MongoDBEngine) SearchEd3kSources(ctx context.Context, target [16]byte, 
 	defer func() { done(err) }()
 	cur, err := m.db.Collection(collEd3kSources).Find(ctx,
 		bson.M{"target": target[:], "expires": bson.M{"$gt": now.UnixMilli()}},
-		options.Find().SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
+		options.Find().
+			SetProjection(bson.M{"_id": 0, "node_id": 1, "peer": 1, "host": 1, "site": 1, "ep4": 1, "ed2k_cap": 1, "lifetime_end": 1, "kept_by": 1}).
+			SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
 	if err != nil {
 		return nil, false, err
 	}
@@ -455,7 +777,9 @@ func (m *MongoDBEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte,
 		Files  int   `bson:"files"`
 		FullAt int64 `bson:"full_at"`
 	}
-	switch err := m.db.Collection(collEd3kTargets).FindOne(ctx, bson.M{"kind": Ed3kKindKeyword, "target": target[:]}).Decode(&t); {
+	switch err := m.db.Collection(collEd3kTargets).FindOne(ctx,
+		bson.M{"kind": Ed3kKindKeyword, "target": target[:]},
+		options.FindOne().SetProjection(bson.M{"_id": 0, "files": 1, "full_at": 1})).Decode(&t); {
 	case errors.Is(err, mongo.ErrNoDocuments):
 		return p, nil
 	case err != nil:
@@ -464,7 +788,14 @@ func (m *MongoDBEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte,
 	p.Files = t.Files
 	p.Spill = t.FullAt > 0 && now.Sub(time.UnixMilli(t.FullAt)) < ed3kFullMemory(Ed3kKindKeyword)
 	cur, err := m.db.Collection(collEd3kKeywords).Find(ctx, ed3kMongoKeywordFilter(target, q, now),
-		options.Find().SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
+		options.Find().
+			SetProjection(bson.M{
+				"_id": 0, "root": 1, "pubkey": 1, "publisher_id": 1, "signed": 1,
+				"ext": 1, "size": 1, "sources": 1, "duration": 1, "bitrate": 1,
+				"codec": 1, "ed2k": 1, "host": 1, "site": 1, "via_signer": 1,
+				"stored_at": 1, "expires": 1,
+			}).
+			SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
 	if err != nil {
 		return p, err
 	}
@@ -506,7 +837,9 @@ func (m *MongoDBEngine) SearchEd3kNotes(ctx context.Context, target [16]byte, of
 	defer func() { done(err) }()
 	cur, err := m.db.Collection(collEd3kNotes).Find(ctx,
 		bson.M{"target": target[:], "expires": bson.M{"$gt": now.UnixMilli()}},
-		options.Find().SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
+		options.Find().
+			SetProjection(bson.M{"_id": 0, "pubkey": 1, "signed": 1, "host": 1, "site": 1, "expires": 1}).
+			SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
 	if err != nil {
 		return nil, false, err
 	}
@@ -541,6 +874,34 @@ func (m *MongoDBEngine) KeepEd3kSources(ctx context.Context, keptBy string, unti
 		bson.M{"kept_by": keptBy, "expires": bson.M{"$lt": until.UnixMilli()}},
 		bson.M{"$set": bson.M{"expires": until.UnixMilli()}})
 	return err
+}
+
+// KeepEd3kSourcesBatch extends kept sources for many live connections in 500-key
+// chunks (`kept_by: {$in: ...}`) instead of one round-trip per session.
+func (m *MongoDBEngine) KeepEd3kSourcesBatch(ctx context.Context, keptBys []string, until time.Time) (err error) {
+	if len(keptBys) == 0 {
+		return nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return err
+	}
+	const chunkSize = 500
+	untilMs := until.UnixMilli()
+	for start := 0; start < len(keptBys); start += chunkSize {
+		chunk := keptBys[start:min(start+chunkSize, len(keptBys))]
+		cctx, done, aerr := m.callAcquire(ctx)
+		if aerr != nil {
+			return aerr
+		}
+		_, err = m.db.Collection(collEd3kSources).UpdateMany(cctx,
+			bson.M{"kept_by": bson.M{"$in": chunk}, "expires": bson.M{"$lt": untilMs}},
+			bson.M{"$set": bson.M{"expires": untilMs}})
+		done(err)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ReleaseEd3kSources ends the keeping of a closed connection.
@@ -652,7 +1013,7 @@ func (m *MongoDBEngine) ExpireEd3k(ctx context.Context, now time.Time) (total in
 }
 
 // Ed3kBridge returns live sources of the ed2k hash whose publisher signed a
-// KEYWORD record giving that hash for the file.
+// KEYWORD record giving that hash for the file in a single $lookup round-trip.
 func (m *MongoDBEngine) Ed3kBridge(ctx context.Context, ed2k [16]byte, limit int, now time.Time) (out []Ed3kBridgeSource, err error) {
 	if err := m.ensureDB(); err != nil {
 		return nil, err
@@ -666,35 +1027,55 @@ func (m *MongoDBEngine) Ed3kBridge(ctx context.Context, ed2k [16]byte, limit int
 	}
 	defer func() { done(err) }()
 	nowMs := now.UnixMilli()
-	cur, err := m.db.Collection(collEd3kKeywords).Find(ctx, bson.M{"ed2k": ed2k[:], "expires": bson.M{"$gt": nowMs}},
-		options.Find().SetProjection(bson.M{"root_target": 1, "publisher_id": 1}).SetLimit(int64(limit*4)))
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"ed2k": ed2k[:], "expires": bson.M{"$gt": nowMs}}}},
+		{{Key: "$limit", Value: int64(limit * 4)}},
+		{{Key: "$group", Value: bson.M{
+			"_id":         "$publisher_id",
+			"root_target": bson.M{"$first": "$root_target"},
+		}}},
+		{{Key: "$lookup", Value: bson.M{
+			"from": collEd3kSources,
+			"let":  bson.M{"rt": "$root_target", "pid": "$_id"},
+			"pipeline": mongo.Pipeline{
+				{{Key: "$match", Value: bson.M{
+					"$expr": bson.M{"$and": bson.A{
+						bson.M{"$eq": bson.A{"$target", "$$rt"}},
+						bson.M{"$eq": bson.A{"$node_id", "$$pid"}},
+					}},
+					"ed2k_cap": true,
+					"ep4":      bson.M{"$exists": true},
+					"expires":  bson.M{"$gt": nowMs},
+				}}},
+				{{Key: "$project", Value: bson.M{"_id": 0, "node_id": 1, "ep4": 1}}},
+				{{Key: "$limit", Value: int64(1)}},
+			},
+			"as": "src",
+		}}},
+		{{Key: "$unwind", Value: "$src"}},
+		{{Key: "$project", Value: bson.M{"_id": 0, "node_id": "$src.node_id", "ep4": "$src.ep4"}}},
+		{{Key: "$limit", Value: int64(limit)}},
+	}
+	cur, err := m.db.Collection(collEd3kKeywords).Aggregate(ctx, pipeline,
+		options.Aggregate().SetBatchSize(int32(limit+1)))
 	if err != nil {
 		return nil, err
 	}
-	var kws []mongoEd3kKeyword
-	if err := cur.All(ctx, &kws); err != nil {
+	defer cur.Close(ctx)
+	var rows []struct {
+		NodeID []byte `bson:"node_id"`
+		EP4    []byte `bson:"ep4"`
+	}
+	if err := cur.All(ctx, &rows); err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	for _, k := range kws {
-		if len(out) >= limit || seen[string(k.PublisherID)] {
-			continue
-		}
-		var s mongoEd3kSource
-		err := m.db.Collection(collEd3kSources).FindOne(ctx, bson.M{"target": k.RootTarget, "node_id": k.PublisherID,
-			"ed2k_cap": true, "ep4": bson.M{"$exists": true}, "expires": bson.M{"$gt": nowMs}}).Decode(&s)
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
+	out = make([]Ed3kBridgeSource, 0, len(rows))
+	for _, r := range rows {
 		var b Ed3kBridgeSource
-		copy(b.NodeID[:], s.NodeID)
-		if b.EP4, _, err = ident.DecodeEndpoint(s.EP4); err != nil || !b.EP4.IsValid() {
+		copy(b.NodeID[:], r.NodeID)
+		if b.EP4, _, err = ident.DecodeEndpoint(r.EP4); err != nil || !b.EP4.IsValid() {
 			continue
 		}
-		seen[string(k.PublisherID)] = true
 		out = append(out, b)
 	}
 	return out, nil
@@ -780,19 +1161,50 @@ func (m *MongoDBEngine) ed3kMarkFull(ctx context.Context, kind uint8, target [16
 }
 
 func (m *MongoDBEngine) ed3kAddressTotals(ctx context.Context, host, site string) (int, int, error) {
-	var h, s int
-	for _, coll := range []string{collEd3kSources, collEd3kKeywords, collEd3kNotes} {
-		n, err := m.db.Collection(coll).CountDocuments(ctx, bson.M{"host": host})
-		if err != nil {
-			return 0, 0, err
+	colls := []string{collEd3kSources, collEd3kKeywords, collEd3kNotes}
+	var (
+		hTotals  [3]int64
+		sTotals  [3]int64
+		wg       sync.WaitGroup
+		firstErr error
+		errMu    sync.Mutex
+	)
+	setErr := func(e error) {
+		if e == nil {
+			return
 		}
-		h += int(n)
-		if n, err = m.db.Collection(coll).CountDocuments(ctx, bson.M{"site": site}); err != nil {
-			return 0, 0, err
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = e
 		}
-		s += int(n)
+		errMu.Unlock()
 	}
-	return h, s, nil
+	for i, coll := range colls {
+		wg.Add(2)
+		go func(idx int, name string) {
+			defer wg.Done()
+			n, err := m.db.Collection(name).CountDocuments(ctx, bson.M{"host": host})
+			if err != nil {
+				setErr(err)
+				return
+			}
+			hTotals[idx] = n
+		}(i, coll)
+		go func(idx int, name string) {
+			defer wg.Done()
+			n, err := m.db.Collection(name).CountDocuments(ctx, bson.M{"site": site})
+			if err != nil {
+				setErr(err)
+				return
+			}
+			sTotals[idx] = n
+		}(i, coll)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return 0, 0, firstErr
+	}
+	return int(hTotals[0] + hTotals[1] + hTotals[2]), int(sTotals[0] + sTotals[1] + sTotals[2]), nil
 }
 
 // ed3kTotal is the number of records held, from the collections' estimated
@@ -908,56 +1320,87 @@ func (m *MongoDBEngine) ed3kRotate(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// ed3kExpireKeywords deletes expired keyword records and recomputes the exact
-// file count of each affected target under its lock so concurrent stores or
-// multi-instance sweeps cannot drift ed3k_targets.files.
+// ed3kExpireKeywords deletes expired keyword records in bounded batches and
+// recomputes exact distinct-root counts for affected targets in one aggregation
+// + BulkWrite (avoiding unbounded scans, 16 MiB Distinct caps, and N serial locks).
 func (m *MongoDBEngine) ed3kExpireKeywords(ctx context.Context, nowMs int64) (int, error) {
 	c := m.db.Collection(collEd3kKeywords)
-	cur, err := c.Find(ctx, bson.M{"expires": bson.M{"$lte": nowMs}}, options.Find().SetProjection(bson.M{"target": 1}))
-	if err != nil {
-		return 0, err
-	}
-	targets := map[string]struct{}{}
-	for cur.Next(ctx) {
-		var d mongoEd3kKeyword
-		if err := cur.Decode(&d); err != nil {
-			cur.Close(ctx)
-			return 0, err
-		}
-		targets[string(d.Target)] = struct{}{}
-	}
-	if err := cur.Err(); err != nil {
-		cur.Close(ctx)
-		return 0, err
-	}
-	cur.Close(ctx)
-	res, err := c.DeleteMany(ctx, bson.M{"expires": bson.M{"$lte": nowMs}})
-	if err != nil {
-		return 0, err
-	}
-	for t := range targets {
-		var target [16]byte
-		copy(target[:], t)
-		unlock, _, err := m.ed3kLock(ctx, Ed3kKindKeyword, target)
+	totalDeleted := 0
+	for {
+		cur, err := c.Find(ctx, bson.M{"expires": bson.M{"$lte": nowMs}},
+			options.Find().SetProjection(bson.M{"_id": 1, "target": 1}).SetLimit(ed3kExpireBatch))
 		if err != nil {
-			return int(res.DeletedCount), err
+			return totalDeleted, err
 		}
-		roots, err := c.Distinct(ctx, "root", bson.M{"target": target[:]}).Raw()
-		if err == nil {
-			vals, verr := roots.Values()
-			err = verr
-			if err == nil {
-				_, err = m.db.Collection(collEd3kTargets).UpdateOne(ctx,
-					bson.M{"kind": Ed3kKindKeyword, "target": target[:]},
-					bson.M{"$set": bson.M{"files": len(vals)}})
+		var ids []bson.ObjectID
+		targets := map[string][]byte{}
+		for cur.Next(ctx) {
+			var d struct {
+				ID     bson.ObjectID `bson:"_id"`
+				Target []byte        `bson:"target"`
+			}
+			if err := cur.Decode(&d); err != nil {
+				_ = cur.Close(ctx)
+				return totalDeleted, err
+			}
+			ids = append(ids, d.ID)
+			targets[string(d.Target)] = d.Target
+		}
+		if err := cur.Err(); err != nil {
+			_ = cur.Close(ctx)
+			return totalDeleted, err
+		}
+		_ = cur.Close(ctx)
+		if len(ids) == 0 {
+			return totalDeleted, nil
+		}
+		res, err := c.DeleteMany(ctx, bson.M{"_id": bson.M{"$in": ids}})
+		if err != nil {
+			return totalDeleted, err
+		}
+		totalDeleted += int(res.DeletedCount)
+
+		tgtSlice := make([]any, 0, len(targets))
+		for _, tb := range targets {
+			tgtSlice = append(tgtSlice, tb)
+		}
+		pipe := mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"target": bson.M{"$in": tgtSlice}}}},
+			{{Key: "$group", Value: bson.M{"_id": bson.M{"t": "$target", "r": "$root"}}}},
+			{{Key: "$group", Value: bson.M{"_id": "$_id.t", "files": bson.M{"$sum": 1}}}},
+		}
+		aggCur, err := c.Aggregate(ctx, pipe)
+		if err != nil {
+			return totalDeleted, err
+		}
+		counts := make(map[string]int, len(targets))
+		var aggRows []struct {
+			Target []byte `bson:"_id"`
+			Files  int    `bson:"files"`
+		}
+		if err := aggCur.All(ctx, &aggRows); err != nil {
+			_ = aggCur.Close(ctx)
+			return totalDeleted, err
+		}
+		_ = aggCur.Close(ctx)
+		for _, r := range aggRows {
+			counts[string(r.Target)] = r.Files
+		}
+		models := make([]mongo.WriteModel, 0, len(targets))
+		for k, tb := range targets {
+			models = append(models, mongo.NewUpdateOneModel().
+				SetFilter(bson.M{"kind": Ed3kKindKeyword, "target": tb}).
+				SetUpdate(bson.M{"$set": bson.M{"files": counts[k]}}))
+		}
+		if len(models) > 0 {
+			if _, err := m.db.Collection(collEd3kTargets).BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false)); err != nil {
+				return totalDeleted, err
 			}
 		}
-		unlock()
-		if err != nil {
-			return int(res.DeletedCount), err
+		if len(ids) < ed3kExpireBatch {
+			return totalDeleted, nil
 		}
 	}
-	return int(res.DeletedCount), nil
 }
 
 // ed3kMongoKeywordFilter is the filter of a keyword search.
@@ -1087,7 +1530,9 @@ func (m *MongoDBEngine) Ed3kTarget(ctx context.Context, kind uint8, target [16]b
 		Files  int   `bson:"files"`
 		FullAt int64 `bson:"full_at"`
 	}
-	err = m.db.Collection(collEd3kTargets).FindOne(ctx, bson.M{"kind": kind, "target": target[:]}).Decode(&t)
+	err = m.db.Collection(collEd3kTargets).FindOne(ctx,
+		bson.M{"kind": kind, "target": target[:]},
+		options.FindOne().SetProjection(bson.M{"_id": 0, "files": 1, "full_at": 1})).Decode(&t)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return 0, false, nil
 	}
@@ -1106,4 +1551,407 @@ func (d mongoEd3kKeyword) keyword() Ed3kKeyword {
 	copy(r.PubKey[:], d.PubKey)
 	copy(r.PublisherID[:], d.PublisherID)
 	return r
+}
+
+func (m *MongoDBEngine) storeEd3kKeywordsSingleTarget(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) (out []Ed3kResult, err error) {
+	ctx, done, err := m.callAcquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { done(err) }()
+	secret, err := m.ed3kSecret(ctx, now, false)
+	if err != nil {
+		return nil, err
+	}
+	c := m.db.Collection(collEd3kKeywords)
+	out = make([]Ed3kResult, len(items))
+	decided := make([]bool, len(items))
+	hashes := make([][32]byte, len(items))
+	target := items[0].Record.Target
+	pubKey := items[0].Record.PubKey
+	host := items[0].Record.Host
+	site := items[0].Record.Site
+
+	needVerify := false
+	seenRoot := make(map[[32]byte]struct{}, len(items))
+	uniqueRoots := make([]any, 0, len(items))
+	for i, it := range items {
+		hashes[i] = Ed3kSignedHash(it.Record.Signed)
+		if it.Verify != nil {
+			needVerify = true
+		}
+		if _, dup := seenRoot[it.Record.Root]; !dup {
+			seenRoot[it.Record.Root] = struct{}{}
+			rb := make([]byte, 32)
+			copy(rb, it.Record.Root[:])
+			uniqueRoots = append(uniqueRoots, rb)
+		}
+	}
+
+	// Pre-check byte-identical records and run Ed25519 verify() outside ed3kLock.
+	if needVerify {
+		pCur, ferr := c.Find(ctx,
+			bson.M{"target": target[:], "pubkey": pubKey[:], "root": bson.M{"$in": uniqueRoots}},
+			options.Find().SetProjection(bson.M{"_id": 0, "root": 1, "signed_hash": 1}))
+		if ferr != nil {
+			return nil, ferr
+		}
+		var preDocs []struct {
+			Root       []byte `bson:"root"`
+			SignedHash []byte `bson:"signed_hash"`
+		}
+		if derr := pCur.All(ctx, &preDocs); derr != nil {
+			_ = pCur.Close(ctx)
+			return nil, derr
+		}
+		_ = pCur.Close(ctx)
+		existingHash := make(map[[32]byte][32]byte, len(preDocs))
+		for _, d := range preDocs {
+			var rk, sh [32]byte
+			copy(rk[:], d.Root)
+			copy(sh[:], d.SignedHash)
+			existingHash[rk] = sh
+		}
+		remaining := 0
+		for i, it := range items {
+			if sh, ok := existingHash[it.Record.Root]; ok && sh == hashes[i] {
+				out[i] = Ed3kOlder
+				decided[i] = true
+				continue
+			}
+			if it.Verify != nil {
+				if verr := it.Verify(); verr != nil {
+					out[i] = Ed3kRejected
+					decided[i] = true
+					continue
+				}
+			}
+			remaining++
+		}
+		if remaining == 0 {
+			return out, nil
+		}
+	}
+
+	clear(seenRoot)
+	activeRoots := make([]any, 0, len(uniqueRoots))
+	for i, it := range items {
+		if decided[i] {
+			continue
+		}
+		if _, dup := seenRoot[it.Record.Root]; !dup {
+			seenRoot[it.Record.Root] = struct{}{}
+			rb := make([]byte, 32)
+			copy(rb, it.Record.Root[:])
+			activeRoots = append(activeRoots, rb)
+		}
+	}
+	if len(activeRoots) == 0 {
+		return out, nil
+	}
+
+	unlock, files, err := m.ed3kLock(ctx, Ed3kKindKeyword, target)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	nowMs := now.UnixMilli()
+	cur, err := c.Find(ctx,
+		bson.M{"target": target[:], "root": bson.M{"$in": activeRoots}},
+		options.Find().SetProjection(bson.M{
+			"_id": 0, "root": 1, "pubkey": 1, "signed_hash": 1,
+			"site": 1, "host": 1, "stored_at": 1, "expires": 1,
+		}))
+	if err != nil {
+		return nil, err
+	}
+	var heldDocs []mongoEd3kKeyword
+	if err := cur.All(ctx, &heldDocs); err != nil {
+		_ = cur.Close(ctx)
+		return nil, err
+	}
+	_ = cur.Close(ctx)
+
+	type rootPub struct {
+		root [32]byte
+		pub  [32]byte
+	}
+	heldByRoot := make(map[[32]byte][]ed3kHeldKeyword, len(activeRoots))
+	dbHeld := make(map[rootPub]struct{}, len(heldDocs))
+	for _, h := range heldDocs {
+		var rk [32]byte
+		copy(rk[:], h.Root)
+		var x ed3kHeldKeyword
+		copy(x.PubKey[:], h.PubKey)
+		copy(x.SignedHash[:], h.SignedHash)
+		x.Site, x.Host = h.Site, h.Host
+		x.StoredAt, x.Expires = time.UnixMilli(h.StoredAt), time.UnixMilli(h.Expires)
+		heldByRoot[rk] = append(heldByRoot[rk], x)
+		dbHeld[rootPub{rk, x.PubKey}] = struct{}{}
+	}
+
+	needCounts := false
+	for i, it := range items {
+		if decided[i] {
+			continue
+		}
+		r := it.Record
+		var own *ed3kHeldKeyword
+		for j := range heldByRoot[r.Root] {
+			h := &heldByRoot[r.Root][j]
+			if h.PubKey == r.PubKey {
+				own = h
+				break
+			}
+		}
+		if own == nil || (r.Expires.After(own.Expires) && (own.Host != r.Host || own.Site != r.Site)) {
+			needCounts = true
+			break
+		}
+	}
+
+	total := m.ed3kTotal(ctx, now)
+	var keyFiles, siteFiles, hostTotal, siteTotal int
+	if needCounts {
+		var (
+			wg       sync.WaitGroup
+			firstErr error
+			errMu    sync.Mutex
+		)
+		setErr := func(e error) {
+			if e == nil {
+				return
+			}
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = e
+			}
+			errMu.Unlock()
+		}
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			n, cerr := c.CountDocuments(ctx, bson.M{"target": target[:], "pubkey": pubKey[:]})
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			keyFiles = int(n)
+		}()
+		go func() {
+			defer wg.Done()
+			pipe := mongo.Pipeline{
+				{{Key: "$match", Value: bson.M{"target": target[:], "site": site}}},
+				{{Key: "$group", Value: bson.M{"_id": "$root"}}},
+				{{Key: "$count", Value: "n"}},
+			}
+			aCur, cerr := c.Aggregate(ctx, pipe)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			var res []struct {
+				N int `bson:"n"`
+			}
+			cerr = aCur.All(ctx, &res)
+			_ = aCur.Close(ctx)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			if len(res) > 0 {
+				siteFiles = res[0].N
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ht, st, cerr := m.ed3kAddressTotals(ctx, host, site)
+			if cerr != nil {
+				setErr(cerr)
+				return
+			}
+			hostTotal, siteTotal = ht, st
+		}()
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+
+	curFiles := files
+	curTotal := total
+	addedFiles := 0
+	markedFull := false
+	toDeleteDB := make(map[rootPub]struct{})
+	type pendingIns struct {
+		rec  Ed3kKeyword
+		hash [32]byte
+	}
+	insertsByKey := make(map[rootPub]pendingIns, len(items))
+	insertOrder := make([]rootPub, 0, len(items))
+
+	for i, it := range items {
+		if decided[i] {
+			continue
+		}
+		r := it.Record
+		hash := hashes[i]
+		held := heldByRoot[r.Root]
+		byteSame := false
+		for _, h := range held {
+			if h.PubKey == r.PubKey && h.SignedHash == hash {
+				byteSame = true
+				break
+			}
+		}
+		if byteSame {
+			out[i] = Ed3kOlder
+			continue
+		}
+		v := ed3kKeywordView{
+			Files:     curFiles,
+			KeyFiles:  keyFiles,
+			SiteFiles: siteFiles,
+			HostTotal: hostTotal,
+			SiteTotal: siteTotal,
+			Total:     curTotal,
+			Held:      held,
+		}
+		d := decideKeyword(v, r, lim)
+		out[i] = d.Result
+		if d.Full {
+			markedFull = true
+		}
+		if d.Result != Ed3kStored {
+			continue
+		}
+		siteHadBefore := false
+		for _, h := range held {
+			if h.Site == r.Site {
+				siteHadBefore = true
+				break
+			}
+		}
+		if d.Replace != nil {
+			repKey := rootPub{r.Root, *d.Replace}
+			if _, inDB := dbHeld[repKey]; inDB {
+				toDeleteDB[repKey] = struct{}{}
+			}
+			delete(insertsByKey, repKey)
+			var rep ed3kHeldKeyword
+			kept := held[:0]
+			for _, h := range held {
+				if h.PubKey == *d.Replace {
+					rep = h
+					continue
+				}
+				kept = append(kept, h)
+			}
+			held = kept
+			if rep.PubKey != r.PubKey {
+				keyFiles++
+			}
+			if rep.Host != r.Host {
+				hostTotal++
+			}
+			if rep.Site != r.Site {
+				siteTotal++
+			}
+		} else {
+			if len(held) == 0 {
+				curFiles++
+				addedFiles++
+			}
+			keyFiles++
+			hostTotal++
+			siteTotal++
+			curTotal++
+		}
+		if !siteHadBefore {
+			siteFiles++
+		}
+		held = append(held, ed3kHeldKeyword{
+			PubKey:     r.PubKey,
+			SignedHash: hash,
+			Site:       r.Site,
+			Host:       r.Host,
+			StoredAt:   now,
+			Expires:    r.Expires,
+		})
+		heldByRoot[r.Root] = held
+
+		insKey := rootPub{r.Root, r.PubKey}
+		if _, exists := insertsByKey[insKey]; !exists {
+			insertOrder = append(insertOrder, insKey)
+		}
+		insertsByKey[insKey] = pendingIns{rec: r, hash: hash}
+	}
+
+	// Execute deletes and inserts in one ordered BulkWrite (deletes first to satisfy unique index).
+	var models []mongo.WriteModel
+	for k := range toDeleteDB {
+		rb := make([]byte, 32)
+		copy(rb, k.root[:])
+		pb := make([]byte, 32)
+		copy(pb, k.pub[:])
+		models = append(models, mongo.NewDeleteOneModel().SetFilter(
+			bson.M{"target": target[:], "root": rb, "pubkey": pb}))
+	}
+	for _, k := range insertOrder {
+		p, ok := insertsByKey[k]
+		if !ok {
+			continue
+		}
+		delete(insertsByKey, k)
+		r := p.rec
+		page := Ed3kPageKey(secret, r.Root[:], r.PubKey[:])
+		words := r.Words
+		if words == nil {
+			words = []string{}
+		}
+		doc := mongoEd3kKeyword{
+			Target:      append([]byte(nil), r.Target[:]...),
+			Root:        append([]byte(nil), r.Root[:]...),
+			RootTarget:  append([]byte(nil), r.Root[:16]...),
+			PubKey:      append([]byte(nil), r.PubKey[:]...),
+			PublisherID: append([]byte(nil), r.PublisherID[:]...),
+			Signed:      r.Signed,
+			SignedHash:  append([]byte(nil), p.hash[:]...),
+			Words:       words,
+			Ext:         r.Ext,
+			Size:        int64(clampInt64(r.Size)),
+			Sources:     int64(r.Sources),
+			Duration:    int64(r.Duration),
+			Bitrate:     int64(r.Bitrate),
+			Codec:       r.Codec,
+			ED2K:        r.ED2K,
+			Host:        r.Host,
+			Site:        r.Site,
+			ViaSigner:   r.ViaSigner,
+			StoredAt:    nowMs,
+			Expires:     r.Expires.UnixMilli(),
+			PageKey:     append([]byte(nil), page[:]...),
+		}
+		models = append(models, mongo.NewInsertOneModel().SetDocument(doc))
+	}
+	if len(models) > 0 {
+		if _, err := c.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(true)); err != nil {
+			return out, err
+		}
+	}
+	if addedFiles > 0 || markedFull {
+		upd := bson.M{}
+		if addedFiles > 0 {
+			upd["$inc"] = bson.M{"files": addedFiles}
+		}
+		if markedFull {
+			upd["$set"] = bson.M{"full_at": nowMs}
+		}
+		if _, err := m.db.Collection(collEd3kTargets).UpdateOne(ctx,
+			bson.M{"kind": Ed3kKindKeyword, "target": target[:]}, upd); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
 }

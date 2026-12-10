@@ -181,6 +181,7 @@ func (s *Server) connectHandler() http.Handler {
 	metav1connect.RegisterAccountApiHandler(srv, s.svc)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, srv,
+		connecthttp.WithCompressMinBytes(1024),
 		connecthttp.WithReadMaxBytes(64<<10),
 		connecthttp.WithSendMaxBytes(s.cfg.MaxMetafileBytes+(64<<10)),
 	)

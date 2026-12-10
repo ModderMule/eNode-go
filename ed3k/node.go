@@ -380,17 +380,19 @@ func (n *Node) sweepLoop() {
 			n.budget.sweep(now)
 		case <-keep.C:
 			n.mu.Lock()
-			var keepers []*session
+			var connIDs []string
 			for _, s := range n.sessions {
 				if s.storedSources.Load() {
-					keepers = append(keepers, s)
+					connIDs = append(connIDs, s.connID)
 				}
 			}
 			n.mu.Unlock()
-			for _, s := range keepers {
-				if err := n.idx.Keep(n.ctx, s.connID); err != nil {
-					logging.Warnf("ed3k: keeping sources of %s: %v", s.id, err)
+			if len(connIDs) > 0 {
+				kctx, cancel := context.WithTimeout(n.ctx, 2*time.Minute)
+				if err := n.idx.KeepBatch(kctx, connIDs); err != nil {
+					logging.Warnf("ed3k: keeping sources of %d connections: %v", len(connIDs), err)
 				}
+				cancel()
 			}
 		}
 	}

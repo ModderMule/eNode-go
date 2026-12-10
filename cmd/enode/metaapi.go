@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"enode/accounts"
@@ -45,7 +47,13 @@ type metaAPIRuntime struct {
 	tls bool
 	// requestsPerMinute is the global request limit, 0 when off, for the log.
 	requestsPerMinute int
+
+	countsMu     sync.Mutex
+	cachedCounts map[storage.AccountState]int
+	countsAt     time.Time
 }
+
+const dashboardCountsTTL = 20 * time.Second
 
 // buildMetaAPI builds the Meta API when metaApi.enabled is on, or returns nil.
 //
@@ -75,7 +83,20 @@ func buildMetaAPI(ctx context.Context, cfg config.Config, engine, servedFiles st
 			logging.Warnf("meta api: accounts are kept by the memory engine and are lost on restart; use mysql or mongodb")
 		}
 		var err error
-		accts, err = accounts.New(accounts.ConfigFrom(c.Accounts), store, accountStepRegistry(), c.Accounts.Steps, &http.Client{Timeout: 20 * time.Second})
+		acctHTTP := &http.Client{
+			Timeout: 20 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				ForceAttemptHTTP2:   true,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			},
+		}
+		accts, err = accounts.New(accounts.ConfigFrom(c.Accounts), store, accountStepRegistry(), c.Accounts.Steps, acctHTTP)
 		if err != nil {
 			return nil, err
 		}
@@ -279,16 +300,34 @@ func (rt *metaAPIRuntime) adminStats() *admin.MetaAPIStats {
 	}
 	if rt.accounts != nil {
 		out.AuthMode = "account"
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if counts, err := rt.accounts.Counts(ctx); err == nil {
-			out.AccountsPending = counts[storage.AccountPending]
-			out.AccountsActive = counts[storage.AccountActive]
-			out.AccountsExpired = counts[storage.AccountExpired]
-			out.AccountsDisabled = counts[storage.AccountDisabled]
-		}
+		counts := rt.accountCounts()
+		out.AccountsPending = counts[storage.AccountPending]
+		out.AccountsActive = counts[storage.AccountActive]
+		out.AccountsExpired = counts[storage.AccountExpired]
+		out.AccountsDisabled = counts[storage.AccountDisabled]
 	}
 	return out
+}
+
+func (rt *metaAPIRuntime) accountCounts() map[storage.AccountState]int {
+	rt.countsMu.Lock()
+	cached := rt.cachedCounts
+	fresh := cached != nil && time.Since(rt.countsAt) < dashboardCountsTTL
+	rt.countsMu.Unlock()
+	if fresh {
+		return cached
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	counts, err := rt.accounts.Counts(ctx)
+	if err != nil {
+		return cached
+	}
+	rt.countsMu.Lock()
+	rt.cachedCounts = counts
+	rt.countsAt = time.Now()
+	rt.countsMu.Unlock()
+	return counts
 }
 
 // advertisement is the OP_SERVERIDENT view. Nil-receiver safe: zero when off.

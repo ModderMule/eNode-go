@@ -166,10 +166,16 @@ type TCPConfig struct {
 	// of one session; 0 or less is the default. Pointers so false/0 differ from absent.
 	FirewallRecheck         *bool `yaml:"firewallRecheck"`
 	FirewallRecheckInterval *int  `yaml:"firewallRecheckInterval"`
+	// SearchRateLimitPerMinute caps TCP OP_SEARCHREQUEST packets per session per
+	// minute. Default 60; a pointer so an explicit 0 (off) differs from absent.
+	SearchRateLimitPerMinute *int `yaml:"searchRateLimitPerMinute"`
 }
 
 // DefaultFirewallRecheckInterval is the default of tcp.firewallRecheckInterval, seconds.
 const DefaultFirewallRecheckInterval = 120
+
+// DefaultTCPSearchRateLimitPerMinute is the default of tcp.searchRateLimitPerMinute.
+const DefaultTCPSearchRateLimitPerMinute = 60
 
 // DefaultConnectionTimeoutMs is the default of tcp.connectionTimeout. Zero cannot be
 // allowed: the dial-back would have no connect timeout and its hello read would fail
@@ -189,6 +195,15 @@ func (c TCPConfig) FirewallRecheckIntervalOrDefault() time.Duration {
 		secs = DefaultFirewallRecheckInterval
 	}
 	return time.Duration(secs) * time.Second
+}
+
+// SearchRateLimitPerMinuteOrDefault resolves tcp.searchRateLimitPerMinute; 0 is off.
+func (c TCPConfig) SearchRateLimitPerMinuteOrDefault() int {
+	n := intOrDefault(c.SearchRateLimitPerMinute, DefaultTCPSearchRateLimitPerMinute)
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 // RelatedSearchConfig controls Lugdunum's related search: for a `related::HASH`

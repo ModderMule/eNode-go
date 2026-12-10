@@ -62,6 +62,9 @@ type MongoDBEngine struct {
 	sessions hashGate
 	// ed3kState is the paging secret of the ed3k index store (ed3k_mongodb.go).
 	ed3kState mongoEd3k
+	// accountSeq pre-allocates uint64 primary key blocks in RAM (accounts_mongodb.go).
+	accountSeqMu sync.Mutex
+	accountSeq   map[string]mongoSeqRange
 }
 
 // offerMark is how addFilesChunk learns which of the sources it just wrote were not
@@ -278,7 +281,9 @@ func (m *MongoDBEngine) Connect(info ClientInfo) (uint64, error) {
 	if m.offered == nil {
 		m.offered = map[string]int{}
 	}
-	m.offered[string(info.Hash)] = 0
+	if _, exists := m.offered[string(info.Hash)]; !exists {
+		m.offered[string(info.Hash)] = 0
+	}
 	m.offeredMu.Unlock()
 	return uint64(info.ID), nil
 }
@@ -297,6 +302,7 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 		return
 	}
 	m.offeredMu.Lock()
+	offered, offeredKnown := m.offered[string(info.Hash)]
 	delete(m.offered, string(info.Hash))
 	m.offeredMu.Unlock()
 	// time_login is refreshed here so it means "last state change", matching
@@ -315,22 +321,28 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 			logging.Errorf("mongodb disconnect client hash=%x failed: %v", info.Hash, err)
 		}
 	}
+	if offeredKnown && offered == 0 {
+		return
+	}
 	// Filter online: true so historical offline sources are not touched and their
 	// time_offer continues aging toward stale cleanup.
+	var modifiedSources int64
 	if ctx, done, err := m.opAcquire(); err != nil {
 		logging.Errorf("mongodb disconnect sources hash=%x failed: %v", info.Hash, err)
 	} else {
-		_, err = m.db.Collection("sources").UpdateMany(ctx, bson.M{"client_hash": info.Hash, "online": true},
+		res, uerr := m.db.Collection("sources").UpdateMany(ctx, bson.M{"client_hash": info.Hash, "online": true},
 			bson.M{"$set": bson.M{"online": false, "time_offer": now}, "$unset": bson.M{"live": ""}})
-		done(err)
-		if err != nil {
-			logging.Errorf("mongodb disconnect sources hash=%x failed: %v", info.Hash, err)
+		done(uerr)
+		if uerr != nil {
+			logging.Errorf("mongodb disconnect sources hash=%x failed: %v", info.Hash, uerr)
+		} else if res != nil {
+			modifiedSources = res.ModifiedCount
 		}
 	}
 	// A search result names files.source_id/source_port as one source. Left on a
 	// client that is gone, it points at whoever holds that LowID next; clear it on
 	// the files this client offered.
-	if info.ID == 0 {
+	if info.ID == 0 || (offeredKnown && offered == 0 && modifiedSources == 0) {
 		return
 	}
 	if err := m.setResultSource(info.Hash, info.ID, info.Port, 0, 0); err != nil {
@@ -339,37 +351,78 @@ func (m *MongoDBEngine) Disconnect(info ClientInfo) {
 }
 
 // setResultSource names newID:newPort as the result source of the files client hash
-// offers that name oldID:oldPort. Acquires one guard slot per DB round-trip (never nested).
+// offers that name oldID:oldPort. Uses files.source_id_1_source_port_1 first so
+// large sharers never scan 100k historical sources or hit the 16 MiB Distinct cap.
+// Acquires one guard slot per DB round-trip (never nested).
 func (m *MongoDBEngine) setResultSource(hash []byte, oldID uint32, oldPort uint16, newID uint32, newPort uint16) error {
 	ctx, done, err := m.opAcquire()
 	if err != nil {
 		return err
 	}
-	hashes, err := m.db.Collection("sources").Distinct(ctx, "file_hash", bson.M{"client_hash": hash}).Raw()
+	cur, err := m.db.Collection("files").Find(ctx,
+		bson.M{"source_id": oldID, "source_port": oldPort},
+		options.Find().SetProjection(bson.M{"_id": 0, "hash": 1}),
+	)
+	var candDocs []struct {
+		Hash []byte `bson:"hash"`
+	}
+	if err == nil {
+		err = cur.All(ctx, &candDocs)
+		_ = cur.Close(ctx)
+	}
 	done(err)
-	if err != nil {
+	if err != nil || len(candDocs) == 0 {
 		return err
 	}
-	values, err := hashes.Values()
-	if err != nil || len(values) == 0 {
-		return err
+	seen := make(map[[16]byte]struct{}, len(candDocs))
+	cands := make([]any, 0, len(candDocs))
+	for _, d := range candDocs {
+		if len(d.Hash) != 16 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], d.Hash)
+		if _, dup := seen[hk]; dup {
+			continue
+		}
+		seen[hk] = struct{}{}
+		cands = append(cands, d.Hash)
 	}
-	// disconnectChunk hashes per update, each with its own deadline. A client
-	// sourcing a hundred thousand files made this one statement with a megabyte-sized
-	// $in, which had to finish inside what the updates before left of ctx.
-	in := make([]any, len(values))
-	for i, v := range values {
-		in[i] = v
+	if len(cands) == 0 {
+		return nil
 	}
-	for _, chunk := range chunkAny(in, disconnectChunk) {
-		chunkCtx, chunkDone, err := m.opAcquire()
+	// Restrict candidate hashes to files this client actually sources, in bounded
+	// chunks so neither the filter nor the response can grow unboundedly.
+	for _, chunk := range chunkAny(cands, disconnectChunk) {
+		sCtx, sDone, err := m.opAcquire()
 		if err != nil {
 			return err
 		}
-		_, err = m.db.Collection("files").UpdateMany(chunkCtx,
-			bson.M{"hash": bson.M{"$in": chunk}, "source_id": oldID, "source_port": oldPort},
+		ownedRaw, err := m.db.Collection("sources").Distinct(sCtx, "file_hash",
+			bson.M{"client_hash": hash, "file_hash": bson.M{"$in": chunk}}).Raw()
+		sDone(err)
+		if err != nil {
+			return err
+		}
+		values, err := ownedRaw.Values()
+		if err != nil || len(values) == 0 {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		in := make([]any, len(values))
+		for i, v := range values {
+			in[i] = v
+		}
+		uCtx, uDone, err := m.opAcquire()
+		if err != nil {
+			return err
+		}
+		_, err = m.db.Collection("files").UpdateMany(uCtx,
+			bson.M{"hash": bson.M{"$in": in}, "source_id": oldID, "source_port": oldPort},
 			bson.M{"$set": bson.M{"source_id": newID, "source_port": newPort}})
-		chunkDone(err)
+		uDone(err)
 		if err != nil {
 			return err
 		}
@@ -398,6 +451,12 @@ func (m *MongoDBEngine) UpdateClient(oldID uint32, oldPort uint16, info ClientIn
 		return err
 	}
 	if oldID == 0 {
+		return nil
+	}
+	m.offeredMu.Lock()
+	offered, offeredKnown := m.offered[string(info.Hash)]
+	m.offeredMu.Unlock()
+	if offeredKnown && offered == 0 {
 		return nil
 	}
 	return m.setResultSource(info.Hash, oldID, oldPort, info.ID, info.Port)
@@ -517,7 +576,13 @@ func (m *MongoDBEngine) AddFiles(files []File, clientInfo ClientInfo) {
 	// Normalized even though MongoDB is schemaless: otherwise the two engines
 	// store different type/ext values for the same offer, and a search that hits
 	// on MySQL misses on MongoDB.
-	batch := prepareOfferBatch(files)
+	m.addPreparedFiles(prepareOfferBatch(files), clientInfo)
+}
+
+func (m *MongoDBEngine) addPreparedFiles(batch []File, clientInfo ClientInfo) {
+	if err := m.ensureDB(); err != nil {
+		return
+	}
 	for start := 0; start < len(batch); start += offerBatchSize {
 		chunk := batch[start:min(start+offerBatchSize, len(batch))]
 		err := m.addFilesChunk(chunk, clientInfo)
@@ -568,6 +633,234 @@ func (m *MongoDBEngine) GetSourcesByHash(fileHash []byte) []Source {
 	sources, qerr := m.lookupSources(ctx, bson.M{"file_hash": fileHash, "online": true})
 	done(qerr)
 	return sources
+}
+
+func (m *MongoDBEngine) GetSourcesBatch(keys []SourceLookupKey) map[SourceLookupKey][]Source {
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		if srcs := m.GetSources(keys[0].Hash[:], keys[0].Size); len(srcs) > 0 {
+			return map[SourceLookupKey][]Source{keys[0]: srcs}
+		}
+		return nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil
+	}
+	orTerms := make([]bson.M, 0, len(keys))
+	seen := make(map[SourceLookupKey]struct{}, len(keys))
+	for _, k := range keys {
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		h := make([]byte, 16)
+		copy(h, k.Hash[:])
+		orTerms = append(orTerms, bson.M{"file_hash": h, "file_size": clampInt64(k.Size), "online": true})
+	}
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"$or": orTerms}}},
+		{{Key: "$group", Value: bson.M{
+			"_id": bson.M{"hash": "$file_hash", "size": "$file_size"},
+			"client_hashes": bson.M{"$topN": bson.M{
+				"n":      MaxWireSources,
+				"sortBy": bson.M{"time_offer": -1},
+				"output": "$client_hash",
+			}},
+		}}},
+		{{Key: "$lookup", Value: bson.M{
+			"from":         "clients",
+			"localField":   "client_hashes",
+			"foreignField": "hash",
+			"pipeline": mongo.Pipeline{
+				{{Key: "$match", Value: bson.M{"online": true}}},
+				{{Key: "$project", Value: bson.M{
+					"_id": 0, "id_ed2k": 1, "port": 1, "hash": 1,
+					"crypt_options": 1, "ipv6": 1, "ipv6_reachable": 1,
+				}}},
+			},
+			"as": "clients",
+		}}},
+	}
+	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
+		options.Aggregate().SetBatchSize(int32(len(orTerms)+1)))
+	if err != nil {
+		done(err)
+		logging.Errorf("mongodb get sources batch n=%d failed: %v", len(keys), err)
+		return nil
+	}
+	var rows []struct {
+		ID struct {
+			Hash []byte `bson:"hash"`
+			Size uint64 `bson:"size"`
+		} `bson:"_id"`
+		Clients []struct {
+			ID            uint32 `bson:"id_ed2k"`
+			Port          uint16 `bson:"port"`
+			Hash          []byte `bson:"hash"`
+			CryptOptions  uint8  `bson:"crypt_options"`
+			IPv6          []byte `bson:"ipv6"`
+			IPv6Reachable bool   `bson:"ipv6_reachable"`
+		} `bson:"clients"`
+	}
+	err = cur.All(ctx, &rows)
+	_ = cur.Close(ctx)
+	done(err)
+	if err != nil {
+		logging.Errorf("mongodb get sources batch decode failed: %v", err)
+		return nil
+	}
+	out := make(map[SourceLookupKey][]Source, len(rows))
+	for _, r := range rows {
+		if len(r.ID.Hash) != 16 || len(r.Clients) == 0 {
+			continue
+		}
+		var k SourceLookupKey
+		copy(k.Hash[:], r.ID.Hash)
+		k.Size = r.ID.Size
+		if _, ok := seen[k]; !ok {
+			continue
+		}
+		srcs := make([]Source, 0, min(len(r.Clients), MaxWireSources))
+		for _, c := range r.Clients {
+			if len(srcs) >= MaxWireSources {
+				break
+			}
+			srcs = append(srcs, Source{
+				ID:            c.ID,
+				Port:          c.Port,
+				UserHash:      c.Hash,
+				CryptOptions:  c.CryptOptions,
+				IPv6:          c.IPv6,
+				IPv6Reachable: c.IPv6Reachable,
+			})
+		}
+		if len(srcs) > 0 {
+			out[k] = srcs
+		}
+	}
+	return out
+}
+
+func (m *MongoDBEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Source {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if len(hashes) == 1 {
+		if len(hashes[0]) != 16 {
+			return nil
+		}
+		var hk [16]byte
+		copy(hk[:], hashes[0])
+		if srcs := m.GetSourcesByHash(hashes[0]); len(srcs) > 0 {
+			return map[[16]byte][]Source{hk: srcs}
+		}
+		return nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil
+	}
+	seen := make(map[[16]byte]struct{}, len(hashes))
+	in := make([]any, 0, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 16 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], h)
+		if _, dup := seen[hk]; dup {
+			continue
+		}
+		seen[hk] = struct{}{}
+		in = append(in, h)
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return nil
+	}
+	pipeline := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"file_hash": bson.M{"$in": in}, "online": true}}},
+		{{Key: "$group", Value: bson.M{
+			"_id": "$file_hash",
+			"client_hashes": bson.M{"$topN": bson.M{
+				"n":      MaxWireSources,
+				"sortBy": bson.M{"time_offer": -1},
+				"output": "$client_hash",
+			}},
+		}}},
+		{{Key: "$lookup", Value: bson.M{
+			"from":         "clients",
+			"localField":   "client_hashes",
+			"foreignField": "hash",
+			"pipeline": mongo.Pipeline{
+				{{Key: "$match", Value: bson.M{"online": true}}},
+				{{Key: "$project", Value: bson.M{
+					"_id": 0, "id_ed2k": 1, "port": 1, "hash": 1,
+					"crypt_options": 1, "ipv6": 1, "ipv6_reachable": 1,
+				}}},
+			},
+			"as": "clients",
+		}}},
+	}
+	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
+		options.Aggregate().SetBatchSize(int32(len(in)+1)))
+	if err != nil {
+		done(err)
+		logging.Errorf("mongodb get sources by hashes n=%d failed: %v", len(in), err)
+		return nil
+	}
+	var rows []struct {
+		Hash    []byte `bson:"_id"`
+		Clients []struct {
+			ID            uint32 `bson:"id_ed2k"`
+			Port          uint16 `bson:"port"`
+			Hash          []byte `bson:"hash"`
+			CryptOptions  uint8  `bson:"crypt_options"`
+			IPv6          []byte `bson:"ipv6"`
+			IPv6Reachable bool   `bson:"ipv6_reachable"`
+		} `bson:"clients"`
+	}
+	err = cur.All(ctx, &rows)
+	_ = cur.Close(ctx)
+	done(err)
+	if err != nil {
+		logging.Errorf("mongodb get sources by hashes decode failed: %v", err)
+		return nil
+	}
+	out := make(map[[16]byte][]Source, len(rows))
+	for _, r := range rows {
+		if len(r.Hash) != 16 || len(r.Clients) == 0 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], r.Hash)
+		srcs := make([]Source, 0, min(len(r.Clients), MaxWireSources))
+		for _, c := range r.Clients {
+			if len(srcs) >= MaxWireSources {
+				break
+			}
+			srcs = append(srcs, Source{
+				ID:            c.ID,
+				Port:          c.Port,
+				UserHash:      c.Hash,
+				CryptOptions:  c.CryptOptions,
+				IPv6:          c.IPv6,
+				IPv6Reachable: c.IPv6Reachable,
+			})
+		}
+		if len(srcs) > 0 {
+			out[hk] = srcs
+		}
+	}
+	return out
 }
 
 func (m *MongoDBEngine) getSourcesByFile(ctx context.Context, fileHash []byte, fileSize uint64) ([]Source, error) {
@@ -1895,6 +2188,8 @@ var mongoIndexes = []mongoIndex{
 	{collection: "sources", name: "client_hash_1_online_1", keys: bson.D{{Key: "client_hash", Value: 1}, {Key: "online", Value: 1}}},
 	// Serves BrowseFiles (sources > 0) and CleanupStale (sources = 0 AND time_offer < cutoff).
 	{collection: "files", name: "sources_1_time_offer_1", keys: bson.D{{Key: "sources", Value: 1}, {Key: "time_offer", Value: 1}}},
+	// Serves Disconnect/UpdateClient result-source lookup without scanning all sources.
+	{collection: "files", name: "source_id_1_source_port_1", keys: bson.D{{Key: "source_id", Value: 1}, {Key: "source_port", Value: 1}}},
 	{collection: "files", name: "completed_1", keys: bson.D{{Key: "completed", Value: 1}}},
 }
 

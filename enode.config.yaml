@@ -106,6 +106,10 @@ tcp:
   # seconds between two requests of one session.
   firewallRecheck: true
   firewallRecheckInterval: 120
+  # TCP OP_SEARCHREQUEST packets one session may issue per minute; excess requests
+  # are ignored so a broken or automated client cannot saturate a remote database or
+  # Manticore index. 0 turns the cap off. Reloadable.
+  searchRateLimitPerMinute: 60
 
 udp:
   port: 5559
@@ -893,7 +897,7 @@ storage:
     # Offers and disconnects that may wait for the writer; a full queue drops and
     # marks the index for a reconcile pass instead of blocking an offer.
     queueSize: 20000
-    # Pooled connections to Manticore (queries + writer + reconcile); 0 uses 24.
+    # Pooled connections to Manticore (queries + writer + reconcile); 0 uses 8.
     connections: 0
     # Use Manticore columnar storage (engine='columnar', requires Manticore Columnar Library).
     columnar: false

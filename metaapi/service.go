@@ -9,6 +9,7 @@
 package metaapi
 
 import (
+	"container/list"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -35,7 +36,12 @@ const ContractVersion = 1
 
 // basicCacheTTL is how long a verified Basic credential is remembered. A client
 // sending Basic on every call would otherwise pay a memory-hard hash per download.
-const basicCacheTTL = 5 * time.Minute
+const (
+	basicCacheTTL  = 5 * time.Minute
+	basicCacheMax  = 4096
+	bearerCacheTTL = 20 * time.Second
+	bearerCacheMax = 4096
+)
 
 // Service implements metav1connect.MetaApiHandler and AccountApiHandler.
 type Service struct {
@@ -56,8 +62,13 @@ type Service struct {
 	// search is nil when MetaApi.Search is not served.
 	search *catalogSearch
 
-	basicMu    sync.Mutex
-	basicCache map[string]basicEntry
+	authMu       sync.Mutex
+	basicCache   map[[32]byte]*list.Element
+	basicLRU     *list.List
+	basicByAcct  map[uint64]map[[32]byte]struct{}
+	bearerCache  map[[32]byte]*list.Element
+	bearerLRU    *list.List
+	bearerByAcct map[uint64]map[[32]byte]struct{}
 
 	stats ServiceStats
 }
@@ -71,8 +82,18 @@ type ServiceStats struct {
 }
 
 type basicEntry struct {
-	accountID uint64
-	expires   time.Time
+	key         [32]byte
+	accountID   uint64
+	acct        storage.Account
+	acctExpires time.Time
+	expires     time.Time
+}
+
+type bearerEntry struct {
+	key          [32]byte
+	acct         storage.Account
+	sessExpires  time.Time
+	cacheExpires time.Time
 }
 
 // ServiceConfig configures a Service.
@@ -105,7 +126,15 @@ func NewService(cfg ServiceConfig, fetcher *Fetcher, accts *accounts.Service) *S
 		requests:          limits{ip: ratelimit.New(cfg.RequestsPerMinute), account: ratelimit.New(cfg.RequestsPerMinute)},
 		metafileLimits:    limits{ip: ratelimit.New(cfg.PerIPPerMinute), account: ratelimit.New(cfg.PerAccountPerMinute)},
 		loginLimit:        ratelimit.New(20),
-		basicCache:        map[string]basicEntry{},
+		basicCache:        make(map[[32]byte]*list.Element),
+		basicLRU:          list.New(),
+		basicByAcct:       make(map[uint64]map[[32]byte]struct{}),
+		bearerCache:       make(map[[32]byte]*list.Element),
+		bearerLRU:         list.New(),
+		bearerByAcct:      make(map[uint64]map[[32]byte]struct{}),
+	}
+	if accts != nil {
+		accts.OnInvalidate(s.invalidateAuthCache)
 	}
 	if cfg.Search != nil && cfg.Search.Catalog != nil {
 		s.search = &catalogSearch{
@@ -297,23 +326,48 @@ func (s *Service) resolve(ctx context.Context, auth, ip string) (storage.Account
 // resolveCredential turns an Authorization header into an account: a bearer
 // session token, or Basic username and password.
 func (s *Service) resolveCredential(ctx context.Context, auth, ip string) (storage.Account, error) {
+	now := s.accounts.Now()
 	if token, ok := bearer(auth); ok {
-		acct, _, err := s.accounts.Authenticate(ctx, token)
-		if err != nil && accounts.AsError(err).Kind == accounts.KindUnauthenticated {
+		if token == "" {
 			s.stats.AuthFailures.Add(1)
+			return storage.Account{}, accounts.NewError(accounts.KindUnauthenticated, accounts.CodeAuthRequired)
 		}
-		return acct, err
+		var tk [32]byte
+		copy(tk[:], accounts.TokenHash(token))
+		if acct, hit := s.bearerCacheGet(tk, now); hit {
+			return acct, nil
+		}
+		acct, sess, err := s.accounts.Authenticate(ctx, token)
+		if err != nil {
+			if accounts.AsError(err).Kind == accounts.KindUnauthenticated {
+				s.stats.AuthFailures.Add(1)
+			}
+			return storage.Account{}, err
+		}
+		s.bearerCachePut(tk, acct, sess.ExpiresAt, s.accounts.Now())
+		return acct, nil
 	}
 	user, pass, ok := basic(auth)
 	if !ok {
 		return storage.Account{}, accounts.NewError(accounts.KindUnauthenticated, accounts.CodeAuthRequired)
 	}
-	key := string(accounts.TokenHash(user + "\x00" + pass))
-	s.basicMu.Lock()
-	e, hit := s.basicCache[key]
-	s.basicMu.Unlock()
-	if hit && time.Now().Before(e.expires) {
-		return s.accounts.Store().AccountByID(ctx, e.accountID)
+	var bk [32]byte
+	copy(bk[:], accounts.TokenHash(accounts.NormalizeUsername(user)+"\x00"+pass))
+	if acct, acctID, acctFresh, hit := s.basicCacheGet(bk, now); hit {
+		if acctFresh {
+			return acct, nil
+		}
+		fresh, err := s.accounts.Store().AccountByID(ctx, acctID)
+		if err != nil {
+			if errors.Is(err, storage.ErrAccountNotFound) {
+				s.basicCacheEvictKey(bk)
+				s.stats.AuthFailures.Add(1)
+				return storage.Account{}, accounts.NewError(accounts.KindUnauthenticated, accounts.CodeInvalidCredentials)
+			}
+			return storage.Account{}, accounts.WrapError(accounts.KindUnavailable, accounts.CodeServerError, err)
+		}
+		s.basicCacheRefreshAccount(bk, fresh, s.accounts.Now())
+		return fresh, nil
 	}
 	if !s.loginLimit.Allow(ip) {
 		s.stats.RateLimited.Add(1)
@@ -326,12 +380,7 @@ func (s *Service) resolveCredential(ctx context.Context, auth, ip string) (stora
 		}
 		return storage.Account{}, err
 	}
-	s.basicMu.Lock()
-	if len(s.basicCache) > 10000 {
-		clear(s.basicCache)
-	}
-	s.basicCache[key] = basicEntry{accountID: acct.ID, expires: time.Now().Add(basicCacheTTL)}
-	s.basicMu.Unlock()
+	s.basicCachePut(bk, acct, s.accounts.Now())
 	return acct, nil
 }
 
@@ -506,4 +555,169 @@ func fetchClient(acct storage.Account, ip string) string {
 		return ""
 	}
 	return "ip:" + ip
+}
+
+func (s *Service) bearerCacheGet(key [32]byte, now time.Time) (storage.Account, bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	el, ok := s.bearerCache[key]
+	if !ok {
+		return storage.Account{}, false
+	}
+	ent := el.Value.(*bearerEntry)
+	if !now.Before(ent.cacheExpires) || !now.Before(ent.sessExpires) {
+		s.removeBearerElemLocked(el)
+		return storage.Account{}, false
+	}
+	s.bearerLRU.MoveToFront(el)
+	return ent.acct, true
+}
+
+func (s *Service) bearerCachePut(key [32]byte, acct storage.Account, sessExpires, now time.Time) {
+	cacheExp := now.Add(bearerCacheTTL)
+	if sessExpires.Before(cacheExp) {
+		cacheExp = sessExpires
+	}
+	if !now.Before(cacheExp) {
+		return
+	}
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if el, ok := s.bearerCache[key]; ok {
+		s.removeBearerElemLocked(el)
+	}
+	if s.bearerLRU.Len() >= bearerCacheMax {
+		if back := s.bearerLRU.Back(); back != nil {
+			s.removeBearerElemLocked(back)
+		}
+	}
+	ent := &bearerEntry{key: key, acct: acct, sessExpires: sessExpires, cacheExpires: cacheExp}
+	s.bearerCache[key] = s.bearerLRU.PushFront(ent)
+	set := s.bearerByAcct[acct.ID]
+	if set == nil {
+		set = make(map[[32]byte]struct{}, 1)
+		s.bearerByAcct[acct.ID] = set
+	}
+	set[key] = struct{}{}
+}
+
+func (s *Service) removeBearerElemLocked(el *list.Element) {
+	ent := el.Value.(*bearerEntry)
+	s.bearerLRU.Remove(el)
+	delete(s.bearerCache, ent.key)
+	if set := s.bearerByAcct[ent.acct.ID]; set != nil {
+		delete(set, ent.key)
+		if len(set) == 0 {
+			delete(s.bearerByAcct, ent.acct.ID)
+		}
+	}
+}
+
+func (s *Service) basicCacheGet(key [32]byte, now time.Time) (storage.Account, uint64, bool, bool) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	el, ok := s.basicCache[key]
+	if !ok {
+		return storage.Account{}, 0, false, false
+	}
+	ent := el.Value.(*basicEntry)
+	if !now.Before(ent.expires) {
+		s.removeBasicElemLocked(el)
+		return storage.Account{}, 0, false, false
+	}
+	s.basicLRU.MoveToFront(el)
+	if now.Before(ent.acctExpires) {
+		return ent.acct, ent.accountID, true, true
+	}
+	return storage.Account{}, ent.accountID, false, true
+}
+
+func (s *Service) basicCachePut(key [32]byte, acct storage.Account, now time.Time) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if el, ok := s.basicCache[key]; ok {
+		s.removeBasicElemLocked(el)
+	}
+	if s.basicLRU.Len() >= basicCacheMax {
+		if back := s.basicLRU.Back(); back != nil {
+			s.removeBasicElemLocked(back)
+		}
+	}
+	ent := &basicEntry{
+		key:         key,
+		accountID:   acct.ID,
+		acct:        acct,
+		acctExpires: now.Add(bearerCacheTTL),
+		expires:     now.Add(basicCacheTTL),
+	}
+	s.basicCache[key] = s.basicLRU.PushFront(ent)
+	set := s.basicByAcct[acct.ID]
+	if set == nil {
+		set = make(map[[32]byte]struct{}, 1)
+		s.basicByAcct[acct.ID] = set
+	}
+	set[key] = struct{}{}
+}
+
+func (s *Service) basicCacheRefreshAccount(key [32]byte, acct storage.Account, now time.Time) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if el, ok := s.basicCache[key]; ok {
+		ent := el.Value.(*basicEntry)
+		ent.acct = acct
+		ent.acctExpires = now.Add(bearerCacheTTL)
+		s.basicLRU.MoveToFront(el)
+	}
+}
+
+func (s *Service) basicCacheEvictKey(key [32]byte) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if el, ok := s.basicCache[key]; ok {
+		s.removeBasicElemLocked(el)
+	}
+}
+
+func (s *Service) removeBasicElemLocked(el *list.Element) {
+	ent := el.Value.(*basicEntry)
+	s.basicLRU.Remove(el)
+	delete(s.basicCache, ent.key)
+	if set := s.basicByAcct[ent.accountID]; set != nil {
+		delete(set, ent.key)
+		if len(set) == 0 {
+			delete(s.basicByAcct, ent.accountID)
+		}
+	}
+}
+
+func (s *Service) invalidateAuthCache(accountID uint64, tokenHash []byte) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if len(tokenHash) == 32 {
+		var tk [32]byte
+		copy(tk[:], tokenHash)
+		if el, ok := s.bearerCache[tk]; ok {
+			s.removeBearerElemLocked(el)
+		}
+	}
+	if accountID != 0 {
+		if set := s.bearerByAcct[accountID]; set != nil {
+			keys := make([][32]byte, 0, len(set))
+			for k := range set {
+				keys = append(keys, k)
+			}
+			for _, k := range keys {
+				if el, ok := s.bearerCache[k]; ok {
+					s.removeBearerElemLocked(el)
+				}
+			}
+		}
+		if set := s.basicByAcct[accountID]; set != nil {
+			for k := range set {
+				if el, ok := s.basicCache[k]; ok {
+					el.Value.(*basicEntry).acctExpires = time.Time{}
+				}
+			}
+		}
+	}
 }

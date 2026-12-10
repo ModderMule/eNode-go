@@ -1,6 +1,7 @@
 package ed2k
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -105,6 +106,9 @@ type TCPRuntimeConfig struct {
 	// config tcp.firewallRecheck.
 	FirewallRecheck         bool
 	FirewallRecheckInterval time.Duration
+	// SearchRateLimitPerMinute caps TCP OP_SEARCHREQUEST packets per session per
+	// minute. Zero uses defaultTCPSearchRateLimitPerMinute (60); negative disables.
+	SearchRateLimitPerMinute int
 }
 
 type UDPRuntimeConfig struct {
@@ -256,7 +260,36 @@ type ServerRuntime struct {
 	// server-UDP listener binds an ephemeral port the TCP login never reveals, so
 	// this is the only place it is known.
 	udpPorts atomic.Pointer[udpPortTable]
+	// readCache caches hot source lookups, searches, and related-file queries in
+	// front of remote DB/indexer engines with singleflight coalescing.
+	readCache *readCache
+	// asyncDisconnect offloads Storage.Disconnect on remote DB engines to a
+	// bounded per-hash-serialized worker pool so client teardown frees local slots
+	// immediately without waiting on WAN RTTs.
+	asyncDisconnect bool
+	disconnectOnce  sync.Once
+	disconnectCh    chan disconnectJob
+	disconnectWG    sync.WaitGroup
+	pendingDiscMu   sync.Mutex
+	pendingDisc     map[[16]byte]*pendingDisconnect
 }
+
+type disconnectJob struct {
+	info storage.ClientInfo
+	key  [16]byte
+	p    *pendingDisconnect
+	prev *pendingDisconnect
+}
+
+type pendingDisconnect struct {
+	done chan struct{}
+}
+
+const (
+	defaultTCPSearchRateLimitPerMinute = 60
+	disconnectWorkers                  = 4
+	disconnectQueueSize                = 4096
+)
 
 // ipv6Enabled reports whether IPv6 is on at all (dual-stack accept, CT_MOD_IP_V6
 // parsing, advertisement). publishV6Sources reports whether IPv6 sources are
@@ -268,6 +301,29 @@ func (s *ServerRuntime) publishV6Sources() bool { return s.tcp().PublishV6Source
 // ActiveTCPConns returns the shared counter across plain + obfuscated TCP listeners.
 func (s *ServerRuntime) ActiveTCPConns() *atomic.Int64 { return &s.activeConns }
 
+// DrainDisconnects waits up to timeout for queued async Storage.Disconnect jobs
+// to finish (used during graceful shutdown and handoff before closing storage).
+func (s *ServerRuntime) DrainDisconnects(timeout time.Duration) {
+	if !s.asyncDisconnect {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		s.disconnectWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 func (s *ServerRuntime) cachedCounts() (int, int) { return s.counters.Counts() }
 
 func NewServerRuntime(tcp TCPRuntimeConfig, udp UDPRuntimeConfig, store storage.Engine) *ServerRuntime {
@@ -277,8 +333,10 @@ func NewServerRuntime(tcp TCPRuntimeConfig, udp UDPRuntimeConfig, store storage.
 		LowIDs:   NewLowIDClients(tcp.AllowLowIDs, tcp.MinLowID, tcp.MaxLowID),
 		counters: newCounterCache(store, tcp.CounterCacheTTL),
 		// A disabled limiter allows everything, so a zero config costs one branch.
-		udpLimiter: ratelimit.New(udp.RateLimitPerIPPerMinute),
-		bots:       newBotDetector(),
+		udpLimiter:      ratelimit.New(udp.RateLimitPerIPPerMinute),
+		bots:            newBotDetector(),
+		readCache:       newReadCache(store),
+		asyncDisconnect: isRemoteStorage(store),
 	}
 	s.tcpCfg.Store(&tcp)
 	s.udpCfg.Store(&udp)
@@ -949,6 +1007,10 @@ type tcpClient struct {
 	// v6RefillAt is v6Dials' refill clock (refillV6DialsLocked), in v6DialClock
 	// minutes. Under infoMu; in the padding after relaySpent.
 	v6RefillAt uint16
+	// searchWinMin and searchWinCnt track per-session TCP OP_SEARCHREQUEST rate
+	// (own goroutine only). Fits in the 4-byte alignment padding before releaseOnce.
+	searchWinMin uint16
+	searchWinCnt uint16
 
 	// releaseOnce makes releaseSession run exactly once. It has two callers: run()'s
 	// defer, and a same-IP re-login that takes this session over (handleLoginRequest)
@@ -1439,7 +1501,7 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 	// out until the next cold restart (emule-qt#137). A hash in the middle of its
 	// own handshake counts as held, so a parallel login cannot free a row Connect
 	// has just written.
-	if len(req.Hash) == 16 && c.server.Storage.IsConnected(storage.ClientInfo{Hash: req.Hash}) {
+	if len(req.Hash) == 16 && c.server.isHashConnected(req.Hash) {
 		c.replaceSameIPSession(req.Hash)
 		if old, how := c.takeoverFrom(req.Hash, req.Port, loginSessionToken(req.Tags)); old != nil {
 			logging.Infof("login takes over live session after acceptance remote=%s hash=%x by=%s oldRemote=%s",
@@ -1447,7 +1509,7 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 		} else {
 			c.probeStaleSession(req.Hash)
 			switch {
-			case !c.server.Storage.IsConnected(storage.ClientInfo{Hash: req.Hash}):
+			case !c.server.isHashConnected(req.Hash):
 				// The probe freed it.
 			case !c.server.hashHeldLocally(req.Hash):
 				logging.Warnf("login releases orphaned storage row remote=%s hash=%x: no session holds it", c.remoteHost(), req.Hash)
@@ -1621,7 +1683,9 @@ func (c *tcpClient) handShake() {
 		return
 	}
 	// From Connect writing the row until registerSession indexes it, the hash is
-	// held here all the same; see hashHeldLocally.
+	// held here all the same; see hashHeldLocally. Wait for any in-flight async
+	// Disconnect of the exact same hash so it cannot mark this new login offline.
+	c.server.waitPendingDisconnect(hash)
 	defer c.server.beginHandshake(hash)()
 	storeID, err := c.server.Storage.Connect(c.snapshotInfo())
 	if err != nil {
@@ -2008,7 +2072,7 @@ func (c *tcpClient) handleGetSources(data *Buffer, obfuscated bool) {
 	}
 	var sources []storage.Source
 	if !c.server.withheldHash(hash) {
-		sources = c.server.Storage.GetSources(hash, fileSize)
+		sources = c.server.readCache.getSources(c.server.Storage, hash, fileSize)
 	}
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=%s sourcesFound=%d", c.remoteHost(), opNameGetSources(obfuscated), len(sources))
 	// A v6-capable session (connected over IPv6, or having sent CT_MOD_IP_V6) can
@@ -2032,7 +2096,7 @@ func (c *tcpClient) handleGetSourcesIPv6(data *Buffer) {
 	}
 	var sources []storage.Source
 	if !c.server.withheldHash(hash) {
-		sources = c.server.v6PublishableSources(c.server.Storage.GetSources(hash, fileSize))
+		sources = c.server.v6PublishableSources(c.server.readCache.getSources(c.server.Storage, hash, fileSize))
 	}
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_GETSOURCES_IPV6 sourcesFound=%d", c.remoteHost(), len(sources))
 	packet, err := BuildFoundSourcesIPv6Packet(hash, sources)
@@ -2080,6 +2144,11 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 	if logging.DebugEnabled() {
 		c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_SEARCHREQUEST expr=%s", c.remoteHost(), formatSearchExpr(expr))
 	}
+	if !c.allowTCPSearch() {
+		logging.Debugf("tcp search rate limited remote=%s", c.remoteHost())
+		c.sendSearchPage(nil)
+		return
+	}
 	if c.server.queryBlocked(expr) {
 		// Answered like any search with no match, and without asking the index or
 		// the catalogue daemons.
@@ -2093,8 +2162,9 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 		c.sendSearchPage(files)
 		return
 	}
-	metaCh := c.server.startMetaSearch(expr, c.metaCapable, false)
-	files := c.server.withholdFiles(mergeMetaResults(c.server.Storage.FindBySearch(expr), metaCh))
+	metaCh, cancelMeta := c.server.startMetaSearch(expr, c.metaCapable, false)
+	local := c.server.withholdFiles(c.server.readCache.findBySearch(c.server.Storage, expr))
+	files := c.server.withholdFiles(mergeMetaResultsCapped(local, metaCh, cancelMeta, storage.MaxSearchResults))
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_SEARCHREQUEST resultCount=%d", c.remoteHost(), len(files))
 	// A zero-result reply must still be sent. OP_SEARCHRESULT is the only packet
 	// that reaches eMule's LocalEd2kSearchEnd, which is what cancels the 50 s
@@ -2831,7 +2901,7 @@ func (s *ServerRuntime) probeFirewalled(client *tcpClient, port uint16) bool {
 	if client == nil {
 		return true
 	}
-	if s.tcp().SupportCrypt {
+	if s.tcp().SupportCrypt && client.snapshotInfo().CryptOptions&0x01 != 0 {
 		ok, err := s.probeClient(client, port, true, "tcp4", client.remoteHost().String())
 		if err == nil && ok {
 			return false
@@ -2887,7 +2957,7 @@ func (s *ServerRuntime) probeIPv6ReachableAt(client *tcpClient, addr []byte) boo
 		return false
 	}
 	host := net.IP(addr).String()
-	if s.tcp().SupportCrypt {
+	if s.tcp().SupportCrypt && info.CryptOptions&0x01 != 0 {
 		ok, err := s.probeClient(client, info.Port, true, "tcp6", host)
 		if err == nil && ok {
 			return true
@@ -3133,10 +3203,11 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 	// sources may ride the sentinel form. An IPv4 query gets the classic layout.
 	format := s.udpSourceFormat(remote)
 	var seen map[[16]byte]struct{}
+	hashes := make([][]byte, 0, min(b.Remaining()/16, maxUDPGetSourcesHashes))
 	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+16 <= len(b.Bytes()); n++ {
 		hash := append([]byte(nil), b.Get(16)...)
 		if len(hash) != 16 {
-			return
+			break
 		}
 		var hk [16]byte
 		copy(hk[:], hash)
@@ -3150,7 +3221,16 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 		if s.withheldHash(hash) {
 			continue
 		}
-		sources := s.Storage.GetSourcesByHash(hash)
+		hashes = append(hashes, hash)
+	}
+	if len(hashes) == 0 {
+		return
+	}
+	byHash := s.readCache.getSourcesByHashes(s.Storage, hashes)
+	for _, hash := range hashes {
+		var hk [16]byte
+		copy(hk[:], hash)
+		sources := byHash[hk]
 		if len(sources) == 0 {
 			continue
 		}
@@ -3162,49 +3242,19 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 	}
 }
 
-type udpHashSizeKey struct {
-	hash [16]byte
-	size uint64
-}
-
 func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, crypt *UDPCrypt, module string) {
 	format := s.udpSourceFormat(remote)
-	var seen map[udpHashSizeKey]struct{}
-	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+20 <= len(b.Bytes()); n++ {
-		hash := append([]byte(nil), b.Get(16)...)
-		if len(hash) != 16 {
-			return
-		}
-		size, err := b.GetUInt32LE()
-		if err != nil {
-			return
-		}
-		fileSize := uint64(size)
-		if fileSize == 0 {
-			v, err := b.GetUInt64LE()
-			if err != nil {
-				return
-			}
-			fileSize = v
-		}
-		var key udpHashSizeKey
-		copy(key.hash[:], hash)
-		key.size = fileSize
-		if seen == nil {
-			seen = make(map[udpHashSizeKey]struct{}, 4)
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		if s.withheldHash(hash) {
-			continue
-		}
-		sources := s.Storage.GetSources(hash, fileSize)
+	keys := s.parseUDPGetSources2Keys(b)
+	if len(keys) == 0 {
+		return
+	}
+	byKey := s.readCache.getSourcesBatch(s.Storage, keys)
+	for _, k := range keys {
+		sources := byKey[k]
 		if len(sources) == 0 {
 			continue
 		}
-		packet, err := buildGlobFoundSources(hash, sources, format)
+		packet, err := buildGlobFoundSources(k.Hash[:], sources, format)
 		if err != nil {
 			continue
 		}
@@ -3216,47 +3266,60 @@ func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn 
 // format. Payload matches OP_GLOBGETSOURCES2 (repeated hash+size). Sending this
 // opcode is the opt-in, so the extended reply is safe on any arrival family.
 func (s *ServerRuntime) udpGlobGetSourcesIPv6(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, crypt *UDPCrypt, module string) {
-	var seen map[udpHashSizeKey]struct{}
-	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+20 <= len(b.Bytes()); n++ {
-		hash := append([]byte(nil), b.Get(16)...)
-		if len(hash) != 16 {
-			return
-		}
-		size, err := b.GetUInt32LE()
-		if err != nil {
-			return
-		}
-		fileSize := uint64(size)
-		if fileSize == 0 {
-			v, err := b.GetUInt64LE()
-			if err != nil {
-				return
-			}
-			fileSize = v
-		}
-		var key udpHashSizeKey
-		copy(key.hash[:], hash)
-		key.size = fileSize
-		if seen == nil {
-			seen = make(map[udpHashSizeKey]struct{}, 4)
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		if s.withheldHash(hash) {
-			continue
-		}
-		sources := s.v6PublishableSources(s.Storage.GetSources(hash, fileSize))
+	keys := s.parseUDPGetSources2Keys(b)
+	if len(keys) == 0 {
+		return
+	}
+	byKey := s.readCache.getSourcesBatch(s.Storage, keys)
+	for _, k := range keys {
+		sources := s.v6PublishableSources(byKey[k])
 		if len(sources) == 0 {
 			continue
 		}
-		packet, err := BuildGlobFoundSourcesIPv6Packet(hash, sources)
+		packet, err := BuildGlobFoundSourcesIPv6Packet(k.Hash[:], sources)
 		if err != nil {
 			continue
 		}
 		_ = udpSend(conn, remote, packet.Bytes(), crypt, module)
 	}
+}
+
+func (s *ServerRuntime) parseUDPGetSources2Keys(b *Buffer) []storage.SourceLookupKey {
+	var seen map[storage.SourceLookupKey]struct{}
+	keys := make([]storage.SourceLookupKey, 0, min(b.Remaining()/20, maxUDPGetSourcesHashes))
+	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+20 <= len(b.Bytes()); n++ {
+		hash := b.Get(16)
+		if len(hash) != 16 {
+			break
+		}
+		size, err := b.GetUInt32LE()
+		if err != nil {
+			break
+		}
+		fileSize := uint64(size)
+		if fileSize == 0 {
+			v, err := b.GetUInt64LE()
+			if err != nil {
+				break
+			}
+			fileSize = v
+		}
+		var key storage.SourceLookupKey
+		copy(key.Hash[:], hash)
+		key.Size = fileSize
+		if seen == nil {
+			seen = make(map[storage.SourceLookupKey]struct{}, 4)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if s.withheldHash(key.Hash[:]) {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	return keys
 }
 
 // udpSourceFormat picks the classic or sentinel layout for a UDP source reply.
@@ -3391,9 +3454,10 @@ func (s *ServerRuntime) udpGlobSearchReq(b *Buffer, remote *net.UDPAddr, conn UD
 	if s.queryBlocked(expr) || isRelatedSearch(expr) {
 		return
 	}
-	metaCh := s.startMetaSearch(expr, false, true)
+	metaCh, cancelMeta := s.startMetaSearch(expr, false, true)
 	// Withheld before the cap, or refused rows would use up result slots.
-	files := capUDPSearchResults(s.withholdFiles(mergeMetaResults(s.Storage.FindBySearch(expr), metaCh)))
+	local := s.withholdFiles(s.readCache.findBySearch(s.Storage, expr))
+	files := capUDPSearchResults(s.withholdFiles(mergeMetaResultsCapped(local, metaCh, cancelMeta, maxUDPSearchResults)))
 	if len(files) == 0 {
 		return
 	}
@@ -3429,11 +3493,15 @@ func (s *ServerRuntime) udpGlobSearchReq3(b *Buffer, remote *net.UDPAddr, conn U
 	// SrvCapUDPNoMeta declines every catalogue row: the client already holds them
 	// from other servers in its global search, so no lookup is made at all. It wins
 	// over metaCapable and over advertiseToLegacyClients.
-	var metaCh <-chan []storage.File
+	var (
+		metaCh     <-chan []storage.File
+		cancelMeta context.CancelFunc
+	)
 	if flags&SrvCapUDPNoMeta == 0 {
-		metaCh = s.startMetaSearch(expr, metaCapable, true)
+		metaCh, cancelMeta = s.startMetaSearch(expr, metaCapable, true)
 	}
-	files := capUDPSearchResults(s.withholdFiles(mergeMetaResults(s.Storage.FindBySearch(expr), metaCh)))
+	local := s.withholdFiles(s.readCache.findBySearch(s.Storage, expr))
+	files := capUDPSearchResults(s.withholdFiles(mergeMetaResultsCapped(local, metaCh, cancelMeta, maxUDPSearchResults)))
 	if len(files) == 0 {
 		return
 	}
@@ -3894,6 +3962,7 @@ func (c *tcpClient) replaceSameIPSession(hash []byte) {
 		c.remoteHost(), hash, oldInfo.ID, oldInfo.StoreID)
 	old.closeWithReason("replaced-by-relogin")
 	old.releaseSession()
+	c.server.waitPendingDisconnect(hash)
 }
 
 // staleSessionProbeWait is how long a duplicate login waits for the session it
@@ -3971,7 +4040,7 @@ func (c *tcpClient) releaseSession() {
 		}
 		if wasLogged {
 			c.server.unregisterSession(info.Hash, c)
-			c.server.Storage.Disconnect(info)
+			c.server.dispatchDisconnect(info)
 		}
 		c.storeMu.Unlock()
 		_ = c.conn.Close()
@@ -4003,6 +4072,7 @@ func (c *tcpClient) addFiles(batch []storage.File, info storage.ClientInfo) {
 		return
 	}
 	c.server.Storage.AddFiles(batch, info)
+	c.server.readCache.invalidateHashes(batch)
 }
 
 // declaredFileCount peeks at the record count an OP_OFFERFILES payload starts with,
@@ -4340,4 +4410,121 @@ func (e *probeStepError) Unwrap() error { return e.err }
 // probeTarget is the host:port a dial-back connects to.
 func probeTarget(host string, port uint16) string {
 	return net.JoinHostPort(host, strconv.Itoa(int(port)))
+}
+
+// isHashConnected checks whether hash currently has an active session. On remote
+// DB engines (single-writer mode, where Init resets online flags and Connect
+// upserts on UNIQUE(hash)), the local session + handshake table is authoritative
+// and avoids 2-4 synchronous DB IsConnected round-trips on every TCP login.
+func (s *ServerRuntime) isHashConnected(hash []byte) bool {
+	if s.hashHeldLocally(hash) {
+		return true
+	}
+	if s.asyncDisconnect {
+		return false
+	}
+	return s.Storage.IsConnected(storage.ClientInfo{Hash: hash})
+}
+
+func (s *ServerRuntime) startDisconnectWorkers() {
+	s.disconnectOnce.Do(func() {
+		s.disconnectCh = make(chan disconnectJob, disconnectQueueSize)
+		for range disconnectWorkers {
+			go func() {
+				for job := range s.disconnectCh {
+					if job.prev != nil {
+						<-job.prev.done
+					}
+					s.Storage.Disconnect(job.info)
+					s.pendingDiscMu.Lock()
+					if s.pendingDisc[job.key] == job.p {
+						delete(s.pendingDisc, job.key)
+					}
+					s.pendingDiscMu.Unlock()
+					close(job.p.done)
+					s.disconnectWG.Done()
+				}
+			}()
+		}
+	})
+}
+
+func (s *ServerRuntime) dispatchDisconnect(info storage.ClientInfo) {
+	if !s.asyncDisconnect || len(info.Hash) != 16 {
+		s.Storage.Disconnect(info)
+		return
+	}
+	s.startDisconnectWorkers()
+	var key [16]byte
+	copy(key[:], info.Hash)
+	p := &pendingDisconnect{done: make(chan struct{})}
+	s.pendingDiscMu.Lock()
+	if s.pendingDisc == nil {
+		s.pendingDisc = make(map[[16]byte]*pendingDisconnect)
+	}
+	prev := s.pendingDisc[key]
+	s.pendingDisc[key] = p
+	s.pendingDiscMu.Unlock()
+
+	s.disconnectWG.Add(1)
+	job := disconnectJob{info: info, key: key, p: p, prev: prev}
+	select {
+	case s.disconnectCh <- job:
+	default:
+		// Queue saturated: run synchronously so a disconnect is never dropped.
+		if prev != nil {
+			<-prev.done
+		}
+		s.Storage.Disconnect(info)
+		s.pendingDiscMu.Lock()
+		if s.pendingDisc[key] == p {
+			delete(s.pendingDisc, key)
+		}
+		s.pendingDiscMu.Unlock()
+		close(p.done)
+		s.disconnectWG.Done()
+	}
+}
+
+func (s *ServerRuntime) waitPendingDisconnect(hash []byte) {
+	if !s.asyncDisconnect || len(hash) != 16 {
+		return
+	}
+	var key [16]byte
+	copy(key[:], hash)
+	for {
+		s.pendingDiscMu.Lock()
+		p := s.pendingDisc[key]
+		s.pendingDiscMu.Unlock()
+		if p == nil {
+			return
+		}
+		<-p.done
+	}
+}
+
+// allowTCPSearch enforces the per-session TCP OP_SEARCHREQUEST rate limit.
+// Uses a 1-minute window packed into 4 bytes of tcpClient padding.
+func (c *tcpClient) allowTCPSearch() bool {
+	limit := c.server.tcp().SearchRateLimitPerMinute
+	if limit < 0 {
+		return true
+	}
+	if limit == 0 {
+		limit = defaultTCPSearchRateLimitPerMinute
+	}
+	win := uint16(time.Since(c.connectedAt)/time.Minute) + 1
+	if win == 0 {
+		win = 1
+	}
+	if c.searchWinMin != win {
+		c.searchWinMin = win
+		c.searchWinCnt = 1
+		return true
+	}
+	if int(c.searchWinCnt) >= limit {
+		return false
+	}
+	c.searchWinCnt++
+	return true
 }

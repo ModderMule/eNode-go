@@ -45,17 +45,19 @@ type ClientConfig struct {
 // it also passes a proxy that speaks only HTTP/1.1. Calls are bounded by their
 // context.
 func NewClient(cfg ClientConfig) metav1connect.ServerSearchClient {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConnsPerHost:   2,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	if cfg.DialIP != nil {
-		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 		transport.Proxy = nil
 		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			_, port, err := net.SplitHostPort(addr)
@@ -83,7 +85,13 @@ func NewClient(cfg ClientConfig) metav1connect.ServerSearchClient {
 			return http.ErrUseLastResponse
 		},
 	}
-	conn := connecthttp.NewTransport(httpClient, strings.TrimRight(cfg.URL, "/"), connecthttp.WithReadMaxBytes(8<<20))
+	conn := connecthttp.NewTransport(
+		httpClient,
+		strings.TrimRight(cfg.URL, "/"),
+		connecthttp.WithSendGzip(),
+		connecthttp.WithCompressMinBytes(1024),
+		connecthttp.WithReadMaxBytes(8<<20),
+	)
 	return metav1connect.NewServerSearchClient(connect.NewClient(conn, interceptors...))
 }
 

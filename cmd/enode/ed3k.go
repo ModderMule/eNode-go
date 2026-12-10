@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +32,14 @@ type ed3kRuntime struct {
 	cfg     config.Ed3kConfig
 	link    string
 	bridge  *ed3kBridgeEngine
+
+	statsMu       sync.Mutex
+	cachedStats   storage.Ed3kStats
+	statsAt       time.Time
+	hasCachedStat bool
 }
+
+const ed3kStoreStatsTTL = 20 * time.Second
 
 // buildEd3k builds the index node when ed3k.enabled is on, or returns nil. Its
 // socket is bound here, through the handover registry, so a successor process
@@ -146,10 +154,10 @@ func (rt *ed3kRuntime) start(ctx context.Context) (func(), error) {
 	if rt == nil {
 		return func() {}, nil
 	}
-	rt.started.Store(true)
 	if err := rt.node.Start(ctx); err != nil {
 		return nil, err
 	}
+	rt.started.Store(true)
 	if rt.link != "" {
 		logging.Infof("ed3k: advertising %s in OP_SERVERIDENT", rt.link)
 	}
@@ -172,12 +180,33 @@ func (rt *ed3kRuntime) adminStats() *admin.Ed3kStats {
 		RelayLeaves: st.RelayLeaves, Punches: st.Punches, PunchFailed: st.PunchFailed,
 		ObfsDropped: st.ObfsDropped, Probes: st.ObfsProbes, Bridge: rt.cfg.BridgeActive(), BridgeListed: st.BridgeListed,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if rs, err := rt.node.StoreStats(ctx); err == nil {
+	if rs, ok := rt.cachedStoreStats(); ok {
 		out.Sources, out.Keywords, out.Notes, out.Kept = rs.Sources, rs.Keywords, rs.Notes, rs.Kept
 	}
 	return out
+}
+
+func (rt *ed3kRuntime) cachedStoreStats() (storage.Ed3kStats, bool) {
+	rt.statsMu.Lock()
+	cached := rt.cachedStats
+	has := rt.hasCachedStat
+	fresh := has && time.Since(rt.statsAt) < ed3kStoreStatsTTL
+	rt.statsMu.Unlock()
+	if fresh {
+		return cached, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	rs, err := rt.node.StoreStats(ctx)
+	if err != nil {
+		return cached, has
+	}
+	rt.statsMu.Lock()
+	rt.cachedStats = rs
+	rt.statsAt = time.Now()
+	rt.hasCachedStat = true
+	rt.statsMu.Unlock()
+	return rs, true
 }
 
 // ed3kAdvertised picks the endpoints of the node's link: ed3k.advertise and

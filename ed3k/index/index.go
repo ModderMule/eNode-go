@@ -178,6 +178,12 @@ func (x *Index) Keep(ctx context.Context, conn string) error {
 	return x.cfg.Store.KeepEd3kSources(ctx, conn, x.cfg.Now().Add(keepRenew))
 }
 
+// KeepBatch pushes the expiry of the sources kept by many live connections in a
+// batched store call (§11).
+func (x *Index) KeepBatch(ctx context.Context, conns []string) error {
+	return storage.KeepEd3kSourcesBatch(ctx, x.cfg.Store, conns, x.cfg.Now().Add(keepRenew))
+}
+
 // Release ends the keeping when the connection closed.
 func (x *Index) Release(ctx context.Context, conn string) error {
 	return x.cfg.Store.ReleaseEd3kSources(ctx, conn)
@@ -237,11 +243,27 @@ func (x *Index) search(ctx context.Context, req *ed3kpb.KadRequest, target [16]b
 	now := x.cfg.Now()
 	ans := &ed3kpb.KadAnswer{Responsible: true}
 	offset := int(req.Search.Offset)
+
+	type targetRes struct {
+		spill bool
+		err   error
+	}
+	var spillCh chan targetRes
+	if req.Kind != ed3kpb.Kind_KEYWORD {
+		spillCh = make(chan targetRes, 1)
+		go func() {
+			_, spill, err := x.cfg.Store.Ed3kTarget(ctx, uint8(req.Kind), target, now)
+			spillCh <- targetRes{spill: spill, err: err}
+		}()
+	}
+
+	var searchErr error
 	switch req.Kind {
 	case ed3kpb.Kind_SOURCE:
 		srcs, more, err := x.cfg.Store.SearchEd3kSources(ctx, target, offset, MaxPerAnswer, now)
 		if err != nil {
-			return nil, nil, err
+			searchErr = err
+			break
 		}
 		for _, s := range srcs {
 			var peer ed3kpb.Peer
@@ -272,7 +294,8 @@ func (x *Index) search(ctx context.Context, req *ed3kpb.KadRequest, target [16]b
 	case ed3kpb.Kind_NOTE:
 		notes, more, err := x.cfg.Store.SearchEd3kNotes(ctx, target, offset, MaxPerAnswer, now)
 		if err != nil {
-			return nil, nil, err
+			searchErr = err
+			break
 		}
 		keys := keyTable{}
 		for _, n := range notes {
@@ -283,10 +306,17 @@ func (x *Index) search(ctx context.Context, req *ed3kpb.KadRequest, target [16]b
 		ans.Keys = keys.list
 		ans.More = more
 	}
-	if req.Kind != ed3kpb.Kind_KEYWORD {
-		if err := x.loadSpill(ctx, req.Kind, req.Target, ans); err != nil {
-			return nil, nil, err
+	if spillCh != nil {
+		tr := <-spillCh
+		if searchErr != nil {
+			return nil, nil, searchErr
 		}
+		if tr.err != nil {
+			return nil, nil, tr.err
+		}
+		ans.Spill = tr.spill
+	} else if searchErr != nil {
+		return nil, nil, searchErr
 	}
 	return ans, nil, nil
 }
@@ -317,6 +347,8 @@ func (x *Index) store(ctx context.Context, req *ed3kpb.KadRequest, target [16]by
 
 	// The record fields in the order of their field numbers (§10.3).
 	var sourceRec *storage.Ed3kSource
+	var srcSlots []int
+	var srcItems []storage.Ed3kSource
 	if s.Source != nil {
 		if req.Kind != ed3kpb.Kind_SOURCE {
 			put(reject)
@@ -324,16 +356,46 @@ func (x *Index) store(ctx context.Context, req *ed3kpb.KadRequest, target [16]by
 			put(reject)
 		} else {
 			sourceRec = &rec
-			put(x.storeSource(ctx, rec, target, allowed && n < MaxStoreRecs, now))
+			if !allowed || n >= MaxStoreRecs {
+				put(ed3kpb.StoreResult_BUSY)
+			} else {
+				rec.Target = target
+				slot := len(results)
+				put(ed3kpb.StoreResult_STORED)
+				srcSlots = append(srcSlots, slot)
+				srcItems = append(srcItems, rec)
+			}
 		}
 	}
+	var kwSlots []int
+	var kwItems []storage.Ed3kKeywordBatchItem
 	for _, f := range s.Files {
 		// A level above 15 is REJECTED, never truncated (§10.8 Levels).
 		if req.Kind != ed3kpb.Kind_KEYWORD || req.Level > MaxLevel || n >= MaxStoreRecs || !allowed {
 			put(reject)
 			continue
 		}
-		put(x.storeKeyword(ctx, f, target, uint8(req.Level), key, viaSigner, host, site, now))
+		item, ok := x.prepareKeyword(f, target, uint8(req.Level), key, viaSigner, host, site, now)
+		if !ok {
+			put(reject)
+			continue
+		}
+		slot := len(results)
+		put(ed3kpb.StoreResult_STORED)
+		kwSlots = append(kwSlots, slot)
+		kwItems = append(kwItems, item)
+	}
+	if len(kwItems) > 0 {
+		res, err := storage.StoreEd3kKeywordsBatch(ctx, x.cfg.Store, kwItems, x.cfg.Limits, now)
+		if err != nil {
+			for _, slot := range kwSlots {
+				results[slot] = ed3kpb.StoreResult_BUSY
+			}
+		} else {
+			for i, slot := range kwSlots {
+				results[slot] = ed3kpb.StoreResult(res[i])
+			}
+		}
 	}
 	if s.Note != nil {
 		if req.Kind != ed3kpb.Kind_NOTE || n >= MaxStoreRecs || !allowed {
@@ -355,9 +417,24 @@ func (x *Index) store(ctx context.Context, req *ed3kpb.KadRequest, target [16]by
 			case !allowed:
 				results = append(results, ed3kpb.StoreResult_BUSY)
 			default:
-				var t [16]byte
-				copy(t[:], s.Also[i:i+16])
-				results = append(results, x.storeSource(ctx, *sourceRec, t, true, now))
+				rec := *sourceRec
+				copy(rec.Target[:], s.Also[i:i+16])
+				slot := len(results)
+				results = append(results, ed3kpb.StoreResult_STORED)
+				srcSlots = append(srcSlots, slot)
+				srcItems = append(srcItems, rec)
+			}
+		}
+	}
+	if len(srcItems) > 0 {
+		res, err := storage.StoreEd3kSourcesBatch(ctx, x.cfg.Store, srcItems, x.cfg.Limits, now)
+		if err != nil {
+			for _, slot := range srcSlots {
+				results[slot] = ed3kpb.StoreResult_BUSY
+			}
+		} else {
+			for i, slot := range srcSlots {
+				results[slot] = ed3kpb.StoreResult(res[i])
 			}
 		}
 	}
@@ -373,18 +450,6 @@ func (x *Index) store(ctx context.Context, req *ed3kpb.KadRequest, target [16]by
 		return nil, nil, err
 	}
 	return ans, nil, nil
-}
-
-func (x *Index) storeSource(ctx context.Context, rec storage.Ed3kSource, target [16]byte, ok bool, now time.Time) ed3kpb.StoreResult {
-	if !ok {
-		return ed3kpb.StoreResult_BUSY
-	}
-	rec.Target = target
-	res, err := x.cfg.Store.StoreEd3kSource(ctx, rec, x.cfg.Limits, now)
-	if err != nil {
-		return ed3kpb.StoreResult_BUSY
-	}
-	return ed3kpb.StoreResult(res)
 }
 
 // bindSource binds a source record to its connection (§10.3): the node ID from
@@ -441,25 +506,25 @@ func (x *Index) relaysOK(b []byte, size int) bool {
 	return true
 }
 
-func (x *Index) storeKeyword(ctx context.Context, s *ed3kpb.Signed, target [16]byte, level uint8, key []byte,
-	viaSigner bool, host, site string, now time.Time) ed3kpb.StoreResult {
-	reject := ed3kpb.StoreResult_REJECTED
+func (x *Index) prepareKeyword(s *ed3kpb.Signed, target [16]byte, level uint8, key []byte,
+	viaSigner bool, host, site string, now time.Time) (storage.Ed3kKeywordBatchItem, bool) {
+	var zero storage.Ed3kKeywordBatchItem
 	rec, ok := x.parseRecord(s, SignedLifetime, now)
 	if !ok || rec.File == nil || rec.Note != nil || rec.Head != nil || rec.Member != nil || rec.Sealed != nil ||
 		(x.cfg.StrictRecordFields && hasExtensionField(rec)) {
-		return reject
+		return zero, false
 	}
 	f := rec.File
 	if len(f.Name) == 0 || len(f.Name) > MaxNameBytes || !utf8.ValidString(f.Name) ||
 		len(f.Root) != 32 || (len(f.Ed2K) != 0 && len(f.Ed2K) != 16) {
-		return reject
+		return zero, false
 	}
 	split := token.SplitName(f.Name)
 	if !token.HasKeywordFor(split, level, target) {
-		return reject
+		return zero, false
 	}
 	if x.cfg.Reject != nil && x.cfg.Reject(f.Name) {
-		return reject
+		return zero, false
 	}
 	r := storage.Ed3kKeyword{Target: target, Signed: canonicalSigned(s), Words: split.Words, Ext: split.Ext,
 		Size: f.Size, Sources: f.Sources, ED2K: f.Ed2K, Host: host, Site: site,
@@ -469,11 +534,7 @@ func (x *Index) storeKeyword(ctx context.Context, s *ed3kpb.Signed, target [16]b
 	copy(r.PubKey[:], key)
 	r.PublisherID = ident.NodeIDOf(key)
 	verify := func() error { return sig.CheckSigned(s, ed3kpb.Kind_KEYWORD, target[:], key) }
-	res, err := x.cfg.Store.StoreEd3kKeyword(ctx, r, x.cfg.Limits, now, verify)
-	if err != nil {
-		return ed3kpb.StoreResult_BUSY
-	}
-	return ed3kpb.StoreResult(res)
+	return storage.Ed3kKeywordBatchItem{Record: r, Verify: verify}, true
 }
 
 func (x *Index) storeNote(ctx context.Context, s *ed3kpb.Signed, target [16]byte, key []byte, host, site string, now time.Time) ed3kpb.StoreResult {

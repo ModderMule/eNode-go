@@ -2,8 +2,11 @@ package meta
 
 import (
 	"context"
+	"crypto/tls"
+	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -20,7 +23,31 @@ import (
 // The HTTP client has no timeout: it would cut the Subscribe stream, which is meant
 // to stay open for weeks. Unary calls are bounded by their context instead.
 func NewClient(baseURL, token string) metav1connect.MetaIngestClient {
-	transport := connecthttp.NewTransport(&http.Client{Transport: http.DefaultTransport}, strings.TrimRight(baseURL, "/"))
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	httpTransport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         dialer.DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	httpClient := &http.Client{
+		Transport: httpTransport,
+		// Never follow redirects on RPC calls: prevents Bearer token leakage.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	transport := connecthttp.NewTransport(
+		httpClient,
+		strings.TrimRight(baseURL, "/"),
+		connecthttp.WithSendGzip(),
+		connecthttp.WithCompressMinBytes(1024),
+		connecthttp.WithReadMaxBytes(16<<20),
+	)
 	var interceptors []connect.ClientInterceptor
 	if token = strings.TrimSpace(token); token != "" {
 		interceptors = append(interceptors, bearerToken(token))

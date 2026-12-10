@@ -85,18 +85,16 @@ func (c *tcpClient) runFirewallRecheck(port uint16) {
 // promoteSession moves the session to port and, with promote, from its LowID to its
 // HighID, then sends OP_IDCHANGE with the resulting ID.
 //
-// Lock order writeMu → storeMu → infoMu → LowIDs. writeMu first: a handover parks
-// sessions holding it, so nothing changes between exportState and the move; a session
-// handed off is left alone. storeMu orders this against releaseSession, which reads
-// the ID to free under it.
+// storeMu is held across the state transition and remote DB updates (without
+// holding writeMu, so status ticks, NAT callbacks, and ParkSessions never stall
+// behind WAN DB latency). writeMu is taken briefly afterwards solely to check
+// handover state and write OP_IDCHANGE.
 func (c *tcpClient) promoteSession(port uint16, promote bool) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	if c.handedOff.Load() || c.server.parking.Load() != nil {
 		return
 	}
 	c.storeMu.Lock()
-	if c.released {
+	if c.released || c.handedOff.Load() || c.server.parking.Load() != nil {
 		c.storeMu.Unlock()
 		return
 	}
@@ -142,6 +140,11 @@ func (c *tcpClient) promoteSession(port uint16, promote bool) {
 	} else if info.Port != old.Port {
 		logging.Infof("firewall recheck moved port remote=%s id=%d lowID=%t port=%d->%d",
 			c.remoteHost(), info.ID, info.LowID, old.Port, info.Port)
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handedOff.Load() || c.server.parking.Load() != nil {
+		return
 	}
 	if packet := c.buildIDChange(info.ID); packet != nil {
 		_ = c.writeRawLocked(packet.Bytes())

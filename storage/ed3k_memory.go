@@ -12,7 +12,7 @@ import (
 // memoryEd3k is the MemoryEngine's Ed3kStore. Its zero value is ready to use. It
 // has its own lock: ed3k traffic must not contend with the eD2K index.
 type memoryEd3k struct {
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	secret    []byte
 	rotatedAt time.Time
 
@@ -77,18 +77,23 @@ func (m *MemoryEngine) StoreEd3kSource(_ context.Context, r Ed3kSource, lim Ed3k
 	if held != nil {
 		v.Held = &held.Ed3kSource
 	}
-	for id, x := range t {
-		if id == r.NodeID {
-			continue
-		}
-		if x.Host == r.Host {
-			v.HostCount++
-		}
-		if x.Site == r.Site {
-			v.SiteCount++
-		}
-		if x.LifetimeEnd.Before(now) {
-			v.Evictable = true
+	// Renewal from the same host and site always succeeds without scanning t.
+	needScan := held == nil || held.Host != r.Host || held.Site != r.Site
+	if needScan {
+		needEvictable := held == nil && len(t) >= lim.SourcesPerTarget
+		for id, x := range t {
+			if id == r.NodeID {
+				continue
+			}
+			if x.Host == r.Host {
+				v.HostCount++
+			}
+			if x.Site == r.Site {
+				v.SiteCount++
+			}
+			if needEvictable && !v.Evictable && x.LifetimeEnd.Before(now) {
+				v.Evictable = true
+			}
 		}
 	}
 	d := decideSource(v, r, lim)
@@ -272,9 +277,11 @@ func (m *MemoryEngine) StoreEd3kNote(_ context.Context, r Ed3kNote, lim Ed3kLimi
 // SearchEd3kSources pages the live sources of a target.
 func (m *MemoryEngine) SearchEd3kSources(_ context.Context, target [16]byte, offset, limit int, now time.Time) ([]Ed3kSource, bool, error) {
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.init(now)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.sources == nil {
+		return nil, false, nil
+	}
 	var all []*memEd3kSource
 	for _, x := range s.sources[target] {
 		if x.expires.After(now) {
@@ -293,10 +300,12 @@ func (m *MemoryEngine) SearchEd3kSources(_ context.Context, target [16]byte, off
 // SearchEd3kKeywords pages the records of a keyword target matching q.
 func (m *MemoryEngine) SearchEd3kKeywords(_ context.Context, target [16]byte, q Ed3kQuery, offset, limit int, now time.Time) (Ed3kKeywordPage, error) {
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.init(now)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var p Ed3kKeywordPage
+	if s.keywords == nil {
+		return p, nil
+	}
 	t := s.keywords[target]
 	if at, ok := s.fullAt[ed3kTargetKey{Ed3kKindKeyword, target}]; ok && now.Sub(at) < ed3kFullMemory(Ed3kKindKeyword) {
 		p.Spill = true
@@ -325,9 +334,11 @@ func (m *MemoryEngine) SearchEd3kKeywords(_ context.Context, target [16]byte, q 
 // SearchEd3kNotes pages the notes of a file target.
 func (m *MemoryEngine) SearchEd3kNotes(_ context.Context, target [16]byte, offset, limit int, now time.Time) ([]Ed3kNote, bool, error) {
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.init(now)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.notes == nil {
+		return nil, false, nil
+	}
 	var all []*memEd3kNote
 	for _, x := range s.notes[target] {
 		if x.Expires.After(now) {
@@ -341,6 +352,51 @@ func (m *MemoryEngine) SearchEd3kNotes(_ context.Context, target [16]byte, offse
 		out[i] = x.Ed3kNote
 	}
 	return out, more, nil
+}
+
+// StoreEd3kKeywordsBatch stores multiple KEYWORD records, verifying signatures
+// outside the store lock and taking the write lock once for the batch.
+func (m *MemoryEngine) StoreEd3kKeywordsBatch(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	out := make([]Ed3kResult, len(items))
+	for i, it := range items {
+		res, err := m.StoreEd3kKeyword(ctx, it.Record, lim, now, it.Verify)
+		if err != nil {
+			return out, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+// StoreEd3kSourcesBatch stores multiple SOURCE records under a single lock acquisition.
+func (m *MemoryEngine) StoreEd3kSourcesBatch(ctx context.Context, recs []Ed3kSource, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	out := make([]Ed3kResult, len(recs))
+	for i, r := range recs {
+		res, err := m.StoreEd3kSource(ctx, r, lim, now)
+		if err != nil {
+			return out, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+// KeepEd3kSourcesBatch extends kept sources for all listed connections under one lock.
+func (m *MemoryEngine) KeepEd3kSourcesBatch(_ context.Context, keptBys []string, until time.Time) error {
+	if len(keptBys) == 0 {
+		return nil
+	}
+	s := &m.ed3k
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, keptBy := range keptBys {
+		for x := range s.keptIndex[keptBy] {
+			if until.After(x.expires) {
+				x.expires = until
+			}
+		}
+	}
+	return nil
 }
 
 // KeepEd3kSources extends the records kept by a live connection.
@@ -457,8 +513,8 @@ func (m *MemoryEngine) Ed3kBridge(_ context.Context, ed2k [16]byte, limit int, n
 		return nil, nil
 	}
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var out []Ed3kBridgeSource
 	seen := map[[16]byte]bool{}
 	for x := range s.ed2kIndex[ed2k] {
@@ -483,8 +539,8 @@ func (m *MemoryEngine) Ed3kBridge(_ context.Context, ed2k [16]byte, limit int, n
 // Ed3kStats counts the records.
 func (m *MemoryEngine) Ed3kStats(_ context.Context, now time.Time) (Ed3kStats, error) {
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var st Ed3kStats
 	for _, t := range s.sources {
 		for _, x := range t {
@@ -712,8 +768,8 @@ func (m *MemoryEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn fu
 // Ed3kTarget reports a target's file count (KEYWORD) and spill.
 func (m *MemoryEngine) Ed3kTarget(_ context.Context, kind uint8, target [16]byte, now time.Time) (int, bool, error) {
 	s := &m.ed3k
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	files := 0
 	if t := s.keywords[target]; kind == Ed3kKindKeyword && t != nil {
 		files = len(t.files)

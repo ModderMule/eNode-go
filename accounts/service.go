@@ -2,9 +2,11 @@ package accounts
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net"
 	"net/http"
 	"net/mail"
 	"regexp"
@@ -70,6 +72,9 @@ type Service struct {
 	// payments credited at once could both read the old period and one extension be
 	// lost, or Evaluate could write back a stale access end.
 	accountLocks [64]sync.Mutex
+
+	invalidateMu sync.RWMutex
+	onInvalidate []func(accountID uint64, tokenHash []byte)
 }
 
 // usernamePattern is applied after lower-casing.
@@ -81,7 +86,19 @@ var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{2,31}$`)
 func New(cfg Config, store storage.AccountStore, reg Registry, stepCfgs []config.AccountStepConfig, httpClient *http.Client) (*Service, error) {
 	s := &Service{cfg: cfg, store: store, now: time.Now}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = &http.Client{
+			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				ForceAttemptHTTP2:   true,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+				TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			},
+		}
 	}
 	deps := Deps{Host: s, HTTPClient: httpClient}
 	for _, sc := range stepCfgs {
@@ -106,6 +123,18 @@ func New(cfg Config, store storage.AccountStore, reg Registry, stepCfgs []config
 
 // SetClock replaces the clock, for tests.
 func (s *Service) SetClock(now func() time.Time) { s.now = now }
+
+// OnInvalidate registers a callback invoked when a session is logged out
+// (tokenHash non-empty) or an account's stored state/access changes (accountID
+// non-zero), so upstream auth caches can evict stale entries immediately.
+func (s *Service) OnInvalidate(fn func(accountID uint64, tokenHash []byte)) {
+	if fn == nil {
+		return
+	}
+	s.invalidateMu.Lock()
+	s.onInvalidate = append(s.onInvalidate, fn)
+	s.invalidateMu.Unlock()
+}
 
 // Steps returns the enabled steps in order.
 func (s *Service) Steps() []Step { return s.steps }
@@ -214,18 +243,28 @@ func (s *Service) Login(ctx context.Context, username, password, client string) 
 	if err != nil {
 		return "", storage.AccountSession{}, storage.Account{}, err
 	}
+	token, sess, err := s.CreateSessionForAccount(ctx, acct, client)
+	if err != nil {
+		return "", storage.AccountSession{}, storage.Account{}, err
+	}
+	return token, sess, acct, nil
+}
+
+// CreateSessionForAccount opens a session for an already-verified account
+// (e.g. immediately after Register) without re-running password hashing.
+func (s *Service) CreateSessionForAccount(ctx context.Context, acct storage.Account, client string) (string, storage.AccountSession, error) {
 	token, hash, err := NewToken()
 	if err != nil {
-		return "", storage.AccountSession{}, storage.Account{}, WrapError(KindUnavailable, CodeServerError, err)
+		return "", storage.AccountSession{}, WrapError(KindUnavailable, CodeServerError, err)
 	}
 	if len(client) > 64 {
 		client = client[:64]
 	}
 	sess := storage.AccountSession{AccountID: acct.ID, TokenHash: hash, Client: client, ExpiresAt: s.now().Add(s.cfg.SessionTTL)}
 	if err := s.store.CreateSession(ctx, &sess); err != nil {
-		return "", storage.AccountSession{}, storage.Account{}, WrapError(KindUnavailable, CodeServerError, err)
+		return "", storage.AccountSession{}, WrapError(KindUnavailable, CodeServerError, err)
 	}
-	return token, sess, acct, nil
+	return token, sess, nil
 }
 
 // Authenticate resolves a session token to its account.
@@ -255,14 +294,20 @@ func (s *Service) Authenticate(ctx context.Context, token string) (storage.Accou
 
 // Logout revokes a session token. An unknown token is not an error.
 func (s *Service) Logout(ctx context.Context, token string) error {
-	sess, err := s.store.SessionByTokenHash(ctx, TokenHash(token))
+	th := TokenHash(token)
+	sess, err := s.store.SessionByTokenHash(ctx, th)
 	if errors.Is(err, storage.ErrSessionNotFound) {
+		s.notifyInvalidate(0, th)
 		return nil
 	}
 	if err != nil {
 		return WrapError(KindUnavailable, CodeServerError, err)
 	}
-	return s.store.DeleteSession(ctx, sess.ID)
+	if err := s.store.DeleteSession(ctx, sess.ID); err != nil {
+		return err
+	}
+	s.notifyInvalidate(0, th)
+	return nil
 }
 
 // Authorize reports whether acct may use the API now, evaluating its steps only
@@ -379,6 +424,7 @@ func (s *Service) Evaluate(ctx context.Context, acct *storage.Account) (Status, 
 		if err := s.store.UpdateAccount(ctx, &fresh); err != nil {
 			return Status{}, WrapError(KindUnavailable, CodeServerError, err)
 		}
+		s.notifyInvalidate(fresh.ID, nil)
 		logging.Infof("accounts: %q (id=%d) %s -> %s", fresh.Username, fresh.ID, prev, status.State)
 	}
 	*acct = fresh
@@ -423,6 +469,7 @@ func (s *Service) GrantAccess(ctx context.Context, accountID uint64, stepID stri
 	if err := s.store.UpdateAccount(ctx, &acct); err != nil {
 		return err
 	}
+	s.notifyInvalidate(accountID, nil)
 	until := "no expiry"
 	if !acct.AccessUntil.IsZero() {
 		until = acct.AccessUntil.UTC().Format(time.RFC3339)
@@ -451,6 +498,7 @@ func (s *Service) RevokeAccess(ctx context.Context, accountID uint64, stepID str
 		unlock()
 		return err
 	}
+	s.notifyInvalidate(accountID, nil)
 	logging.Infof("accounts: %q (id=%d) lost %d days from step %s, access until %s",
 		acct.Username, acct.ID, days, stepID, acct.AccessUntil.UTC().Format(time.RFC3339))
 	if !now.Before(acct.AccessUntil) {
@@ -484,6 +532,7 @@ func (s *Service) SetDisabled(ctx context.Context, accountID uint64, disabled bo
 		if err != nil {
 			return err
 		}
+		s.notifyInvalidate(accountID, nil)
 		logging.Infof("accounts: %q (id=%d) disabled by the operator", acct.Username, acct.ID)
 		return nil
 	}
@@ -493,6 +542,7 @@ func (s *Service) SetDisabled(ctx context.Context, accountID uint64, disabled bo
 	if err != nil {
 		return err
 	}
+	s.notifyInvalidate(accountID, nil)
 	logging.Infof("accounts: %q (id=%d) re-enabled by the operator", acct.Username, acct.ID)
 	_, err = s.Evaluate(ctx, &acct)
 	return err
@@ -525,6 +575,7 @@ func (s *Service) AdjustAccess(ctx context.Context, accountID uint64, days int) 
 	if err != nil {
 		return err
 	}
+	s.notifyInvalidate(accountID, nil)
 	logging.Infof("accounts: %q (id=%d) access moved by %d days by the operator, until %s",
 		acct.Username, acct.ID, days, acct.AccessUntil.UTC().Format(time.RFC3339))
 	_, err = s.Evaluate(ctx, &acct)
@@ -544,6 +595,7 @@ func (s *Service) SkipStep(ctx context.Context, accountID uint64, stepID string)
 	if err := s.closeStep(ctx, accountID, stepID, storage.StepSkipped); err != nil {
 		return err
 	}
+	s.notifyInvalidate(accountID, nil)
 	logging.Infof("accounts: %q (id=%d) step %s skipped by the operator", acct.Username, acct.ID, stepID)
 	_, err = s.Evaluate(ctx, &acct)
 	return err
@@ -652,4 +704,13 @@ func lockIndex(accountID uint64) int {
 	}
 	_, _ = h.Write(b[:])
 	return int(h.Sum32() % 64)
+}
+
+func (s *Service) notifyInvalidate(accountID uint64, tokenHash []byte) {
+	s.invalidateMu.RLock()
+	fns := s.onInvalidate
+	s.invalidateMu.RUnlock()
+	for _, fn := range fns {
+		fn(accountID, tokenHash)
+	}
 }

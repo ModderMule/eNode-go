@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -92,6 +94,8 @@ type MySQLEngine struct {
 	sessions hashGate
 	// ed3kState is the paging secret of the ed3k index store (ed3k_mysql.go).
 	ed3kState mysqlEd3k
+	// noReturning is set if the server rejects MariaDB's INSERT ... RETURNING syntax.
+	noReturning atomic.Bool
 }
 
 func NewMySQLEngine(cfg MySQLConfig) (*MySQLEngine, error) {
@@ -325,7 +329,9 @@ func (m *MySQLEngine) Connect(info ClientInfo) (uint64, error) {
 	if m.offered == nil {
 		m.offered = map[uint64]int{}
 	}
-	m.offered[id] = 0
+	if _, exists := m.offered[id]; !exists {
+		m.offered[id] = 0
+	}
 	m.offeredMu.Unlock()
 	return id, nil
 }
@@ -362,6 +368,9 @@ func (m *MySQLEngine) Disconnect(info ClientInfo) {
 		return err
 	}); err != nil {
 		logging.Errorf("mysql disconnect client storeID=%d failed: %v", info.StoreID, err)
+	}
+	if offeredKnown && offered == 0 {
+		return
 	}
 	// disconnectChunk rows per statement. One statement for a client sourcing a
 	// hundred thousand files held that many row locks until it committed, and every
@@ -441,9 +450,12 @@ func (m *MySQLEngine) UpdateClient(oldID uint32, oldPort uint16, info ClientInfo
 	}
 	old := ClientInfo{StoreID: info.StoreID, ID: oldID, Port: oldPort}
 	m.offeredMu.Lock()
-	large := m.offered[info.StoreID] >= disconnectChunk
+	offered, offeredKnown := m.offered[info.StoreID]
 	m.offeredMu.Unlock()
-	if large {
+	if offeredKnown && offered == 0 {
+		return nil
+	}
+	if offered >= disconnectChunk {
 		m.setResultSourceInChunks(old, info.ID, info.Port)
 		return nil
 	}
@@ -641,7 +653,13 @@ func (m *MySQLEngine) AddFiles(files []File, clientInfo ClientInfo) {
 	if err := m.ensureDB(); err != nil {
 		return
 	}
-	batch := prepareOfferBatch(files)
+	m.addPreparedFiles(prepareOfferBatch(files), clientInfo)
+}
+
+func (m *MySQLEngine) addPreparedFiles(batch []File, clientInfo ClientInfo) {
+	if err := m.ensureDB(); err != nil {
+		return
+	}
 	for start := 0; start < len(batch); start += offerBatchSize {
 		chunk := batch[start:min(start+offerBatchSize, len(batch))]
 		err := m.addFilesChunk(chunk, clientInfo)
@@ -710,6 +728,152 @@ func (m *MySQLEngine) GetSourcesByHash(fileHash []byte) []Source {
 	}
 	defer rows.Close()
 	return scanSources(rows)
+}
+
+func (m *MySQLEngine) GetSourcesBatch(keys []SourceLookupKey) map[SourceLookupKey][]Source {
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(keys) == 1 {
+		if srcs := m.GetSources(keys[0].Hash[:], keys[0].Size); len(srcs) > 0 {
+			return map[SourceLookupKey][]Source{keys[0]: srcs}
+		}
+		return nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil
+	}
+	want := make(map[SourceLookupKey]struct{}, len(keys))
+	hashSeen := make(map[[16]byte]struct{}, len(keys))
+	hashArgs := make([]any, 0, len(keys))
+	for _, k := range keys {
+		want[k] = struct{}{}
+		if _, dup := hashSeen[k.Hash]; !dup {
+			hashSeen[k.Hash] = struct{}{}
+			h := make([]byte, 16)
+			copy(h, k.Hash[:])
+			hashArgs = append(hashArgs, h)
+		}
+	}
+	rows, err := m.query(
+		`SELECT hash, size, id_ed2k, port, user_hash, crypt_options, ipv6, ipv6_reachable
+		 FROM (
+		   SELECT f.hash, f.size, c.id_ed2k, c.port, c.hash AS user_hash, c.crypt_options, c.ipv6, c.ipv6_reachable,
+		          ROW_NUMBER() OVER (PARTITION BY f.id ORDER BY s.time_offer DESC) AS rn
+		   FROM files f
+		   INNER JOIN sources s ON s.id_file = f.id AND s.online = 1
+		   INNER JOIN clients c ON c.id = s.id_client AND c.online = 1
+		   WHERE f.hash IN (`+sqlPlaceholders(len(hashArgs))+`)
+		 ) ranked
+		 WHERE rn <= `+strconv.Itoa(MaxWireSources),
+		hashArgs...,
+	)
+	if err != nil {
+		logging.Errorf("mysql get sources batch n=%d failed: %v", len(keys), err)
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[SourceLookupKey][]Source, len(keys))
+	for rows.Next() {
+		var (
+			hash      []byte
+			size      uint64
+			s         Source
+			reachable int
+		)
+		if err := rows.Scan(&hash, &size, &s.ID, &s.Port, &s.UserHash, &s.CryptOptions, &s.IPv6, &reachable); err != nil {
+			continue
+		}
+		if len(hash) != 16 {
+			continue
+		}
+		var k SourceLookupKey
+		copy(k.Hash[:], hash)
+		k.Size = size
+		if _, ok := want[k]; !ok {
+			continue
+		}
+		s.IPv6Reachable = reachable != 0
+		if len(out[k]) < MaxWireSources {
+			out[k] = append(out[k], s)
+		}
+	}
+	return out
+}
+
+func (m *MySQLEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Source {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if len(hashes) == 1 {
+		if len(hashes[0]) != 16 {
+			return nil
+		}
+		var hk [16]byte
+		copy(hk[:], hashes[0])
+		if srcs := m.GetSourcesByHash(hashes[0]); len(srcs) > 0 {
+			return map[[16]byte][]Source{hk: srcs}
+		}
+		return nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil
+	}
+	seen := make(map[[16]byte]struct{}, len(hashes))
+	hashArgs := make([]any, 0, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 16 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], h)
+		if _, dup := seen[hk]; !dup {
+			seen[hk] = struct{}{}
+			hashArgs = append(hashArgs, h)
+		}
+	}
+	if len(hashArgs) == 0 {
+		return nil
+	}
+	rows, err := m.query(
+		`SELECT hash, id_ed2k, port, user_hash, crypt_options, ipv6, ipv6_reachable
+		 FROM (
+		   SELECT f.hash, c.id_ed2k, c.port, c.hash AS user_hash, c.crypt_options, c.ipv6, c.ipv6_reachable,
+		          ROW_NUMBER() OVER (PARTITION BY f.hash ORDER BY s.time_offer DESC) AS rn
+		   FROM files f
+		   INNER JOIN sources s ON s.id_file = f.id AND s.online = 1
+		   INNER JOIN clients c ON c.id = s.id_client AND c.online = 1
+		   WHERE f.hash IN (`+sqlPlaceholders(len(hashArgs))+`)
+		 ) ranked
+		 WHERE rn <= `+strconv.Itoa(MaxWireSources),
+		hashArgs...,
+	)
+	if err != nil {
+		logging.Errorf("mysql get sources by hashes n=%d failed: %v", len(hashArgs), err)
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[[16]byte][]Source, len(hashArgs))
+	for rows.Next() {
+		var (
+			hash      []byte
+			s         Source
+			reachable int
+		)
+		if err := rows.Scan(&hash, &s.ID, &s.Port, &s.UserHash, &s.CryptOptions, &s.IPv6, &reachable); err != nil {
+			continue
+		}
+		if len(hash) != 16 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], hash)
+		s.IPv6Reachable = reachable != 0
+		if len(out[hk]) < MaxWireSources {
+			out[hk] = append(out[hk], s)
+		}
+	}
+	return out
 }
 
 // scanSources reads the shared source projection (id_ed2k, port, hash,
@@ -1150,26 +1314,27 @@ func (m *MySQLEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (C
 		return result, err
 	}
 
-	// Clients first: the sources FK cascades on delete, so this also removes the
-	// source rows belonging to every client that goes.
+	// Clients first, deleting each stale batch's sources in bounded chunks before
+	// deleting the client rows so a large sharer does not hold massive FK cascade
+	// locks across sources.
 	//
 	// online = 1 rows are never touched regardless of age. A long-lived session
 	// is not stale, and on MySQL time_login is ON UPDATE CURRENT_TIMESTAMP rather
 	// than a liveness signal.
-	deleted, err := m.deleteInBatches(
-		`DELETE FROM clients WHERE online = 0 AND time_login < ? LIMIT ?`, cutoff, batch)
+	deletedClients, deletedClientSources, err := m.deleteStaleClientsInChunks(cutoff, batch)
 	if err != nil {
 		return result, err
 	}
-	result.Clients = deleted
+	result.Clients = deletedClients
+	result.Sources = deletedClientSources
 
 	// A second pass for sources whose client is still connected.
-	deleted, err = m.deleteInBatches(
+	deleted, err := m.deleteInBatches(
 		`DELETE FROM sources WHERE online = 0 AND time_offer < ? LIMIT ?`, cutoff, batch)
 	if err != nil {
 		return result, err
 	}
-	result.Sources = deleted
+	result.Sources += deleted
 
 	// One statement per batch rather than per file: a day's sweep on a busy server
 	// touches six figures of files, which was that many UPDATEs, each a round-trip
@@ -1267,11 +1432,13 @@ func (m *MySQLEngine) deleteInBatches(query string, cutoff time.Time, batch int)
 // in primary-key order like the counter refresh.
 func (m *MySQLEngine) deleteZeroSourceFiles(cutoff time.Time, batch int) (int, error) {
 	total := 0
+	after := uint64(0)
 	for {
-		ids, err := m.zeroSourceFileIDs(cutoff, batch)
+		ids, lastID, err := m.zeroSourceFileIDs(cutoff, after, batch)
 		if err != nil || len(ids) == 0 {
 			return total, err
 		}
+		after = lastID
 		args := append(ids, cutoff)
 		var affected int64
 		err = m.execRetry("cleanup delete", func() error {
@@ -1293,21 +1460,100 @@ func (m *MySQLEngine) deleteZeroSourceFiles(cutoff time.Time, batch int) (int, e
 	}
 }
 
-func (m *MySQLEngine) zeroSourceFileIDs(cutoff time.Time, batch int) ([]any, error) {
-	rows, err := m.query(`SELECT id FROM files WHERE sources = 0 AND time_offer < ? LIMIT ?`, cutoff, batch)
+func (m *MySQLEngine) zeroSourceFileIDs(cutoff time.Time, after uint64, batch int) ([]any, uint64, error) {
+	rows, err := m.query(
+		`SELECT id FROM files WHERE sources = 0 AND time_offer < ? AND id > ? ORDER BY id LIMIT ?`,
+		cutoff, after, batch,
+	)
 	if err != nil {
-		return nil, err
+		return nil, after, err
 	}
 	defer rows.Close()
 	var ids []any
+	last := after
 	for rows.Next() {
 		var id uint64
 		if err := rows.Scan(&id); err != nil {
-			return nil, err
+			return nil, last, err
 		}
+		last = id
 		ids = append(ids, id)
 	}
-	return ids, rows.Err()
+	return ids, last, rows.Err()
+}
+
+// deleteStaleClientsInChunks fetches stale offline clients in bounded batches,
+// removes their sources in bounded chunks first (avoiding multi-thousand-row FK
+// cascade locks), and then deletes the client rows.
+func (m *MySQLEngine) deleteStaleClientsInChunks(cutoff time.Time, batch int) (clients, sources int, err error) {
+	sourceChunk := max(batch+1, 2000)
+	after := uint64(0)
+	for {
+		var clientIDs []any
+		last := after
+		err = m.execRetry("cleanup stale client ids", func() error {
+			clientIDs = clientIDs[:0]
+			last = after
+			rows, qerr := m.query(
+				`SELECT id FROM clients WHERE online = 0 AND time_login < ? AND id > ? ORDER BY id LIMIT ?`,
+				cutoff, after, batch,
+			)
+			if qerr != nil {
+				return qerr
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id uint64
+				if serr := rows.Scan(&id); serr != nil {
+					return serr
+				}
+				last = id
+				clientIDs = append(clientIDs, id)
+			}
+			return rows.Err()
+		})
+		if err != nil || len(clientIDs) == 0 {
+			return clients, sources, err
+		}
+		after = last
+		ph := sqlPlaceholders(len(clientIDs))
+		for {
+			var affected int64
+			args := append(slices.Clone(clientIDs), sourceChunk)
+			err = m.execRetry("cleanup stale client sources", func() error {
+				res, eerr := m.exec(`DELETE FROM sources WHERE id_client IN (`+ph+`) LIMIT ?`, args...)
+				if eerr != nil {
+					return eerr
+				}
+				affected, eerr = res.RowsAffected()
+				return eerr
+			})
+			if err != nil {
+				return clients, sources, err
+			}
+			sources += int(affected)
+			if int(affected) < sourceChunk {
+				break
+			}
+		}
+		var deletedClients int64
+		delArgs := append(slices.Clone(clientIDs), cutoff)
+		err = m.execRetry("cleanup stale clients", func() error {
+			res, eerr := m.exec(`DELETE FROM clients WHERE id IN (`+ph+`) AND online = 0 AND time_login < ?`, delArgs...)
+			if eerr != nil {
+				return eerr
+			}
+			deletedClients, eerr = res.RowsAffected()
+			return eerr
+		})
+		if err != nil {
+			return clients, sources, err
+		}
+		clients += int(deletedClients)
+		if len(clientIDs) < batch {
+			return clients, sources, nil
+		}
+	}
 }
 
 // refreshFileCounters recomputes the denormalized sources/completed counters for a
@@ -1352,7 +1598,7 @@ func (m *MySQLEngine) refreshFileCounters(ids []uint64, src *counterSource) erro
 	cases := strings.Repeat(" WHEN ? THEN ?", len(sorted))
 	set := `sources = CASE id` + cases + ` ELSE 0 END, completed = CASE id` + cases + ` ELSE 0 END`
 	if src != nil {
-		set += `, source_id = ?, source_port = ?`
+		set += `, source_id = ?, source_port = ?, time_offer = NOW()`
 	}
 	updateQuery := `UPDATE files SET ` + set + ` WHERE id IN (` + sqlPlaceholders(len(idArgs)) + `)`
 
@@ -1574,30 +1820,18 @@ func groupRepFunc(dialect string) func(col string) string {
 }
 
 // addFilesChunk writes at most offerBatchSize files prepared by prepareOfferBatch:
-// upsert the files, resolve their ids, upsert the sources, refresh the counters.
-// Four round-trips regardless of len(files).
+// look up existing files first (skipping INSERT INTO files completely when every
+// offered file already exists, saving 1 RTT and hot X-locks), insert only missing
+// files, upsert sources, and refresh counters (+ files.time_offer).
 func (m *MySQLEngine) addFilesChunk(files []File, clientInfo ClientInfo) error {
-	fileArgs := make([]any, 0, 2*len(files))
 	hashArgs := make([]any, 0, len(files))
 	for _, f := range files {
-		fileArgs = append(fileArgs, f.Hash, f.Size)
 		hashArgs = append(hashArgs, f.Hash)
-	}
-	if err := m.execRetry("add files", func() error {
-		_, err := m.exec(
-			`INSERT INTO files(hash,size,time_offer) VALUES `+sqlRows("(?,?,NOW())", len(files))+`
-			 ON DUPLICATE KEY UPDATE time_offer=NOW()`,
-			fileArgs...,
-		)
-		return err
-	}); err != nil {
-		return err
 	}
 
 	// On hash alone rather than a row-constructor `(hash,size) IN ((?,?),…)`: a plain
 	// IN is served by the leading column of UNIQUE hash_size on every MySQL and
-	// MariaDB version this engine supports, which the row-constructor form is not. The same hash at another size
-	// comes back too and simply matches no key below.
+	// MariaDB version this engine supports, which the row-constructor form is not.
 	//
 	// The join says which of the files this client already sources online. It rides
 	// on the read the offer makes anyway, through UNIQUE(id_file, id_client), and is
@@ -1635,6 +1869,20 @@ func (m *MySQLEngine) addFilesChunk(files []File, clientInfo ClientInfo) error {
 		return rows.Err()
 	}); err != nil {
 		return err
+	}
+
+	// Only insert files not already in `files`. In steady state most offered files
+	// already exist, saving 1 RTT and avoiding X-locks on hot file rows.
+	var missing []File
+	for _, f := range files {
+		if _, ok := ids[offerKey{hash: string(f.Hash), size: f.Size}]; !ok {
+			missing = append(missing, f)
+		}
+	}
+	if len(missing) > 0 {
+		if err := m.insertMissingFiles(missing, ids); err != nil {
+			return err
+		}
 	}
 
 	type fileRow struct {
@@ -1910,4 +2158,122 @@ func (r guardedRow) Scan(dest ...any) error {
 	err = r.m.db.QueryRowContext(ctx, r.query, r.args...).Scan(dest...)
 	done(err)
 	return err
+}
+
+// insertMissingFiles inserts only the files absent from the initial lookup and
+// populates their generated ids. Uses INSERT ... ON DUPLICATE KEY UPDATE (not
+// INSERT IGNORE) so strict-mode data errors like BIGINT overflow still fail the
+// batch cleanly for per-file isolation rather than silently clamping values.
+// Rows are sorted by (hash, size) to avoid gap-lock deadlocks under concurrent
+// inserts. On MariaDB 10.5+ RETURNING recovers all ids in the same round-trip;
+// on MySQL or older MariaDB it falls back to LastInsertId (1 row) or SELECT.
+func (m *MySQLEngine) insertMissingFiles(missing []File, ids map[offerKey]uint64) error {
+	if len(missing) > 1 {
+		slices.SortFunc(missing, func(a, b File) int {
+			if c := bytes.Compare(a.Hash, b.Hash); c != 0 {
+				return c
+			}
+			switch {
+			case a.Size < b.Size:
+				return -1
+			case a.Size > b.Size:
+				return 1
+			default:
+				return 0
+			}
+		})
+	}
+	fileArgs := make([]any, 0, 2*len(missing))
+	for _, f := range missing {
+		fileArgs = append(fileArgs, f.Hash, f.Size)
+	}
+	usedReturning := false
+	if m.cfg.Dialect != DialectMySQL && !m.noReturning.Load() {
+		err := m.execRetry("add missing files returning", func() error {
+			rows, qerr := m.query(
+				`INSERT INTO files(hash,size,time_offer) VALUES `+sqlRows("(?,?,NOW())", len(missing))+`
+				 ON DUPLICATE KEY UPDATE id = id
+				 RETURNING id, hash, size`,
+				fileArgs...,
+			)
+			if qerr != nil {
+				return qerr
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var (
+					id   uint64
+					hash []byte
+					size uint64
+				)
+				if serr := rows.Scan(&id, &hash, &size); serr != nil {
+					return serr
+				}
+				ids[offerKey{hash: string(hash), size: size}] = id
+			}
+			return rows.Err()
+		})
+		if err == nil {
+			usedReturning = true
+		} else {
+			var myErr *mysqldriver.MySQLError
+			if errors.As(err, &myErr) && myErr.Number == 1064 {
+				m.noReturning.Store(true)
+			} else {
+				return err
+			}
+		}
+	}
+	if !usedReturning {
+		if err := m.execRetry("add missing files", func() error {
+			res, eerr := m.exec(
+				`INSERT INTO files(hash,size,time_offer) VALUES `+sqlRows("(?,?,NOW())", len(missing))+`
+				 ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`,
+				fileArgs...,
+			)
+			if eerr != nil {
+				return eerr
+			}
+			if len(missing) == 1 {
+				if lastID, lerr := res.LastInsertId(); lerr == nil && lastID > 0 {
+					ids[offerKey{hash: string(missing[0].Hash), size: missing[0].Size}] = uint64(lastID)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	var unresolved []any
+	for _, f := range missing {
+		if _, ok := ids[offerKey{hash: string(f.Hash), size: f.Size}]; !ok {
+			unresolved = append(unresolved, f.Hash)
+		}
+	}
+	if len(unresolved) == 0 {
+		return nil
+	}
+	return m.execRetry("lookup inserted file ids", func() error {
+		rows, qerr := m.query(
+			`SELECT id, hash, size FROM files WHERE hash IN (`+sqlPlaceholders(len(unresolved))+`)`,
+			unresolved...,
+		)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				id   uint64
+				hash []byte
+				size uint64
+			)
+			if serr := rows.Scan(&id, &hash, &size); serr != nil {
+				return serr
+			}
+			ids[offerKey{hash: string(hash), size: size}] = id
+		}
+		return rows.Err()
+	})
 }

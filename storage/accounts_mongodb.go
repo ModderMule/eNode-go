@@ -24,7 +24,13 @@ const (
 	collPayments        = "payments"
 	collAccountSessions = "account_sessions"
 	collAccountCounters = "account_counters"
+	accountSeqBlockSize = 64
 )
+
+type mongoSeqRange struct {
+	next int64
+	end  int64
+}
 
 // sessionTTL0 expires a session document as soon as its expires_at passes.
 var sessionTTL0 = int32(0)
@@ -613,20 +619,34 @@ func (m *MongoDBEngine) findPayments(ctx context.Context, filter bson.M, sort bs
 	return out, nil
 }
 
-// nextAccountSeq draws the next id for one account collection.
+// nextAccountSeq draws the next id for one account collection, pre-allocating
+// blocks of accountSeqBlockSize from MongoDB so 63 of 64 inserts cost 0 extra RTTs.
 func (m *MongoDBEngine) nextAccountSeq(ctx context.Context, collection string) (int64, error) {
+	m.accountSeqMu.Lock()
+	defer m.accountSeqMu.Unlock()
+	if m.accountSeq == nil {
+		m.accountSeq = make(map[string]mongoSeqRange, 4)
+	}
+	if r := m.accountSeq[collection]; r.next > 0 && r.next <= r.end {
+		id := r.next
+		r.next++
+		m.accountSeq[collection] = r
+		return id, nil
+	}
 	var doc struct {
 		Seq int64 `bson:"seq"`
 	}
 	err := m.db.Collection(collAccountCounters).FindOneAndUpdate(ctx,
 		bson.M{"_id": collection},
-		bson.M{"$inc": bson.M{"seq": int64(1)}},
+		bson.M{"$inc": bson.M{"seq": int64(accountSeqBlockSize)}},
 		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After),
 	).Decode(&doc)
 	if err != nil {
 		return 0, fmt.Errorf("mongodb next %s id: %w", collection, err)
 	}
-	return doc.Seq, nil
+	start := doc.Seq - accountSeqBlockSize + 1
+	m.accountSeq[collection] = mongoSeqRange{next: start + 1, end: doc.Seq}
+	return start, nil
 }
 
 func (d mongoAccount) account() Account {

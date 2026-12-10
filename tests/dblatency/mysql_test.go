@@ -28,9 +28,9 @@ func TestMySQLRoundTrips(t *testing.T) {
 	b.measure("IsConnected", func() { engine.IsConnected(storage.ClientInfo{Hash: a.Hash}) })
 	b.measure("Connect (login)", func() { other.StoreID, _ = engine.Connect(other) })
 	addFile := b.measure("AddFile, new file", func() { engine.AddFile(benchFiles('s', 0, 1)[0], a) })
-	b.measure("AddFile, same file again", func() { engine.AddFile(benchFiles('s', 0, 1)[0], a) })
+	addFileAgain := b.measure("AddFile, same file again", func() { engine.AddFile(benchFiles('s', 0, 1)[0], a) })
 	addFiles := b.measure("AddFiles, 200 new files", func() { engine.AddFiles(offer, a) })
-	b.measure("AddFiles, same 200 again", func() { engine.AddFiles(offer, a) })
+	addFilesAgain := b.measure("AddFiles, same 200 again", func() { engine.AddFiles(offer, a) })
 	b.measure("GetSources", func() { engine.GetSources(offer[0].Hash, offer[0].Size) })
 	b.measure("GetSourcesByHash", func() { engine.GetSourcesByHash(offer[0].Hash) })
 	b.measure("FindBySearch, 1 term", func() {
@@ -45,11 +45,17 @@ func TestMySQLRoundTrips(t *testing.T) {
 	sweep100 := measureMySQLSweep(t, b, engine, direct, 'd', 100)
 	sweep1000 := measureMySQLSweep(t, b, engine, direct, 'e', 1000)
 
-	if addFile.roundTrips > 4 {
-		t.Errorf("AddFile took %d round-trips, want at most 4 — is interpolateParams off?", addFile.roundTrips)
+	if addFile.roundTrips > 5 {
+		t.Errorf("AddFile (new) took %d round-trips, want at most 5 — is interpolateParams off?", addFile.roundTrips)
 	}
-	if addFiles.roundTrips > 4 {
-		t.Errorf("AddFiles(%d) took %d round-trips, want at most 4 — the offer is not batched", packetFiles, addFiles.roundTrips)
+	if addFileAgain.roundTrips > 4 {
+		t.Errorf("AddFile (existing) took %d round-trips, want at most 4 — should skip INSERT INTO files", addFileAgain.roundTrips)
+	}
+	if addFiles.roundTrips > 5 {
+		t.Errorf("AddFiles(%d new) took %d round-trips, want at most 5 — the offer is not batched", packetFiles, addFiles.roundTrips)
+	}
+	if addFilesAgain.roundTrips > 4 {
+		t.Errorf("AddFiles(%d existing) took %d round-trips, want at most 4 — should skip INSERT INTO files", packetFiles, addFilesAgain.roundTrips)
 	}
 	assertSweepFlat(t, sweep10, sweep100, sweep1000)
 

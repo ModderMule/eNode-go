@@ -12,8 +12,11 @@
 package dblatency
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"sort"
 	"strings"
@@ -21,6 +24,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/snappy"
+	"github.com/klauspost/compress/zstd"
 )
 
 // frameParser classifies the client→server byte stream of one wire protocol.
@@ -42,6 +48,8 @@ type rttProxy struct {
 	labels     map[string]int
 	roundTrips int
 	conns      int
+	bytesUp    int64
+	bytesDown  int64
 }
 
 func startProxy(t *testing.T, backend string, parser frameParser) *rttProxy {
@@ -124,9 +132,16 @@ func (p *rttProxy) pipe(dst, src net.Conn, parse bool) {
 		if n > 0 {
 			b := append([]byte(nil), buf[:n]...)
 			if parse {
+				p.mu.Lock()
+				p.bytesUp += int64(n)
+				p.mu.Unlock()
 				pending = append(pending, b...)
 				used := p.parser.parse(pending, p.record)
 				pending = append([]byte(nil), pending[used:]...)
+			} else {
+				p.mu.Lock()
+				p.bytesDown += int64(n)
+				p.mu.Unlock()
 			}
 			queue <- chunk{at: time.Now().Add(time.Duration(p.halfRTT.Load())), b: b}
 		}
@@ -152,6 +167,8 @@ type proxyCounts struct {
 	labels     map[string]int
 	roundTrips int
 	conns      int
+	bytesUp    int64
+	bytesDown  int64
 }
 
 func (p *rttProxy) snapshot() proxyCounts {
@@ -161,12 +178,24 @@ func (p *rttProxy) snapshot() proxyCounts {
 	for k, v := range p.labels {
 		labels[k] = v
 	}
-	return proxyCounts{labels: labels, roundTrips: p.roundTrips, conns: p.conns}
+	return proxyCounts{
+		labels:     labels,
+		roundTrips: p.roundTrips,
+		conns:      p.conns,
+		bytesUp:    p.bytesUp,
+		bytesDown:  p.bytesDown,
+	}
 }
 
 // since returns what happened after before was taken.
 func (c proxyCounts) since(before proxyCounts) proxyCounts {
-	out := proxyCounts{labels: map[string]int{}, roundTrips: c.roundTrips - before.roundTrips, conns: c.conns - before.conns}
+	out := proxyCounts{
+		labels:     map[string]int{},
+		roundTrips: c.roundTrips - before.roundTrips,
+		conns:      c.conns - before.conns,
+		bytesUp:    c.bytesUp - before.bytesUp,
+		bytesDown:  c.bytesDown - before.bytesDown,
+	}
 	for k, v := range c.labels {
 		if d := v - before.labels[k]; d > 0 {
 			out.labels[k] = d
@@ -253,6 +282,14 @@ func (mongoFrames) parse(buf []byte, emit func(string, bool)) int {
 		case 2013: // OP_MSG
 			name, moreToCome := opMsgCommand(msg[16:])
 			emit(name, !moreToCome && !mongoDriverCommands[name])
+		case 2012: // OP_COMPRESSED
+			origOp, inner := decompressMongoOp(msg[16:])
+			if origOp == 2013 && inner != nil {
+				name, moreToCome := opMsgCommand(inner)
+				emit(name, !moreToCome && !mongoDriverCommands[name])
+			} else {
+				emit("OP_COMPRESSED", true)
+			}
 		case 2004: // OP_QUERY: only the legacy handshake uses it
 			emit("OP_QUERY", false)
 		default:
@@ -298,4 +335,49 @@ func opMsgCommand(body []byte) (string, bool) {
 		}
 	}
 	return "?", moreToCome
+}
+
+// decompressMongoOp unpacks an OP_COMPRESSED (2012) body:
+// int32 originalOpcode, int32 uncompressedSize, uint8 compressorId, compressed bytes.
+func decompressMongoOp(body []byte) (uint32, []byte) {
+	if len(body) < 9 {
+		return 0, nil
+	}
+	origOp := binary.LittleEndian.Uint32(body[0:4])
+	compID := body[8]
+	payload := body[9:]
+	switch compID {
+	case 0: // noop
+		return origOp, payload
+	case 1: // snappy
+		out, err := snappy.Decode(nil, payload)
+		if err != nil {
+			return origOp, nil
+		}
+		return origOp, out
+	case 2: // zlib
+		r, err := zlib.NewReader(bytes.NewReader(payload))
+		if err != nil {
+			return origOp, nil
+		}
+		defer r.Close()
+		out, err := io.ReadAll(r)
+		if err != nil {
+			return origOp, nil
+		}
+		return origOp, out
+	case 3: // zstd
+		dec, err := zstd.NewReader(nil)
+		if err != nil {
+			return origOp, nil
+		}
+		defer dec.Close()
+		out, err := dec.DecodeAll(payload, nil)
+		if err != nil {
+			return origOp, nil
+		}
+		return origOp, out
+	default:
+		return origOp, nil
+	}
 }

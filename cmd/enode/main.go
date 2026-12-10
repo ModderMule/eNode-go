@@ -350,6 +350,7 @@ func run(ctx context.Context, configPath string) error {
 	runtimeTCP, runtimeUDP := buildRuntimeConfigs(cfg, derived)
 	// The ed3k bridge, when on, adds ed3k nodes to the sources the runtime serves.
 	runtime := ed2k.NewServerRuntime(runtimeTCP, runtimeUDP, ed3kNode.wrapSources(engine))
+	defer runtime.DrainDisconnects(5 * time.Second)
 	ed3kNode.attach(runtime)
 
 	// Attached only when there is one: a nil *Filter stored in the interface would
@@ -359,6 +360,7 @@ func run(ctx context.Context, configPath string) error {
 		runtime.SetContentFilter(contentFilter)
 	}
 	memGuard.Register("ed2kPendingResults", func() memguard.Shedder { return runtime.PendingResultsCache() })
+	memGuard.Register("ed2kReadCache", func() memguard.Shedder { return runtime.ReadCacheShedder() })
 	// Spam detection observes offers; it needs no other filter.
 	var spamDetector *spamfilter.Detector
 	if cfg.Filter.Spam.Enabled {

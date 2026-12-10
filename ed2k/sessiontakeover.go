@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"enode/logging"
-	"enode/storage"
 )
 
 // takeoverHow says why a login may take over the live session of its hash.
@@ -59,7 +58,7 @@ func (c *tcpClient) takeoverFrom(hash []byte, port uint16, token []byte) (*tcpCl
 // duplicate.
 func (c *tcpClient) completeTakeover() bool {
 	info := c.snapshotInfo()
-	if len(info.Hash) != 16 || !c.server.Storage.IsConnected(storage.ClientInfo{Hash: info.Hash}) {
+	if len(info.Hash) != 16 || !c.server.isHashConnected(info.Hash) {
 		return true
 	}
 	if old, how := c.takeoverFrom(info.Hash, info.Port, c.server.sessionTokens.claimed(c)); old != nil {
@@ -72,8 +71,9 @@ func (c *tcpClient) completeTakeover() bool {
 		}
 		old.closeWithReason(reason)
 		old.releaseSession()
+		c.server.waitPendingDisconnect(info.Hash)
 	}
-	if c.server.Storage.IsConnected(storage.ClientInfo{Hash: info.Hash}) {
+	if c.server.isHashConnected(info.Hash) {
 		logging.Warnf("login rejected remote=%s hash=%x: already connected", c.remoteHost(), info.Hash)
 		c.sendServerMessage("Already connected from another session.")
 		c.closeWithReason("duplicate-login")

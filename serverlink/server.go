@@ -51,6 +51,7 @@ func NewServer(cfg ServerConfig, svc *Service) (*Server, error) {
 	metav1connect.RegisterServerSearchHandler(srv, svc)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, srv,
+		connecthttp.WithCompressMinBytes(1024),
 		connecthttp.WithReadMaxBytes(maxRequestBytes),
 		connecthttp.WithSendMaxBytes(maxResponseBytes),
 	)

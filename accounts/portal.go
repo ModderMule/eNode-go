@@ -53,6 +53,13 @@ type Web struct {
 }
 
 type csrfKey struct{}
+type reqAccountKey struct{}
+
+type reqAccountCache struct {
+	resolved bool
+	ok       bool
+	acct     storage.Account
+}
 
 // NewWeb returns the website for svc.
 func NewWeb(svc *Service, cfg PortalConfig) *Web {
@@ -83,14 +90,29 @@ func (w *Web) Handler() http.Handler {
 }
 
 // Account returns the logged-in account from the session cookie. Part of Portal.
+// Within one HTTP request served through Handler, the lookup is memoized so
+// handlers and Render do not authenticate the same cookie twice against the DB.
 func (w *Web) Account(r *http.Request) (storage.Account, bool) {
+	cache, _ := r.Context().Value(reqAccountKey{}).(*reqAccountCache)
+	if cache != nil && cache.resolved {
+		return cache.acct, cache.ok
+	}
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
+		if cache != nil {
+			cache.resolved, cache.ok = true, false
+		}
 		return storage.Account{}, false
 	}
 	acct, _, err := w.svc.Authenticate(r.Context(), c.Value)
 	if err != nil {
+		if cache != nil {
+			cache.resolved, cache.ok = true, false
+		}
 		return storage.Account{}, false
+	}
+	if cache != nil {
+		cache.resolved, cache.ok, cache.acct = true, true, acct
 	}
 	return acct, true
 }
@@ -185,12 +207,13 @@ func (w *Web) handleRegister(rw http.ResponseWriter, r *http.Request) {
 		w.renderRegister(rw, r, username, email, CodePasswordMismatch)
 		return
 	}
-	if _, err := w.svc.Register(r.Context(), username, email, password); err != nil {
+	acct, err := w.svc.Register(r.Context(), username, email, password)
+	if err != nil {
 		w.logIfServerError("register", err)
 		w.renderRegister(rw, r, username, email, AsError(err).MsgCode)
 		return
 	}
-	if err := w.startSession(rw, r, username, password); err != nil {
+	if err := w.startSessionForAccount(rw, r, acct); err != nil {
 		w.Redirect(rw, r, "/account/login", CodeRegistered)
 		return
 	}
@@ -316,6 +339,17 @@ func (w *Web) startSession(rw http.ResponseWriter, r *http.Request, username, pa
 	return nil
 }
 
+// startSessionForAccount issues a session cookie for an already-created account
+// without re-running Argon2id password verification.
+func (w *Web) startSessionForAccount(rw http.ResponseWriter, r *http.Request, acct storage.Account) error {
+	token, sess, err := w.svc.CreateSessionForAccount(r.Context(), acct, "web")
+	if err != nil {
+		return err
+	}
+	http.SetCookie(rw, w.cookie(sessionCookie, token, int(sess.ExpiresAt.Sub(w.svc.Now()).Seconds())))
+	return nil
+}
+
 const maxPortalBody = 64 << 10
 
 // middleware sets the security headers and makes sure the browser holds a CSRF
@@ -337,7 +371,9 @@ func (w *Web) middleware(next http.Handler) http.Handler {
 			token = randomToken()
 			http.SetCookie(rw, w.cookie(csrfCookie, token, 0))
 		}
-		next.ServeHTTP(rw, r.WithContext(context.WithValue(r.Context(), csrfKey{}, token)))
+		ctx := context.WithValue(r.Context(), csrfKey{}, token)
+		ctx = context.WithValue(ctx, reqAccountKey{}, &reqAccountCache{})
+		next.ServeHTTP(rw, r.WithContext(ctx))
 	})
 }
 

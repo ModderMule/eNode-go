@@ -150,6 +150,64 @@ type CleanupResult struct {
 // counter refresh for long.
 const DefaultCleanupBatchSize = 1000
 
+// SourceLookupKey identifies one (hash, size) pair for batched GetSources lookups.
+type SourceLookupKey struct {
+	Hash [16]byte
+	Size uint64
+}
+
+// BatchSourcesEngine is an optional interface implemented by storage engines that
+// answer multiple GetSources / GetSourcesByHash lookups in a single round-trip.
+type BatchSourcesEngine interface {
+	GetSourcesBatch(keys []SourceLookupKey) map[SourceLookupKey][]Source
+	GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Source
+}
+
+// GetSourcesBatch returns online sources for each key, using a single batched
+// round-trip when the engine implements BatchSourcesEngine.
+func GetSourcesBatch(engine Engine, keys []SourceLookupKey) map[SourceLookupKey][]Source {
+	if len(keys) == 0 {
+		return nil
+	}
+	if b, ok := engine.(BatchSourcesEngine); ok {
+		return b.GetSourcesBatch(keys)
+	}
+	out := make(map[SourceLookupKey][]Source, len(keys))
+	for _, k := range keys {
+		if srcs := engine.GetSources(k.Hash[:], k.Size); len(srcs) > 0 {
+			out[k] = srcs
+		}
+	}
+	return out
+}
+
+// GetSourcesByHashes returns online sources for each 16-byte hash, using a single
+// batched round-trip when the engine implements BatchSourcesEngine.
+func GetSourcesByHashes(engine Engine, hashes [][]byte) map[[16]byte][]Source {
+	if len(hashes) == 0 {
+		return nil
+	}
+	if b, ok := engine.(BatchSourcesEngine); ok {
+		return b.GetSourcesByHashes(hashes)
+	}
+	out := make(map[[16]byte][]Source, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 16 {
+			continue
+		}
+		var hk [16]byte
+		copy(hk[:], h)
+		if srcs := engine.GetSourcesByHash(h); len(srcs) > 0 {
+			out[hk] = srcs
+		}
+	}
+	return out
+}
+
+type preparedOfferEngine interface {
+	addPreparedFiles(files []File, clientInfo ClientInfo)
+}
+
 func NewEngine(cfg Config) (Engine, error) {
 	var engine Engine
 	var err error

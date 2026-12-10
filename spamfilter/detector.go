@@ -67,11 +67,12 @@ type Stats struct {
 // Detector scores offered files and keeps the detections. It observes only. Safe for
 // concurrent use; a Session belongs to one connection and is not.
 type Detector struct {
-	mu         sync.Mutex
-	files      map[string]*FileDetection
-	publishers map[string]*PublisherDetection
-	lastPrune  time.Time
-	now        func() time.Time
+	mu            sync.Mutex
+	files         map[string]*FileDetection
+	publishers    map[string]*PublisherDetection
+	lastPrune     time.Time
+	lastPruneNano atomic.Int64
+	now           func() time.Time
 	// exempt, when set, names the files that are never listed: the whitelist.
 	exempt func(hash []byte) bool
 	// log is the verdict log, or nil.
@@ -156,12 +157,13 @@ func (d *Detector) Observe(s *Session, pub Publisher, records []Record) {
 	reasons := s.profile.Reasons()
 	now := d.now()
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.pruneLocked(now)
-	if len(reasons) > 0 {
-		d.notePublisherLocked(s, pub, reasons, now)
+	// Run CPU-bound filename/profile scoring and whitelist checks outside d.mu so
+	// concurrent OP_OFFERFILES handlers do not serialize behind one global lock.
+	type scoredRecord struct {
+		rec Record
+		v   Verdict
 	}
+	var flagged []scoredRecord
 	for _, r := range records {
 		v := Assess(r, reasons)
 		d.assessed.Add(1)
@@ -169,7 +171,36 @@ func (d *Detector) Observe(s *Session, pub Publisher, records []Record) {
 			continue
 		}
 		d.bands[v.Band].Add(1)
-		d.noteFileLocked(r, v, pub, now)
+		flagged = append(flagged, scoredRecord{rec: r, v: v})
+	}
+	if len(reasons) == 0 && len(flagged) == 0 {
+		last := d.lastPruneNano.Load()
+		if last != 0 && now.UnixNano()-last < int64(pruneEvery) {
+			return
+		}
+		d.mu.Lock()
+		d.pruneLocked(now)
+		d.mu.Unlock()
+		return
+	}
+
+	var logEntries []LogEntry
+	d.mu.Lock()
+	d.pruneLocked(now)
+	if len(reasons) > 0 {
+		if ent, ok := d.notePublisherLocked(s, pub, reasons, now); ok {
+			logEntries = append(logEntries, ent)
+		}
+	}
+	for _, f := range flagged {
+		if ent, ok := d.noteFileLocked(f.rec, f.v, pub, now); ok {
+			logEntries = append(logEntries, ent)
+		}
+	}
+	d.mu.Unlock()
+
+	for _, ent := range logEntries {
+		d.log.write(now, ent)
 	}
 }
 
@@ -265,12 +296,12 @@ func (d *Detector) Publishers() []PublisherDetection {
 	return out
 }
 
-func (d *Detector) noteFileLocked(r Record, v Verdict, pub Publisher, now time.Time) {
+func (d *Detector) noteFileLocked(r Record, v Verdict, pub Publisher, now time.Time) (LogEntry, bool) {
 	key := hex.EncodeToString(r.Hash)
 	det := d.files[key]
 	if det == nil {
 		if len(d.files) >= maxFileDetections {
-			return
+			return LogEntry{}, false
 		}
 		det = &FileDetection{Hash: key, FirstSeen: now}
 		d.files[key] = det
@@ -281,6 +312,8 @@ func (d *Detector) noteFileLocked(r Record, v Verdict, pub Publisher, now time.T
 				key, r.Name, r.Size, v.Score, v.Band, v.Reasons)
 		}
 	}
+	var entry LogEntry
+	var logIt bool
 	// The highest score stays: a later offer from an ordinary share does not clear
 	// what a spam share said about the file.
 	if v.Score >= det.Verdict.Score {
@@ -288,17 +321,19 @@ func (d *Detector) noteFileLocked(r Record, v Verdict, pub Publisher, now time.T
 		// what was logged, so the log has the verdict the list shows.
 		if v.Score > det.Verdict.Score && v.Score > d.logged[key] {
 			d.noteLoggedLocked(key, v.Score)
-			d.log.write(now, LogEntry{
+			entry = LogEntry{
 				Type: "file", Hash: key, Name: r.Name, Size: r.Size,
 				Score: v.Score, Band: v.Band.String(), Reasons: v.Reasons,
 				FileType: r.Type, LengthSec: r.LengthSec, BitrateKbps: r.BitrateKbps, Codec: r.Codec,
 				UserHash: hex.EncodeToString(pub.UserHash), Address: pub.Address,
-			})
+			}
+			logIt = true
 		}
 		det.Name, det.Size, det.Verdict = r.Name, r.Size, v
 	}
 	det.Offers++
 	det.LastSeen = now
+	return entry, logIt
 }
 
 // noteLoggedLocked remembers the score a file was logged with. The set is bounded like
@@ -310,7 +345,7 @@ func (d *Detector) noteLoggedLocked(key string, score int) {
 	d.logged[key] = score
 }
 
-func (d *Detector) notePublisherLocked(s *Session, pub Publisher, reasons []ReasonPoints, now time.Time) {
+func (d *Detector) notePublisherLocked(s *Session, pub Publisher, reasons []ReasonPoints, now time.Time) (LogEntry, bool) {
 	userHash := hex.EncodeToString(pub.UserHash)
 	key := userHash
 	if key == "" {
@@ -319,7 +354,7 @@ func (d *Detector) notePublisherLocked(s *Session, pub Publisher, reasons []Reas
 	det := d.publishers[key]
 	if det == nil {
 		if len(d.publishers) >= maxPublisherDetections {
-			return
+			return LogEntry{}, false
 		}
 		det = &PublisherDetection{UserHash: userHash, FirstSeen: now}
 		d.publishers[key] = det
@@ -327,13 +362,14 @@ func (d *Detector) notePublisherLocked(s *Session, pub Publisher, reasons []Reas
 	det.Address, det.Files, det.Reasons, det.LastSeen = pub.Address, s.profile.Files(), reasons, now
 	if !s.flagged {
 		s.flagged = true
-		d.log.write(now, LogEntry{
-			Type: "publisher", UserHash: userHash, Address: pub.Address,
-			Files: s.profile.Files(), Reasons: reasons,
-		})
 		logging.Warnf("spam detection: publisher hash=%s remote=%s files=%d reasons=%v (observed, not banned)",
 			userHash, pub.Address, s.profile.Files(), reasons)
+		return LogEntry{
+			Type: "publisher", UserHash: userHash, Address: pub.Address,
+			Files: s.profile.Files(), Reasons: reasons,
+		}, true
 	}
+	return LogEntry{}, false
 }
 
 // pruneLocked drops the detections not seen for detectionTTL, at most once a minute.
@@ -342,6 +378,7 @@ func (d *Detector) pruneLocked(now time.Time) {
 		return
 	}
 	d.lastPrune = now
+	d.lastPruneNano.Store(now.UnixNano())
 	for key, det := range d.files {
 		if now.Sub(det.LastSeen) > detectionTTL {
 			delete(d.files, key)

@@ -650,6 +650,47 @@ func (m *MemoryEngine) GetSourcesByHash(fileHash []byte) []Source {
 	return m.capSourcesLocked(head, 0)
 }
 
+func (m *MemoryEngine) GetSourcesBatch(keys []SourceLookupKey) map[SourceLookupKey][]Source {
+	if len(keys) == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[SourceLookupKey][]Source, len(keys))
+	for _, k := range keys {
+		if _, ok := m.findLocked(k.Hash, k.Size); !ok {
+			continue
+		}
+		if srcs := m.capSourcesLocked(m.files[k.Hash], k.Size); len(srcs) > 0 {
+			out[k] = srcs
+		}
+	}
+	return out
+}
+
+func (m *MemoryEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Source {
+	if len(hashes) == 0 {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[[16]byte][]Source, len(hashes))
+	for _, h := range hashes {
+		if len(h) != 16 {
+			continue
+		}
+		key := hashArray(h)
+		head, ok := m.files[key]
+		if !ok {
+			continue
+		}
+		if srcs := m.capSourcesLocked(head, 0); len(srcs) > 0 {
+			out[key] = srcs
+		}
+	}
+	return out
+}
+
 func (m *MemoryEngine) SharedFiles(hashes [][]byte) []File {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

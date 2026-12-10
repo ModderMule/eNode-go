@@ -270,6 +270,78 @@ var (
 	_ Ed3kStore = (*MongoDBEngine)(nil)
 )
 
+// Ed3kKeywordBatchItem pairs one keyword record with its optional signature verifier.
+type Ed3kKeywordBatchItem struct {
+	Record Ed3kKeyword
+	Verify func() error
+}
+
+// Ed3kBatchStore is an optional interface implemented by stores that batch
+// multi-record KadRequest stores and multi-connection KeepEd3kSources renewals
+// into a handful of round-trips instead of one transaction per record.
+type Ed3kBatchStore interface {
+	StoreEd3kKeywordsBatch(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error)
+	StoreEd3kSourcesBatch(ctx context.Context, recs []Ed3kSource, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error)
+	KeepEd3kSourcesBatch(ctx context.Context, keptBys []string, until time.Time) error
+}
+
+// StoreEd3kKeywordsBatch stores multiple KEYWORD records sharing one target,
+// using Ed3kBatchStore when available.
+func StoreEd3kKeywordsBatch(ctx context.Context, store Ed3kStore, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if b, ok := store.(Ed3kBatchStore); ok {
+		return b.StoreEd3kKeywordsBatch(ctx, items, lim, now)
+	}
+	out := make([]Ed3kResult, len(items))
+	for i, it := range items {
+		res, err := store.StoreEd3kKeyword(ctx, it.Record, lim, now, it.Verify)
+		if err != nil {
+			return out, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+// StoreEd3kSourcesBatch stores multiple SOURCE records (e.g. primary target +
+// Also targets), using Ed3kBatchStore when available.
+func StoreEd3kSourcesBatch(ctx context.Context, store Ed3kStore, recs []Ed3kSource, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	if b, ok := store.(Ed3kBatchStore); ok {
+		return b.StoreEd3kSourcesBatch(ctx, recs, lim, now)
+	}
+	out := make([]Ed3kResult, len(recs))
+	for i, r := range recs {
+		res, err := store.StoreEd3kSource(ctx, r, lim, now)
+		if err != nil {
+			return out, err
+		}
+		out[i] = res
+	}
+	return out, nil
+}
+
+// KeepEd3kSourcesBatch extends kept sources for many live connections in chunks,
+// using Ed3kBatchStore when available.
+func KeepEd3kSourcesBatch(ctx context.Context, store Ed3kStore, keptBys []string, until time.Time) error {
+	if len(keptBys) == 0 {
+		return nil
+	}
+	if b, ok := store.(Ed3kBatchStore); ok {
+		return b.KeepEd3kSourcesBatch(ctx, keptBys, until)
+	}
+	for _, id := range keptBys {
+		if err := store.KeepEd3kSources(ctx, id, until); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Ed3kSecretPeriod is how often the paging secret is replaced (§10.3).
 const Ed3kSecretPeriod = 24 * time.Hour
 

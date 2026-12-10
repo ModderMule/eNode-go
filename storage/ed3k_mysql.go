@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,19 +81,29 @@ func (m *MySQLEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim Ed3
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		var evictable int
-		if err := tx.QueryRowContext(ctx, `SELECT
-			(SELECT COUNT(*) FROM ed3k_sources WHERE target=?),
-			(SELECT COUNT(*) FROM ed3k_sources WHERE target=? AND host=? AND node_id<>?),
-			(SELECT COUNT(*) FROM ed3k_sources WHERE target=? AND site=? AND node_id<>?),
-			(SELECT COUNT(*) FROM ed3k_sources WHERE target=? AND lifetime_end<? AND node_id<>?)`,
-			r.Target[:], r.Target[:], r.Host, r.NodeID[:], r.Target[:], r.Site, r.NodeID[:],
-			r.Target[:], nowMs, r.NodeID[:]).Scan(&v.Count, &v.HostCount, &v.SiteCount, &evictable); err != nil {
-			return err
-		}
-		v.Evictable = evictable > 0
-		if v.HostTotal, v.SiteTotal, err = ed3kAddressTotals(ctx, tx, r.Host, r.Site); err != nil {
-			return err
+		// Renewal from the same host and site always succeeds without counting.
+		if v.Held == nil || v.Held.Host != r.Host || v.Held.Site != r.Site {
+			if err := tx.QueryRowContext(ctx, `SELECT
+				(SELECT COUNT(*) FROM ed3k_sources WHERE target=?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE target=? AND host=? AND node_id<>?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE target=? AND site=? AND node_id<>?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE host=?) + (SELECT COUNT(*) FROM ed3k_keywords WHERE host=?) + (SELECT COUNT(*) FROM ed3k_notes WHERE host=?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE site=?) + (SELECT COUNT(*) FROM ed3k_keywords WHERE site=?) + (SELECT COUNT(*) FROM ed3k_notes WHERE site=?)`,
+				r.Target[:], r.Target[:], r.Host, r.NodeID[:], r.Target[:], r.Site, r.NodeID[:],
+				r.Host, r.Host, r.Host, r.Site, r.Site, r.Site).Scan(
+				&v.Count, &v.HostCount, &v.SiteCount, &v.HostTotal, &v.SiteTotal); err != nil {
+				return err
+			}
+			// Only probe evictable kept records when the target is actually full.
+			if v.Held == nil && v.Count >= lim.SourcesPerTarget {
+				var evictable int
+				if err := tx.QueryRowContext(ctx,
+					`SELECT EXISTS(SELECT 1 FROM ed3k_sources WHERE target=? AND lifetime_end<? AND node_id<>?)`,
+					r.Target[:], nowMs, r.NodeID[:]).Scan(&evictable); err != nil {
+					return err
+				}
+				v.Evictable = evictable > 0
+			}
 		}
 		d := decideSource(v, r, lim)
 		result = d.Result
@@ -125,102 +137,336 @@ func (m *MySQLEngine) StoreEd3kSource(ctx context.Context, r Ed3kSource, lim Ed3
 
 // StoreEd3kKeyword stores a KEYWORD record.
 func (m *MySQLEngine) StoreEd3kKeyword(ctx context.Context, r Ed3kKeyword, lim Ed3kLimits, now time.Time, verify func() error) (Ed3kResult, error) {
-	if err := m.ensureDB(); err != nil {
+	res, err := m.StoreEd3kKeywordsBatch(ctx, []Ed3kKeywordBatchItem{{Record: r, Verify: verify}}, lim, now)
+	if err != nil {
 		return 0, err
+	}
+	return res[0], nil
+}
+
+// StoreEd3kKeywordsBatch stores multiple KEYWORD records in one transaction per
+// target: pre-checks byte-identical records and runs Ed25519 verify() outside
+// DB locks, then locks the target once, loads held rows + limits in 2 queries,
+// decides all items in memory, and writes all replacements/inserts in bulk.
+func (m *MySQLEngine) StoreEd3kKeywordsBatch(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil, err
 	}
 	lim = lim.WithDefaults()
 	secret, err := m.ed3kSecret(ctx, now, false)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	hash := Ed3kSignedHash(r.Signed)
+	out := make([]Ed3kResult, len(items))
+	// Fast path: all items share one target, pubkey, host, and site (every KadRequest).
+	target := items[0].Record.Target
+	pubKey := items[0].Record.PubKey
+	host := items[0].Record.Host
+	site := items[0].Record.Site
+	uniform := true
+	for _, it := range items[1:] {
+		if it.Record.Target != target || it.Record.PubKey != pubKey || it.Record.Host != host || it.Record.Site != site {
+			uniform = false
+			break
+		}
+	}
+	if !uniform {
+		for i, it := range items {
+			res, err := m.storeEd3kKeywordsSingleTarget(ctx, []Ed3kKeywordBatchItem{it}, lim, now, secret)
+			if err != nil {
+				return out, err
+			}
+			out[i] = res[0]
+		}
+		return out, nil
+	}
+	return m.storeEd3kKeywordsSingleTarget(ctx, items, lim, now, secret)
+}
+
+// StoreEd3kSourcesBatch stores multiple SOURCE records (primary target + Also)
+// in one transaction by ensuring targets in bulk, locking them in sorted order,
+// aggregating existing counts in one query, and writing all upserts in bulk.
+func (m *MySQLEngine) StoreEd3kSourcesBatch(ctx context.Context, recs []Ed3kSource, lim Ed3kLimits, now time.Time) ([]Ed3kResult, error) {
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	if len(recs) == 1 {
+		r, err := m.StoreEd3kSource(ctx, recs[0], lim, now)
+		if err != nil {
+			return nil, err
+		}
+		return []Ed3kResult{r}, nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil, err
+	}
+	lim = lim.WithDefaults()
+	secret, err := m.ed3kSecret(ctx, now, false)
+	if err != nil {
+		return nil, err
+	}
+	// Check uniformity (same NodeID, Host, Site — always true for KadRequest + Also).
+	nodeID := recs[0].NodeID
+	host := recs[0].Host
+	site := recs[0].Site
+	for _, r := range recs[1:] {
+		if r.NodeID != nodeID || r.Host != host || r.Site != site {
+			out := make([]Ed3kResult, len(recs))
+			for i, rec := range recs {
+				res, serr := m.StoreEd3kSource(ctx, rec, lim, now)
+				if serr != nil {
+					return out, serr
+				}
+				out[i] = res
+			}
+			return out, nil
+		}
+	}
+
 	nowMs := now.UnixMilli()
+	nowUTC := now.UTC()
 	total := m.ed3kTotal(ctx, now)
-	if err := m.ed3kEnsureTarget(ctx, Ed3kKindKeyword, r.Target, now); err != nil {
-		return 0, err
+
+	// Deduplicate and sort target keys so FOR UPDATE locks acquire in a single
+	// deterministic order across concurrent batches.
+	uniqueTargets := make([][16]byte, 0, len(recs))
+	seenTgt := make(map[[16]byte]struct{}, len(recs))
+	for _, r := range recs {
+		if _, dup := seenTgt[r.Target]; !dup {
+			seenTgt[r.Target] = struct{}{}
+			uniqueTargets = append(uniqueTargets, r.Target)
+		}
 	}
-	var result Ed3kResult
-	err = m.ed3kTx(ctx, "ed3k store keyword", func(ctx context.Context, tx *sql.Tx) error {
-		tid, files, err := ed3kLockTarget(ctx, tx, Ed3kKindKeyword, r.Target, now)
+	slices.SortFunc(uniqueTargets, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
+
+	// Bulk-ensure target rows exist outside the transaction.
+	ensureArgs := make([]any, 0, len(uniqueTargets)*4)
+	for _, t := range uniqueTargets {
+		tb := make([]byte, 16)
+		copy(tb, t[:])
+		ensureArgs = append(ensureArgs, Ed3kKindSource, tb, nowUTC, nowUTC)
+	}
+	if err := m.execRetry("ed3k ensure source targets batch", func() error {
+		_, eerr := m.execContext(ctx,
+			`INSERT IGNORE INTO ed3k_targets (kind,target,files,full_at,created_at,updated_at) VALUES `+
+				sqlRows("(?,?,0,0,?,?)", len(uniqueTargets)),
+			ensureArgs...)
+		return eerr
+	}); err != nil {
+		return nil, err
+	}
+
+	tgtArgs := make([]any, len(uniqueTargets))
+	for i, t := range uniqueTargets {
+		tb := make([]byte, 16)
+		copy(tb, t[:])
+		tgtArgs[i] = tb
+	}
+	ph := sqlPlaceholders(len(uniqueTargets))
+	out := make([]Ed3kResult, len(recs))
+
+	err = m.ed3kTx(ctx, "ed3k store sources batch", func(ctx context.Context, tx *sql.Tx) error {
+		// Lock all targets in sorted target order.
+		lockArgs := append([]any{Ed3kKindSource}, tgtArgs...)
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id, target FROM ed3k_targets WHERE kind=? AND target IN (`+ph+`) ORDER BY id FOR UPDATE`,
+			lockArgs...)
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT pubkey, site, host, stored_at, expires, signed_hash
-			FROM ed3k_keywords WHERE target=? AND root=?`, r.Target[:], r.Root[:])
-		if err != nil {
-			return err
-		}
-		v := ed3kKeywordView{Files: files, Total: total}
+		targetIDs := make(map[[16]byte]uint64, len(uniqueTargets))
 		for rows.Next() {
-			var h ed3kHeldKeyword
-			var pub, sh []byte
-			var stored, exp int64
-			if err := rows.Scan(&pub, &h.Site, &h.Host, &stored, &exp, &sh); err != nil {
+			var id uint64
+			var tb []byte
+			if err := rows.Scan(&id, &tb); err != nil {
 				rows.Close()
 				return err
 			}
-			copy(h.PubKey[:], pub)
-			copy(h.SignedHash[:], sh)
-			h.StoredAt, h.Expires = time.UnixMilli(stored), time.UnixMilli(exp)
-			v.Held = append(v.Held, h)
+			var k [16]byte
+			copy(k[:], tb)
+			targetIDs[k] = id
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		for _, h := range v.Held {
-			if h.PubKey == r.PubKey && h.SignedHash == hash {
-				result = Ed3kOlder
-				return nil
+		// Ensure any target deleted by a concurrent sweeper between ensure and lock.
+		for _, t := range uniqueTargets {
+			if _, ok := targetIDs[t]; !ok {
+				tid, _, lerr := ed3kLockTarget(ctx, tx, Ed3kKindSource, t, now)
+				if lerr != nil {
+					return lerr
+				}
+				targetIDs[t] = tid
 			}
 		}
-		if verify != nil {
-			if err := verify(); err != nil {
-				result = Ed3kRejected
-				return nil
+
+		// Read existing held rows for this nodeID across all targets in 1 RTT.
+		heldByTgt := make(map[[16]byte]*Ed3kSource, len(uniqueTargets))
+		heldArgs := append([]any{nodeID[:]}, tgtArgs...)
+		hRows, err := tx.QueryContext(ctx,
+			`SELECT target, host, site FROM ed3k_sources WHERE node_id=? AND target IN (`+ph+`)`,
+			heldArgs...)
+		if err != nil {
+			return err
+		}
+		for hRows.Next() {
+			var tb []byte
+			var h Ed3kSource
+			if err := hRows.Scan(&tb, &h.Host, &h.Site); err != nil {
+				hRows.Close()
+				return err
+			}
+			var k [16]byte
+			copy(k[:], tb)
+			heldByTgt[k] = &h
+		}
+		hRows.Close()
+		if err := hRows.Err(); err != nil {
+			return err
+		}
+
+		// Check if any record actually needs per-target/address counts (non-renewal or changed host/site).
+		needCounts := false
+		for _, r := range recs {
+			if h := heldByTgt[r.Target]; h == nil || h.Host != r.Host || h.Site != r.Site {
+				needCounts = true
+				break
 			}
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT
-			(SELECT COUNT(*) FROM ed3k_keywords WHERE target=? AND pubkey=?),
-			(SELECT COUNT(DISTINCT root) FROM ed3k_keywords WHERE target=? AND site=?)`,
-			r.Target[:], r.PubKey[:], r.Target[:], r.Site).Scan(&v.KeyFiles, &v.SiteFiles); err != nil {
-			return err
+		type tgtStat struct {
+			count, hostCount, siteCount int
+			evictable                   bool
 		}
-		if v.HostTotal, v.SiteTotal, err = ed3kAddressTotals(ctx, tx, r.Host, r.Site); err != nil {
-			return err
-		}
-		d := decideKeyword(v, r, lim)
-		result = d.Result
-		if d.Full {
-			if _, err := tx.ExecContext(ctx, `UPDATE ed3k_targets SET full_at=?, updated_at=? WHERE id=?`, nowMs, now.UTC(), tid); err != nil {
+		stats := make(map[[16]byte]*tgtStat, len(uniqueTargets))
+		var hostTotal, siteTotal int
+		if needCounts {
+			if hostTotal, siteTotal, err = ed3kAddressTotals(ctx, tx, host, site); err != nil {
+				return err
+			}
+			cArgs := append([]any{nodeID[:], host, nodeID[:], site, nodeID[:], nowMs}, tgtArgs...)
+			cRows, err := tx.QueryContext(ctx,
+				`SELECT target, COUNT(*),
+				  SUM(CASE WHEN node_id<>? AND host=? THEN 1 ELSE 0 END),
+				  SUM(CASE WHEN node_id<>? AND site=? THEN 1 ELSE 0 END),
+				  MAX(CASE WHEN node_id<>? AND lifetime_end<? THEN 1 ELSE 0 END)
+				 FROM ed3k_sources WHERE target IN (`+ph+`) GROUP BY target`,
+				cArgs...)
+			if err != nil {
+				return err
+			}
+			for cRows.Next() {
+				var tb []byte
+				var st tgtStat
+				var ev int
+				if err := cRows.Scan(&tb, &st.count, &st.hostCount, &st.siteCount, &ev); err != nil {
+					cRows.Close()
+					return err
+				}
+				st.evictable = ev > 0
+				var k [16]byte
+				copy(k[:], tb)
+				stats[k] = &st
+			}
+			cRows.Close()
+			if err := cRows.Err(); err != nil {
 				return err
 			}
 		}
-		if d.Result != Ed3kStored {
-			return nil
+
+		// Decide all records in order, tracking in-memory mutations across the batch.
+		var fullIDs []any
+		var evictTargets [][16]byte
+		upserts := make(map[[16]byte]Ed3kSource, len(recs))
+		upsertOrder := make([][16]byte, 0, len(recs))
+		for i, r := range recs {
+			st := stats[r.Target]
+			if st == nil {
+				st = &tgtStat{}
+				stats[r.Target] = st
+			}
+			v := ed3kSourceView{
+				Held:      heldByTgt[r.Target],
+				Count:     st.count,
+				HostCount: st.hostCount,
+				SiteCount: st.siteCount,
+				HostTotal: hostTotal,
+				SiteTotal: siteTotal,
+				Total:     total,
+				Evictable: st.evictable,
+			}
+			d := decideSource(v, r, lim)
+			out[i] = d.Result
+			if d.Full {
+				fullIDs = append(fullIDs, targetIDs[r.Target])
+			}
+			if d.Result != Ed3kStored {
+				continue
+			}
+			if d.Evict {
+				evictTargets = append(evictTargets, r.Target)
+				st.evictable = false
+			} else if v.Held == nil {
+				st.count++
+				total++
+				hostTotal++
+				siteTotal++
+			} else {
+				if v.Held.Host != r.Host {
+					hostTotal++
+				}
+				if v.Held.Site != r.Site {
+					siteTotal++
+				}
+			}
+			cp := r
+			heldByTgt[r.Target] = &cp
+			if _, exists := upserts[r.Target]; !exists {
+				upsertOrder = append(upsertOrder, r.Target)
+			}
+			upserts[r.Target] = r
 		}
-		if d.Replace != nil {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM ed3k_keywords WHERE target=? AND root=? AND pubkey=?`,
-				r.Target[:], r.Root[:], d.Replace[:]); err != nil {
+
+		if len(fullIDs) > 0 {
+			fArgs := append([]any{nowMs, nowUTC}, fullIDs...)
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE ed3k_targets SET full_at=?, updated_at=? WHERE id IN (`+sqlPlaceholders(len(fullIDs))+`)`,
+				fArgs...); err != nil {
 				return err
 			}
 		}
-		page := Ed3kPageKey(secret, r.Root[:], r.PubKey[:])
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ed3k_keywords
-			(target,root,root_target,pubkey,publisher_id,signed,signed_hash,words,ext,size,sources,duration,bitrate,codec,
-			 ed2k,host,site,via_signer,stored_at,expires,page_key,created_at,updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			r.Target[:], r.Root[:], r.Root[:16], r.PubKey[:], r.PublisherID[:], r.Signed, hash[:], ed3kWordList(r.Words),
-			r.Ext, r.Size, r.Sources, r.Duration, r.Bitrate, r.Codec, nullBytes(r.ED2K), r.Host, r.Site, r.ViaSigner, nowMs, r.Expires.UnixMilli(),
-			page[:], now.UTC(), now.UTC()); err != nil {
+		for _, et := range evictTargets {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM ed3k_sources WHERE target=? AND lifetime_end<? AND node_id<>? ORDER BY lifetime_end LIMIT 1`,
+				et[:], nowMs, nodeID[:]); err != nil {
+				return err
+			}
+		}
+		if len(upsertOrder) > 0 {
+			page := Ed3kPageKey(secret, nodeID[:])
+			uArgs := make([]any, 0, len(upsertOrder)*13)
+			for _, t := range upsertOrder {
+				r := upserts[t]
+				uArgs = append(uArgs,
+					r.Target[:], r.NodeID[:], r.Peer, r.Host, r.Site, ed3kEP4(r), r.ED2K,
+					r.LifetimeEnd.UnixMilli(), r.LifetimeEnd.UnixMilli(), nullString(r.KeptBy),
+					page[:], nowUTC, nowUTC)
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO ed3k_sources
+				(target,node_id,peer,host,site,ep4,ed2k_cap,lifetime_end,expires,kept_by,page_key,created_at,updated_at)
+				VALUES `+sqlRows("(?,?,?,?,?,?,?,?,?,?,?,?,?)", len(upsertOrder))+`
+				ON DUPLICATE KEY UPDATE peer=VALUES(peer), host=VALUES(host), site=VALUES(site), ep4=VALUES(ep4),
+				ed2k_cap=VALUES(ed2k_cap), lifetime_end=VALUES(lifetime_end), expires=VALUES(expires),
+				kept_by=VALUES(kept_by), page_key=VALUES(page_key), updated_at=VALUES(updated_at)`,
+				uArgs...)
 			return err
 		}
-		if len(v.Held) == 0 {
-			_, err = tx.ExecContext(ctx, `UPDATE ed3k_targets SET files=files+1, updated_at=? WHERE id=?`, now.UTC(), tid)
-		}
-		return err
+		return nil
 	})
-	return result, err
+	return out, err
 }
 
 // StoreEd3kNote stores a NOTE record.
@@ -235,6 +481,21 @@ func (m *MySQLEngine) StoreEd3kNote(ctx context.Context, r Ed3kNote, lim Ed3kLim
 	}
 	hash := Ed3kSignedHash(r.Signed)
 	nowMs := now.UnixMilli()
+	// Pre-check byte-identical note and run Ed25519 verify() outside DB locks.
+	if verify != nil {
+		var existingSH []byte
+		qerr := m.queryRowContext(ctx, `SELECT signed_hash FROM ed3k_notes WHERE target=? AND pubkey=?`,
+			r.Target[:], r.PubKey[:]).Scan(&existingSH)
+		if qerr == nil && bytes.Equal(existingSH, hash[:]) {
+			return Ed3kOlder, nil
+		}
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return 0, qerr
+		}
+		if err := verify(); err != nil {
+			return Ed3kRejected, nil
+		}
+	}
 	total := m.ed3kTotal(ctx, now)
 	if err := m.ed3kEnsureTarget(ctx, Ed3kKindNote, r.Target, now); err != nil {
 		return 0, err
@@ -254,28 +515,26 @@ func (m *MySQLEngine) StoreEd3kNote(ctx context.Context, r Ed3kNote, lim Ed3kLim
 		case err == nil:
 			held.Expires = time.UnixMilli(exp)
 			v.Held = &held
-			if string(sh) == string(hash[:]) {
+			if bytes.Equal(sh, hash[:]) {
 				result = Ed3kOlder
 				return nil
 			}
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		if verify != nil {
-			if err := verify(); err != nil {
-				result = Ed3kRejected
-				return nil
+		// Renewal from the same host/site (or older expires) needs no counts.
+		if v.Held == nil || (r.Expires.After(v.Held.Expires) && (v.Held.Host != r.Host || v.Held.Site != r.Site)) {
+			if err := tx.QueryRowContext(ctx, `SELECT
+				(SELECT COUNT(*) FROM ed3k_notes WHERE target=?),
+				(SELECT COUNT(*) FROM ed3k_notes WHERE target=? AND host=? AND pubkey<>?),
+				(SELECT COUNT(*) FROM ed3k_notes WHERE target=? AND site=? AND pubkey<>?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE host=?) + (SELECT COUNT(*) FROM ed3k_keywords WHERE host=?) + (SELECT COUNT(*) FROM ed3k_notes WHERE host=?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE site=?) + (SELECT COUNT(*) FROM ed3k_keywords WHERE site=?) + (SELECT COUNT(*) FROM ed3k_notes WHERE site=?)`,
+				r.Target[:], r.Target[:], r.Host, r.PubKey[:], r.Target[:], r.Site, r.PubKey[:],
+				r.Host, r.Host, r.Host, r.Site, r.Site, r.Site).Scan(
+				&v.Count, &v.HostCount, &v.SiteCount, &v.HostTotal, &v.SiteTotal); err != nil {
+				return err
 			}
-		}
-		if err := tx.QueryRowContext(ctx, `SELECT
-			(SELECT COUNT(*) FROM ed3k_notes WHERE target=?),
-			(SELECT COUNT(*) FROM ed3k_notes WHERE target=? AND host=? AND pubkey<>?),
-			(SELECT COUNT(*) FROM ed3k_notes WHERE target=? AND site=? AND pubkey<>?)`,
-			r.Target[:], r.Target[:], r.Host, r.PubKey[:], r.Target[:], r.Site, r.PubKey[:]).Scan(&v.Count, &v.HostCount, &v.SiteCount); err != nil {
-			return err
-		}
-		if v.HostTotal, v.SiteTotal, err = ed3kAddressTotals(ctx, tx, r.Host, r.Site); err != nil {
-			return err
 		}
 		d := decideNote(v, r, lim)
 		result = d.Result
@@ -446,6 +705,35 @@ func (m *MySQLEngine) KeepEd3kSources(ctx context.Context, keptBy string, until 
 		_, err := m.execContext(ctx, `UPDATE ed3k_sources SET expires=GREATEST(expires, ?) WHERE kept_by=?`, until.UnixMilli(), keptBy)
 		return err
 	})
+}
+
+// KeepEd3kSourcesBatch extends kept sources for many live connections in 500-key
+// chunks (`WHERE kept_by IN (...)`) instead of one round-trip per session.
+func (m *MySQLEngine) KeepEd3kSourcesBatch(ctx context.Context, keptBys []string, until time.Time) error {
+	if len(keptBys) == 0 {
+		return nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return err
+	}
+	const chunkSize = 500
+	untilMs := until.UnixMilli()
+	for start := 0; start < len(keptBys); start += chunkSize {
+		chunk := keptBys[start:min(start+chunkSize, len(keptBys))]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, untilMs)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		q := `UPDATE ed3k_sources SET expires=GREATEST(expires, ?) WHERE kept_by IN (` + sqlPlaceholders(len(chunk)) + `)`
+		if err := m.execRetry("ed3k keep sources batch", func() error {
+			_, err := m.execContext(ctx, q, args...)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ReleaseEd3kSources ends the keeping of a closed connection.
@@ -702,10 +990,29 @@ func (m *MySQLEngine) ed3kRekey(ctx context.Context, table, cols string, key fun
 		if len(batch) == 0 {
 			return nil
 		}
+		// Batch all 1000 page_key updates into one CASE statement (1000x fewer RTTs).
+		var sb strings.Builder
+		sb.WriteString("UPDATE ")
+		sb.WriteString(table)
+		sb.WriteString(" SET page_key = CASE id")
+		args := make([]any, 0, len(batch)*3)
 		for _, u := range batch {
-			if _, err := m.execContext(ctx, `UPDATE `+table+` SET page_key=? WHERE id=?`, u.key[:], u.id); err != nil {
-				return err
-			}
+			sb.WriteString(" WHEN ? THEN ?")
+			k := make([]byte, 32)
+			copy(k, u.key[:])
+			args = append(args, u.id, k)
+		}
+		sb.WriteString(" END WHERE id IN (")
+		sb.WriteString(sqlPlaceholders(len(batch)))
+		sb.WriteByte(')')
+		for _, u := range batch {
+			args = append(args, u.id)
+		}
+		if err := m.execRetry("ed3k rekey batch", func() error {
+			_, eerr := m.execContext(ctx, sb.String(), args...)
+			return eerr
+		}); err != nil {
+			return err
 		}
 		if len(batch) < 1000 {
 			return nil
@@ -744,19 +1051,79 @@ func (m *MySQLEngine) ed3kExpireKeywords(ctx context.Context, nowMs int64) (int,
 	if _, err := m.execContext(ctx, `DELETE FROM ed3k_keywords WHERE id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, ids...); err != nil {
 		return 0, err
 	}
+	targetList := make([][]byte, 0, len(targets))
 	for t := range targets {
-		tb := []byte(t)
-		err := m.ed3kTx(ctx, "ed3k expire keyword target", func(ctx context.Context, tx *sql.Tx) error {
-			var tid uint64
-			if err := tx.QueryRowContext(ctx, `SELECT id FROM ed3k_targets WHERE kind=? AND target=? FOR UPDATE`,
-				Ed3kKindKeyword, tb).Scan(&tid); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil
-				}
+		targetList = append(targetList, []byte(t))
+	}
+	slices.SortFunc(targetList, bytes.Compare)
+	const targetChunk = 200
+	for start := 0; start < len(targetList); start += targetChunk {
+		chunk := targetList[start:min(start+targetChunk, len(targetList))]
+		tArgs := make([]any, len(chunk))
+		for i, tb := range chunk {
+			tArgs[i] = tb
+		}
+		ph := sqlPlaceholders(len(chunk))
+		err := m.ed3kTx(ctx, "ed3k expire keyword targets", func(ctx context.Context, tx *sql.Tx) error {
+			lockArgs := append([]any{Ed3kKindKeyword}, tArgs...)
+			lRows, err := tx.QueryContext(ctx,
+				`SELECT id, target FROM ed3k_targets WHERE kind=? AND target IN (`+ph+`) ORDER BY id FOR UPDATE`,
+				lockArgs...)
+			if err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `UPDATE ed3k_targets SET files=(SELECT COUNT(DISTINCT root) FROM ed3k_keywords WHERE target=?) WHERE id=?`,
-				tb, tid)
+			type tidTarget struct {
+				id     uint64
+				target string
+			}
+			var locked []tidTarget
+			for lRows.Next() {
+				var id uint64
+				var tb []byte
+				if err := lRows.Scan(&id, &tb); err != nil {
+					lRows.Close()
+					return err
+				}
+				locked = append(locked, tidTarget{id: id, target: string(tb)})
+			}
+			lRows.Close()
+			if err := lRows.Err(); err != nil || len(locked) == 0 {
+				return err
+			}
+			cRows, err := tx.QueryContext(ctx,
+				`SELECT target, COUNT(DISTINCT root) FROM ed3k_keywords WHERE target IN (`+ph+`) GROUP BY target`,
+				tArgs...)
+			if err != nil {
+				return err
+			}
+			counts := make(map[string]int, len(locked))
+			for cRows.Next() {
+				var tb []byte
+				var cnt int
+				if err := cRows.Scan(&tb, &cnt); err != nil {
+					cRows.Close()
+					return err
+				}
+				counts[string(tb)] = cnt
+			}
+			cRows.Close()
+			if err := cRows.Err(); err != nil {
+				return err
+			}
+			var sb strings.Builder
+			sb.WriteString("UPDATE ed3k_targets SET files = CASE id")
+			uArgs := make([]any, 0, len(locked)*3)
+			for _, lt := range locked {
+				sb.WriteString(" WHEN ? THEN ?")
+				uArgs = append(uArgs, lt.id, counts[lt.target])
+			}
+			sb.WriteString(" ELSE 0 END WHERE id IN (")
+			sb.WriteString(sqlPlaceholders(len(locked)))
+			sb.WriteByte(')')
+			for _, lt := range locked {
+				uArgs = append(uArgs, lt.id)
+			}
+			_, err = tx.ExecContext(ctx, sb.String(), uArgs...)
 			return err
 		})
 		if err != nil {
@@ -989,4 +1356,367 @@ func (m *MySQLEngine) ed3kAddColumns(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (m *MySQLEngine) storeEd3kKeywordsSingleTarget(ctx context.Context, items []Ed3kKeywordBatchItem, lim Ed3kLimits, now time.Time, secret []byte) ([]Ed3kResult, error) {
+	out := make([]Ed3kResult, len(items))
+	decided := make([]bool, len(items))
+	hashes := make([][32]byte, len(items))
+	target := items[0].Record.Target
+	pubKey := items[0].Record.PubKey
+	host := items[0].Record.Host
+	site := items[0].Record.Site
+
+	needVerify := false
+	uniqueRoots := make([][32]byte, 0, len(items))
+	seenRoot := make(map[[32]byte]struct{}, len(items))
+	for i, it := range items {
+		hashes[i] = Ed3kSignedHash(it.Record.Signed)
+		if it.Verify != nil {
+			needVerify = true
+		}
+		if _, dup := seenRoot[it.Record.Root]; !dup {
+			seenRoot[it.Record.Root] = struct{}{}
+			uniqueRoots = append(uniqueRoots, it.Record.Root)
+		}
+	}
+
+	// Pre-check byte-identical records and run Ed25519 verify() outside DB locks.
+	if needVerify {
+		preArgs := make([]any, 0, len(uniqueRoots)+2)
+		preArgs = append(preArgs, target[:], pubKey[:])
+		for _, rt := range uniqueRoots {
+			b := make([]byte, 32)
+			copy(b, rt[:])
+			preArgs = append(preArgs, b)
+		}
+		existingHash := make(map[[32]byte][32]byte, len(uniqueRoots))
+		pRows, err := m.queryContext(ctx,
+			`SELECT root, signed_hash FROM ed3k_keywords WHERE target=? AND pubkey=? AND root IN (`+sqlPlaceholders(len(uniqueRoots))+`)`,
+			preArgs...)
+		if err != nil {
+			return nil, err
+		}
+		for pRows.Next() {
+			var rb, sh []byte
+			if err := pRows.Scan(&rb, &sh); err != nil {
+				pRows.Close()
+				return nil, err
+			}
+			var rKey, sKey [32]byte
+			copy(rKey[:], rb)
+			copy(sKey[:], sh)
+			existingHash[rKey] = sKey
+		}
+		if err := pRows.Err(); err != nil {
+			pRows.Close()
+			return nil, err
+		}
+		pRows.Close()
+
+		remaining := 0
+		for i, it := range items {
+			if sh, ok := existingHash[it.Record.Root]; ok && sh == hashes[i] {
+				out[i] = Ed3kOlder
+				decided[i] = true
+				continue
+			}
+			if it.Verify != nil {
+				if err := it.Verify(); err != nil {
+					out[i] = Ed3kRejected
+					decided[i] = true
+					continue
+				}
+			}
+			remaining++
+		}
+		if remaining == 0 {
+			return out, nil
+		}
+	}
+
+	// Collect roots still needed after pre-verification.
+	activeRoots := make([][32]byte, 0, len(uniqueRoots))
+	clear(seenRoot)
+	for i, it := range items {
+		if decided[i] {
+			continue
+		}
+		if _, dup := seenRoot[it.Record.Root]; !dup {
+			seenRoot[it.Record.Root] = struct{}{}
+			activeRoots = append(activeRoots, it.Record.Root)
+		}
+	}
+	if len(activeRoots) == 0 {
+		return out, nil
+	}
+
+	nowMs := now.UnixMilli()
+	nowUTC := now.UTC()
+	total := m.ed3kTotal(ctx, now)
+	if err := m.ed3kEnsureTarget(ctx, Ed3kKindKeyword, target, now); err != nil {
+		return nil, err
+	}
+
+	rootArgs := make([]any, 0, len(activeRoots)+1)
+	rootArgs = append(rootArgs, target[:])
+	for _, rt := range activeRoots {
+		b := make([]byte, 32)
+		copy(b, rt[:])
+		rootArgs = append(rootArgs, b)
+	}
+
+	err := m.ed3kTx(ctx, "ed3k store keywords batch", func(ctx context.Context, tx *sql.Tx) error {
+		tid, files, err := ed3kLockTarget(ctx, tx, Ed3kKindKeyword, target, now)
+		if err != nil {
+			return err
+		}
+		hRows, err := tx.QueryContext(ctx,
+			`SELECT root, pubkey, site, host, stored_at, expires, signed_hash
+			 FROM ed3k_keywords WHERE target=? AND root IN (`+sqlPlaceholders(len(activeRoots))+`)`,
+			rootArgs...)
+		if err != nil {
+			return err
+		}
+		heldByRoot := make(map[[32]byte][]ed3kHeldKeyword, len(activeRoots))
+		type rootPub struct {
+			root [32]byte
+			pub  [32]byte
+		}
+		dbHeld := make(map[rootPub]struct{}, len(activeRoots))
+		for hRows.Next() {
+			var h ed3kHeldKeyword
+			var rb, pub, sh []byte
+			var stored, exp int64
+			if err := hRows.Scan(&rb, &pub, &h.Site, &h.Host, &stored, &exp, &sh); err != nil {
+				hRows.Close()
+				return err
+			}
+			var rk [32]byte
+			copy(rk[:], rb)
+			copy(h.PubKey[:], pub)
+			copy(h.SignedHash[:], sh)
+			h.StoredAt, h.Expires = time.UnixMilli(stored), time.UnixMilli(exp)
+			heldByRoot[rk] = append(heldByRoot[rk], h)
+			dbHeld[rootPub{rk, h.PubKey}] = struct{}{}
+		}
+		hRows.Close()
+		if err := hRows.Err(); err != nil {
+			return err
+		}
+
+		// Determine if any undecided item requires target/address counts (non-renewal).
+		needCounts := false
+		for i, it := range items {
+			if decided[i] {
+				continue
+			}
+			r := it.Record
+			var own *ed3kHeldKeyword
+			for j := range heldByRoot[r.Root] {
+				h := &heldByRoot[r.Root][j]
+				if h.PubKey == r.PubKey {
+					own = h
+					break
+				}
+			}
+			if own == nil || (r.Expires.After(own.Expires) && (own.Host != r.Host || own.Site != r.Site)) {
+				needCounts = true
+				break
+			}
+		}
+
+		var keyFiles, siteFiles, hostTotal, siteTotal int
+		if needCounts {
+			if err := tx.QueryRowContext(ctx, `SELECT
+				(SELECT COUNT(*) FROM ed3k_keywords WHERE target=? AND pubkey=?),
+				(SELECT COUNT(DISTINCT root) FROM ed3k_keywords WHERE target=? AND site=?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE host=?) + (SELECT COUNT(*) FROM ed3k_keywords WHERE host=?) + (SELECT COUNT(*) FROM ed3k_notes WHERE host=?),
+				(SELECT COUNT(*) FROM ed3k_sources WHERE site=?) + (SELECT COUNT(*) FROM ed3k_keywords WHERE site=?) + (SELECT COUNT(*) FROM ed3k_notes WHERE site=?)`,
+				target[:], pubKey[:], target[:], site,
+				host, host, host, site, site, site).Scan(
+				&keyFiles, &siteFiles, &hostTotal, &siteTotal); err != nil {
+				return err
+			}
+		}
+
+		curFiles := files
+		curTotal := total
+		addedFiles := 0
+		markedFull := false
+		toDeleteDB := make(map[rootPub]struct{})
+		type pendingIns struct {
+			rec  Ed3kKeyword
+			hash [32]byte
+		}
+		insertsByKey := make(map[rootPub]pendingIns, len(items))
+		insertOrder := make([]rootPub, 0, len(items))
+
+		for i, it := range items {
+			if decided[i] {
+				continue
+			}
+			r := it.Record
+			hash := hashes[i]
+			held := heldByRoot[r.Root]
+			byteSame := false
+			for _, h := range held {
+				if h.PubKey == r.PubKey && h.SignedHash == hash {
+					byteSame = true
+					break
+				}
+			}
+			if byteSame {
+				out[i] = Ed3kOlder
+				continue
+			}
+			v := ed3kKeywordView{
+				Files:     curFiles,
+				KeyFiles:  keyFiles,
+				SiteFiles: siteFiles,
+				HostTotal: hostTotal,
+				SiteTotal: siteTotal,
+				Total:     curTotal,
+				Held:      held,
+			}
+			d := decideKeyword(v, r, lim)
+			out[i] = d.Result
+			if d.Full {
+				markedFull = true
+			}
+			if d.Result != Ed3kStored {
+				continue
+			}
+
+			siteHadBefore := false
+			for _, h := range held {
+				if h.Site == r.Site {
+					siteHadBefore = true
+					break
+				}
+			}
+			if d.Replace != nil {
+				repKey := rootPub{r.Root, *d.Replace}
+				if _, inDB := dbHeld[repKey]; inDB {
+					toDeleteDB[repKey] = struct{}{}
+				}
+				delete(insertsByKey, repKey)
+				var rep ed3kHeldKeyword
+				kept := held[:0]
+				for _, h := range held {
+					if h.PubKey == *d.Replace {
+						rep = h
+						continue
+					}
+					kept = append(kept, h)
+				}
+				held = kept
+				if rep.PubKey != r.PubKey {
+					keyFiles++
+				}
+				if rep.Host != r.Host {
+					hostTotal++
+				}
+				if rep.Site != r.Site {
+					siteTotal++
+				}
+			} else {
+				if len(held) == 0 {
+					curFiles++
+					addedFiles++
+				}
+				keyFiles++
+				hostTotal++
+				siteTotal++
+				curTotal++
+			}
+			if !siteHadBefore {
+				siteFiles++
+			}
+			held = append(held, ed3kHeldKeyword{
+				PubKey:     r.PubKey,
+				SignedHash: hash,
+				Site:       r.Site,
+				Host:       r.Host,
+				StoredAt:   now,
+				Expires:    r.Expires,
+			})
+			heldByRoot[r.Root] = held
+
+			insKey := rootPub{r.Root, r.PubKey}
+			if _, exists := insertsByKey[insKey]; !exists {
+				insertOrder = append(insertOrder, insKey)
+			}
+			insertsByKey[insKey] = pendingIns{rec: r, hash: hash}
+		}
+
+		// Delete any replaced pre-existing DB rows in one statement.
+		if len(toDeleteDB) > 0 {
+			var delWhere strings.Builder
+			delArgs := make([]any, 0, 1+len(toDeleteDB)*2)
+			delArgs = append(delArgs, target[:])
+			first := true
+			for k := range toDeleteDB {
+				if !first {
+					delWhere.WriteString(" OR ")
+				}
+				first = false
+				delWhere.WriteString("(root=? AND pubkey=?)")
+				rb := make([]byte, 32)
+				copy(rb, k.root[:])
+				pb := make([]byte, 32)
+				copy(pb, k.pub[:])
+				delArgs = append(delArgs, rb, pb)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM ed3k_keywords WHERE target=? AND (`+delWhere.String()+`)`,
+				delArgs...); err != nil {
+				return err
+			}
+		}
+
+		// Bulk-insert all stored keywords in one multi-row INSERT.
+		var finalIns []pendingIns
+		for _, k := range insertOrder {
+			if p, ok := insertsByKey[k]; ok {
+				finalIns = append(finalIns, p)
+				delete(insertsByKey, k)
+			}
+		}
+		if len(finalIns) > 0 {
+			insArgs := make([]any, 0, len(finalIns)*23)
+			for _, p := range finalIns {
+				r := p.rec
+				page := Ed3kPageKey(secret, r.Root[:], r.PubKey[:])
+				insArgs = append(insArgs,
+					r.Target[:], r.Root[:], r.Root[:16], r.PubKey[:], r.PublisherID[:],
+					r.Signed, p.hash[:], ed3kWordList(r.Words),
+					r.Ext, r.Size, r.Sources, r.Duration, r.Bitrate, r.Codec,
+					nullBytes(r.ED2K), r.Host, r.Site, r.ViaSigner,
+					nowMs, r.Expires.UnixMilli(), page[:], nowUTC, nowUTC)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO ed3k_keywords
+				(target,root,root_target,pubkey,publisher_id,signed,signed_hash,words,ext,size,sources,duration,bitrate,codec,
+				 ed2k,host,site,via_signer,stored_at,expires,page_key,created_at,updated_at)
+				VALUES `+sqlRows("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", len(finalIns)),
+				insArgs...); err != nil {
+				return err
+			}
+		}
+
+		// Single target row update for files + full_at.
+		switch {
+		case addedFiles > 0 && markedFull:
+			_, err = tx.ExecContext(ctx, `UPDATE ed3k_targets SET files=files+?, full_at=?, updated_at=? WHERE id=?`,
+				addedFiles, nowMs, nowUTC, tid)
+		case addedFiles > 0:
+			_, err = tx.ExecContext(ctx, `UPDATE ed3k_targets SET files=files+?, updated_at=? WHERE id=?`,
+				addedFiles, nowUTC, tid)
+		case markedFull:
+			_, err = tx.ExecContext(ctx, `UPDATE ed3k_targets SET full_at=?, updated_at=? WHERE id=?`,
+				nowMs, nowUTC, tid)
+		}
+		return err
+	})
+	return out, err
 }

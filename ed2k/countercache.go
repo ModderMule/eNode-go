@@ -37,7 +37,8 @@ const defaultCounterCacheTTL = time.Minute
 // 0.2 q/s. Refreshing on read is never worse than not caching, and still caps
 // cost at 2/TTL under any load.
 type counterCache struct {
-	engine storage.Engine
+	engine               storage.Engine
+	staleWhileRevalidate bool
 
 	mu      sync.Mutex
 	ttl     time.Duration
@@ -58,7 +59,11 @@ func newCounterCache(engine storage.Engine, ttl time.Duration) *counterCache {
 	if ttl <= 0 {
 		ttl = defaultCounterCacheTTL
 	}
-	return &counterCache{engine: engine, ttl: ttl}
+	return &counterCache{
+		engine:               engine,
+		staleWhileRevalidate: isRemoteStorage(engine),
+		ttl:                  ttl,
+	}
 }
 
 // setTTL changes how long a reading is served; zero or less uses defaultCounterCacheTTL.
@@ -73,11 +78,25 @@ func (c *counterCache) setTTL(ttl time.Duration) {
 }
 
 // Counts returns the cached client and file totals, refreshing them if stale.
+// When staleWhileRevalidate is enabled (remote DB engines), callers once warm
+// receive the cached reading immediately while a single background refresh runs
+// ClientsCountChecked and FilesCountEstimateChecked concurrently.
 func (c *counterCache) Counts() (clients, files int) {
 	for {
 		c.mu.Lock()
-		if !c.fetched.IsZero() && time.Since(c.fetched) < c.ttl {
+		warm := !c.fetched.IsZero()
+		if warm && time.Since(c.fetched) < c.ttl {
 			clients, files = c.clients, c.files
+			c.mu.Unlock()
+			return clients, files
+		}
+		if warm && c.staleWhileRevalidate {
+			clients, files = c.clients, c.files
+			if !c.refreshing {
+				c.refreshing = true
+				c.done = make(chan struct{})
+				go c.runRefresh()
+			}
 			c.mu.Unlock()
 			return clients, files
 		}
@@ -94,30 +113,48 @@ func (c *counterCache) Counts() (clients, files int) {
 		c.done = make(chan struct{})
 		c.mu.Unlock()
 
-		newClients, clientsErr := c.engine.ClientsCountChecked()
-		newFiles, filesErr := c.engine.FilesCountEstimateChecked()
+		return c.runRefresh()
+	}
+}
 
-		c.mu.Lock()
-		// A failed read keeps the last good value rather than replacing it with 0:
-		// a database outage is not an empty server, and these counts go to every
-		// client in OP_SERVERSTATUS as well as to the dashboard.
-		if clientsErr == nil {
-			c.clients = newClients
-		}
-		if filesErr == nil {
-			c.files = newFiles
-		}
-		c.recordResult(errors.Join(clientsErr, filesErr))
-		// A failed refresh is also held for the TTL, so a database that is down is
-		// asked once per TTL rather than once per status request.
-		c.fetched = time.Now()
-		c.refreshing = false
+func (c *counterCache) runRefresh() (clients, files int) {
+	var (
+		newClients int
+		clientsErr error
+		newFiles   int
+		filesErr   error
+		wg         sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		newFiles, filesErr = c.engine.FilesCountEstimateChecked()
+	}()
+	newClients, clientsErr = c.engine.ClientsCountChecked()
+	wg.Wait()
+
+	c.mu.Lock()
+	// A failed read keeps the last good value rather than replacing it with 0:
+	// a database outage is not an empty server, and these counts go to every
+	// client in OP_SERVERSTATUS as well as to the dashboard.
+	if clientsErr == nil {
+		c.clients = newClients
+	}
+	if filesErr == nil {
+		c.files = newFiles
+	}
+	c.recordResult(errors.Join(clientsErr, filesErr))
+	// A failed refresh is also held for the TTL, so a database that is down is
+	// asked once per TTL rather than once per status request.
+	c.fetched = time.Now()
+	c.refreshing = false
+	if c.done != nil {
 		close(c.done)
 		c.done = nil
-		clients, files = c.clients, c.files
-		c.mu.Unlock()
-		return clients, files
 	}
+	clients, files = c.clients, c.files
+	c.mu.Unlock()
+	return clients, files
 }
 
 // Failure reports whether the latest refresh failed, with its error and when the
