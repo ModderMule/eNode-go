@@ -902,6 +902,7 @@ storage:
     # Store the attributes the server never updates in Manticore's columnar storage
     # (compressed on disk instead of RAM; needs the Manticore Columnar Library).
     # online/time_offer/src_id/src_port/client_key stay row-wise. Changing it migrates the table.
+    # Saves about half the attribute RAM but makes filtered searches ~1.5-2x slower.
     columnar: false
     # Per-query wildcard expansion_limit cap (0 leaves Manticore's server default).
     expansionLimit: 0
