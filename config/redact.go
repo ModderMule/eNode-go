@@ -1,7 +1,6 @@
 package config
 
 import (
-	"net/url"
 	"reflect"
 	"strings"
 
@@ -103,20 +102,22 @@ func redactValue(v reflect.Value, path string) (*yaml.Node, error) {
 
 // scrubURLCredentials replaces any embedded user:pass@ in a URL string with
 // RedactedMark so crawler/filter/peer URLs never leak basic-auth credentials.
+//
+// The credentials end at the last '@' before the query or fragment, not the
+// first: a password holding a raw '@' (or a raw '/', which url.Parse would read
+// as the start of the path) is still hidden whole. A path that itself holds an
+// '@' is hidden with it, which errs on the safe side.
 func scrubURLCredentials(raw string) (string, bool) {
-	if !strings.Contains(raw, "://") || !strings.Contains(raw, "@") {
-		return "", false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
-		return "", false
-	}
 	sep := strings.Index(raw, "://")
 	if sep < 0 {
 		return "", false
 	}
 	rest := raw[sep+3:]
-	at := strings.IndexByte(rest, '@')
+	end := strings.IndexAny(rest, "?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	at := strings.LastIndexByte(rest[:end], '@')
 	if at < 0 {
 		return "", false
 	}

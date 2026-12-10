@@ -51,7 +51,13 @@ func startManticore(t *testing.T) string {
 // wrapManticore puts Manticore in front of inner and initialises both.
 func wrapManticore(t *testing.T, inner Engine, dsn string) *ManticoreEngine {
 	t.Helper()
-	m, err := NewManticoreEngine(inner, ManticoreConfig{Enabled: true, DSN: dsn, FallbackToEngine: false})
+	return wrapManticoreWith(t, inner, ManticoreConfig{Enabled: true, DSN: dsn, FallbackToEngine: false})
+}
+
+// wrapManticoreWith is wrapManticore with a configuration of the caller's.
+func wrapManticoreWith(t *testing.T, inner Engine, cfg ManticoreConfig) *ManticoreEngine {
+	t.Helper()
+	m, err := NewManticoreEngine(inner, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +214,22 @@ func TestManticoreLifecycleMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		return inner
-	}, dsn)
+	}, dsn, false)
+}
+
+// TestManticoreLifecycleColumnar is the MySQL lifecycle on a per-column columnar
+// table: offers, disconnects and source-address updates must all still land.
+func TestManticoreLifecycleColumnar(t *testing.T) {
+	requireIntegration(t)
+	dsn := startManticore(t)
+	db, _ := startMySQL(t, "enode")
+	testManticoreLifecycle(t, db, func() Engine {
+		inner, err := NewMySQLEngine(db.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inner
+	}, dsn, true)
 }
 
 // TestManticoreLifecycleMongo is the same on the mongodb engine, whose
@@ -223,12 +244,12 @@ func TestManticoreLifecycleMongo(t *testing.T) {
 			t.Fatal(err)
 		}
 		return inner
-	}, dsn)
+	}, dsn, false)
 }
 
-// TestManticoreRejectsDrift: a table made with other options is refused at Init
-// and recreated with Recreate.
-func TestManticoreRejectsDrift(t *testing.T) {
+// TestManticoreMigratesDrift: a table of ours made with other options is
+// recreated at setup without -reindex-manticore, and a correct one is left alone.
+func TestManticoreMigratesDrift(t *testing.T) {
 	requireIntegration(t)
 	dsn := startManticore(t)
 	m, err := NewManticoreEngine(NewMemoryEngine(), ManticoreConfig{Enabled: true, DSN: dsn})
@@ -236,21 +257,27 @@ func TestManticoreRejectsDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.db.Close()
-	if _, err := m.db.Exec(manticoreCreateStatement(m.cfg.Table, "min_infix_len='3'")); err != nil {
+	if _, err := m.db.Exec(manticoreCreateStatement(m.cfg.Table, "min_infix_len='3'", false)); err != nil {
 		t.Fatal(err)
 	}
 	err = m.setup(t.Context())
 	t.Logf("output: setup on a drifted table: %v", err)
-	if !errors.Is(err, ErrManticoreSchemaDrift) {
-		t.Fatalf("got %v, want ErrManticoreSchemaDrift", err)
+	if err != nil {
+		t.Fatalf("setup on a drifted table: %v, want it migrated", err)
 	}
-	m.cfg.Recreate = true
-	if err := m.setup(t.Context()); err != nil {
-		t.Fatalf("recreate: %v", err)
+	if _, err := m.db.Exec("INSERT INTO " + m.cfg.Table + " (id, name) VALUES (1, 'kept')"); err != nil {
+		t.Fatal(err)
 	}
-	m.cfg.Recreate = false
 	if err := m.setup(t.Context()); err != nil {
-		t.Fatalf("the recreated table is still refused: %v", err)
+		t.Fatalf("the migrated table is refused: %v", err)
+	}
+	var kept int
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM " + m.cfg.Table).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("output: documents after a second setup on a current table: %d", kept)
+	if kept != 1 {
+		t.Fatalf("a current table was recreated: %d documents, want 1", kept)
 	}
 	var tables int
 	rows, err := m.db.Query("SHOW TABLES")
@@ -314,7 +341,7 @@ func TestManticoreReadyNeedsFinishedPass(t *testing.T) {
 	}
 }
 
-func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn string) {
+func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn string, columnar bool) {
 	t.Helper()
 	alice := ClientInfo{ID: 0x0a000001, IPv4: 0x0a000001, Port: 4662, Hash: userHash(1)}
 	bob := ClientInfo{ID: 0x0a000002, IPv4: 0x0a000002, Port: 4672, Hash: userHash(2)}
@@ -324,7 +351,7 @@ func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn st
 	alice.StoreID, _ = db.Connect(alice)
 	db.AddFiles([]File{early}, alice)
 
-	m := wrapManticore(t, fresh(), dsn)
+	m := wrapManticoreWith(t, fresh(), ManticoreConfig{Enabled: true, DSN: dsn, Columnar: columnar})
 	waitFor(t, "the startup pass", m.ready.Load)
 	got := m.FindBySearch(textLeaf("early bird"))
 	t.Logf("output: after startup pass %+v", got)
@@ -446,4 +473,115 @@ func difference(a, b []string) []string {
 		}
 	}
 	return out
+}
+
+// TestManticoreRefusesForeignTable: a table without our text fields is not ours
+// and is refused untouched.
+func TestManticoreRefusesForeignTable(t *testing.T) {
+	requireIntegration(t)
+	dsn := startManticore(t)
+	m, err := NewManticoreEngine(NewMemoryEngine(), ManticoreConfig{Enabled: true, DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.db.Close()
+	if _, err := m.db.Exec("CREATE TABLE " + m.cfg.Table + " (body text, n bigint)"); err != nil {
+		t.Fatal(err)
+	}
+	err = m.setup(t.Context())
+	t.Logf("output: setup on a foreign table: %v", err)
+	if !errors.Is(err, ErrManticoreSchemaDrift) {
+		t.Fatalf("got %v, want ErrManticoreSchemaDrift", err)
+	}
+}
+
+// TestManticoreMigratesLegacyIDs: a filled table whose state table has no key
+// secret was written under an older build's unkeyed ids and is recreated.
+func TestManticoreMigratesLegacyIDs(t *testing.T) {
+	requireIntegration(t)
+	dsn := startManticore(t)
+	m, err := NewManticoreEngine(NewMemoryEngine(), ManticoreConfig{Enabled: true, DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.db.Close()
+	if _, err := m.db.Exec(manticoreCreateStatement(m.cfg.Table, m.cfg.TableOptions, m.cfg.Columnar)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec("CREATE TABLE " + manticoreStateTable(m.cfg.Table) + " (pass bigint, written bigint, orphans bigint, took_ms bigint, finished timestamp)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec("INSERT INTO " + m.cfg.Table + " (id, name) VALUES (12345, 'fnv')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.setup(t.Context()); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	var n int
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM " + m.cfg.Table).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("input: filled table, state without key_secret; output: documents after setup=%d", n)
+	if n != 0 {
+		t.Fatalf("legacy table kept %d documents, want it recreated", n)
+	}
+}
+
+// TestManticoreColumnarUpdates: with columnar on, a table an older build made
+// table-wide columnar is migrated to per-column columnar, and the server's three
+// in-place UPDATEs (reset, disconnect, source address) succeed on it.
+func TestManticoreColumnarUpdates(t *testing.T) {
+	requireIntegration(t)
+	dsn := startManticore(t)
+	m, err := NewManticoreEngine(NewMemoryEngine(), ManticoreConfig{Enabled: true, DSN: dsn, Columnar: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.db.Close()
+	if _, err := m.db.Exec(manticoreCreateStatement(m.cfg.Table, m.cfg.TableOptions+" engine='columnar'", false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.setup(t.Context()); err != nil {
+		t.Fatalf("setup on a table-wide columnar table: %v, want it migrated", err)
+	}
+	shape, err := m.readShape(t.Context(), m.cfg.Table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("output: online=%v size=%v", shape.Columns["online"], shape.Columns["size"])
+	if slices.Contains(shape.Columns["online"].Properties, "columnar") || !slices.Contains(shape.Columns["size"].Properties, "columnar") {
+		t.Fatalf("not per-column columnar: online=%v size=%v", shape.Columns["online"], shape.Columns["size"])
+	}
+	if _, err := m.db.Exec("INSERT INTO " + m.cfg.Table + " (id, name, size, client_key, online, src_id, src_port) VALUES (1, 'columnar test', 42, 7, 1, 1, 1)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"UPDATE " + m.cfg.Table + " SET src_id = 2, src_port = 4662 WHERE client_key = 7",
+		"UPDATE " + m.cfg.Table + " SET online = 0, time_offer = 1000 WHERE client_key IN (7) AND online = 1",
+		"UPDATE " + m.cfg.Table + " SET online = 1 WHERE client_key IN (7)",
+		"UPDATE " + m.cfg.Table + " SET online = 0 WHERE online = 1",
+	} {
+		_, err := m.db.Exec(statement)
+		t.Logf("input: %s, output: %v", statement, err)
+		if err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	var hits int
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM " + m.cfg.Table + " WHERE MATCH('columnar') AND src_port = 4662 AND size = 42").Scan(&hits); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 1 {
+		t.Fatalf("search on the columnar table found %d documents, want 1", hits)
+	}
+	if err := m.setup(t.Context()); err != nil {
+		t.Fatalf("the migrated columnar table is refused: %v", err)
+	}
+	var kept int
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM " + m.cfg.Table).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != 1 {
+		t.Fatalf("a current columnar table was recreated: %d documents, want 1", kept)
+	}
 }

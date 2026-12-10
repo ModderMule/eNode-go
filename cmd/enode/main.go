@@ -32,7 +32,8 @@ import (
 const backgroundEnvKey = "ENODE_BACKGROUND"
 
 // reindexManticore is the -reindex-manticore flag: storage.manticore's table is
-// recreated at startup, which a changed tableOptions or a drifted table needs. The
+// recreated at startup. A table of ours that drifted is migrated without it; the
+// flag forces a rebuild and recreates a table the check refuses as not ours. The
 // server runs meanwhile, its searches on the database until the rebuild is done.
 var reindexManticore bool
 
@@ -262,7 +263,7 @@ func run(ctx context.Context, configPath string) error {
 	// below, before the listeners bind. See docs/meta-search.md.
 	var metaSearcher *meta.Searcher
 	if cfg.MetaSearch.AnyEnabled() {
-		metaSearcher = meta.New(cfg.MetaSearch)
+		metaSearcher = meta.New(cfg.MetaSearch, cfg.MetaAPI.MaxMetafileBytes)
 	}
 
 	// The address clients are told to reach us on. cfg.Address is the *bind*

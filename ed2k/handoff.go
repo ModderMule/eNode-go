@@ -79,6 +79,12 @@ type SessionState struct {
 	LoginGateTripped bool
 	BanlistHits      [][16]byte
 	KeywordHits      [][16]byte
+	// IDChangePending and IdentPending are tcpClient.idNoticePending and
+	// identNoticePending: an async recheck changed the session after its last
+	// OP_IDCHANGE / OP_SERVERIDENT, and the successor sends it. False in a state
+	// from an older build.
+	IDChangePending bool
+	IdentPending    bool
 	// OfferV1 is the OFFERFILES v1 policy the session was advertised at login, nil
 	// for a legacy session and in a state from an older build. Its pacing bucket is
 	// not handed over: the successor starts it full.
@@ -384,6 +390,7 @@ func (s *ServerRuntime) serveRestored(c *tcpClient) {
 	var slot string
 	offStack(func() { slot = s.admitRestored(c) })
 	defer s.endTCP(c, slot)
+	c.sendPendingNotices()
 	c.run()
 }
 
@@ -422,6 +429,8 @@ func (c *tcpClient) exportState() SessionState {
 		IPv6RefillAt: c.v6RefillAt,
 
 		IPv6CallbackOptIn: c.v6CallbackOptIn,
+		IDChangePending:   c.idNoticePending,
+		IdentPending:      c.identNoticePending,
 	}
 	c.infoMu.RUnlock()
 	st.Info.Hash = append([]byte(nil), st.Info.Hash...)
@@ -471,6 +480,7 @@ func (c *tcpClient) applyState(st SessionState) {
 	c.v6Dials, c.v6Probed = st.IPv6Dials, st.IPv6Probed
 	c.v6RefillAt = st.IPv6RefillAt
 	c.v6CallbackOptIn = st.IPv6CallbackOptIn
+	c.idNoticePending, c.identNoticePending = st.IDChangePending, st.IdentPending
 	if st.IPv6Dials == 0 && st.IPv6RefillAt == 0 && st.Info.IPv6Reachable && c.v6ProbeRequired(len(st.Info.IPv6)) {
 		// An older build: the login dialled whenever probing was on and marked it reachable.
 		c.v6Dials, c.v6Probed = 1, true

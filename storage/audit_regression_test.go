@@ -156,7 +156,7 @@ func TestAuditRegressionManticoreSecurityAndSchema(t *testing.T) {
 		t.Fatal("two Manticore engines with independent secrets produced identical doc IDs")
 	}
 	// Compact schema columns and infix_fields='name'.
-	stmt := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions)
+	stmt := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions, false)
 	for _, want := range []string{"hash_hi bigint", "hash_lo bigint", "type uint", "pass uint", "infix_fields='name'"} {
 		if !strings.Contains(stmt, want) {
 			t.Fatalf("CREATE TABLE missing %q: %s", want, stmt)

@@ -344,16 +344,18 @@ func (p *PendingResultsShedder) Shed(keep float64) int64 {
 }
 
 // udpTCPJob is a TCP packet queued from a UDP worker (NAT callback / wake) so a
-// stalled TCP peer cannot park a UDP worker for writeTimeout (30 s).
+// stalled TCP peer cannot park a UDP worker. The write itself gets the normal
+// tcpWriteTimeout (30 s): a LowID client still draining a large search reply on
+// a slow uplink must not be dropped because a callback request arrived.
 type udpTCPJob struct {
 	client *tcpClient
 	packet *Buffer
 }
 
 const (
-	udpTCPWriteWorkers = 8
+	udpTCPWriteWorkers = 32 // more than before the 30 s timeout: a few stalled peers must not hold every worker
 	udpTCPWriteQueue   = 2048
-	udpTCPWriteTimeout = 2 * time.Second
+	udpTCPWriteTimeout = tcpWriteTimeout
 )
 
 // enqueueUDPTCPWrite dispatches a TCP write from a UDP handler asynchronously.

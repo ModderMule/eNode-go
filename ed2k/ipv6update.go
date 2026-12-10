@@ -143,6 +143,7 @@ func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
 	c.v6Probed = true
 	changed := c.info.IPv6Reachable != reachable
 	c.info.IPv6Reachable = reachable
+	c.identNoticePending = true
 	info := c.info
 	c.infoMu.Unlock()
 	if changed {
@@ -152,12 +153,7 @@ func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
 	}
 	c.storeMu.Unlock()
 	logging.Infof("tcp ipv6 update verdict remote=%s ipv6=%s reachable=%t", c.remoteHost(), net.IP(info.IPv6), reachable)
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.handedOff.Load() || c.server.parking.Load() != nil {
-		return
-	}
-	_ = c.writePacketLocked(c.buildServerIdent(nil))
+	c.sendIdentNotice()
 }
 
 // redialHeldIPv6 is the status loop's visit: it refills the session's dials and, if

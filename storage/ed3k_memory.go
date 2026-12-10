@@ -740,6 +740,15 @@ func (m *MemoryEngine) ed3kFileKeywords(_ context.Context, target [16]byte, root
 	return out, nil
 }
 
+func (m *MemoryEngine) ed3kFilesKeywords(ctx context.Context, files []ed3kFileRef) ([]Ed3kKeyword, error) {
+	var out []Ed3kKeyword
+	for _, f := range files {
+		recs, _ := m.ed3kFileKeywords(ctx, f.Target, f.Root)
+		out = append(out, recs...)
+	}
+	return out, nil
+}
+
 func (m *MemoryEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn func(Ed3kKeyword) error) error {
 	s := &m.ed3k
 	s.mu.Lock()

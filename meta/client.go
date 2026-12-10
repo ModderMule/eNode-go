@@ -22,7 +22,11 @@ import (
 // gRPC-Web from one handler, over HTTP/1.1 or HTTP/2 — no h2c or trailers needed.
 // The HTTP client has no timeout: it would cut the Subscribe stream, which is meant
 // to stay open for weeks. Unary calls are bounded by their context instead.
-func NewClient(baseURL, token string) metav1connect.MetaIngestClient {
+//
+// maxMetafileBytes is metaApi.maxMetafileBytes: a message may carry a metafile of
+// that size plus its framing, and never less than the 16 MiB default, which also
+// bounds Search replies and Subscribe batches.
+func NewClient(baseURL, token string, maxMetafileBytes int) metav1connect.MetaIngestClient {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	httpTransport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
@@ -46,7 +50,7 @@ func NewClient(baseURL, token string) metav1connect.MetaIngestClient {
 		strings.TrimRight(baseURL, "/"),
 		connecthttp.WithSendGzip(),
 		connecthttp.WithCompressMinBytes(1024),
-		connecthttp.WithReadMaxBytes(16<<20),
+		connecthttp.WithReadMaxBytes(clientReadMaxBytes(maxMetafileBytes)),
 	)
 	var interceptors []connect.ClientInterceptor
 	if token = strings.TrimSpace(token); token != "" {
@@ -67,4 +71,18 @@ func bearerToken(token string) connect.ClientInterceptor {
 			return next(ctx, spec)
 		}
 	}
+}
+
+// defaultClientReadMaxBytes is the read cap when maxMetafileBytes is smaller or
+// unset: the 16 MiB metaApi.maxMetafileBytes default.
+const defaultClientReadMaxBytes = 16 << 20
+
+// clientReadFraming is room for the protobuf fields and envelope around a
+// metafile, as metaapi's server allows on its send side.
+const clientReadFraming = 64 << 10
+
+// clientReadMaxBytes is the largest message the client accepts: a metafile of
+// maxMetafileBytes (at least the default) with its framing.
+func clientReadMaxBytes(maxMetafileBytes int) int {
+	return max(maxMetafileBytes, defaultClientReadMaxBytes) + clientReadFraming
 }

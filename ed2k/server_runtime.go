@@ -916,6 +916,13 @@ type tcpClient struct {
 	// lastRecheck is when the last one was taken on, in seconds since connectedAt
 	// plus one (0: never); own goroutine only. Both sit in the padding here.
 	recheckBusy bool
+	// idNoticePending and identNoticePending are set, under infoMu, when an async
+	// firewall recheck or IPv6 dial-back has changed the session's ID or IPv6
+	// verdict but not yet written OP_IDCHANGE / OP_SERVERIDENT. A handover that
+	// freezes the session in between carries them, and the successor sends the
+	// notice (sendPendingNotices), so the client never keeps a stale ID.
+	idNoticePending    bool
+	identNoticePending bool
 	// v6Probing is set while an IPv6 dial-back runs for the session's current
 	// address; under infoMu, in the padding here. See v6Dials.
 	v6Probing   bool

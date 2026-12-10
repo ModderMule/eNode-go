@@ -5,7 +5,9 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
 
 	"enode/internal/ratelimit"
 	"enode/logging"
@@ -16,21 +18,24 @@ import (
 // none configured it may still see the status page, as before this gate existed, but
 // never account data or account actions.
 //
-// "From loopback" means the peer is loopback and the request carries no proxy
-// header: a reverse proxy on the same machine would otherwise make every visitor from
-// the internet look local.
+// "From loopback" means the TCP peer is loopback and, when a reverse proxy on the
+// same machine relayed the request, the client the proxy names is loopback too.
+// Only a verified loopback peer's forwarding headers are read at all. The proxy
+// must append the client to X-Forwarded-For (nginx proxy_add_x_forwarded_for) or
+// Forwarded; the right-most hop is the one the local proxy added, so a visitor
+// cannot forge it. Every other client header present must name loopback as well.
+// Headers that say a request was relayed but not for whom (Via,
+// X-Forwarded-Proto, X-Forwarded-Host) never vouch for anyone: a local proxy that
+// sends only those could be relaying any visitor from the internet.
 
-// proxyHeaders mark a request that a proxy relayed.
-var proxyHeaders = []string{
-	"X-Forwarded-For",
-	"Forwarded",
-	"X-Real-Ip",
-	"X-Forwarded-Host",
-	"X-Forwarded-Proto",
-	"CF-Connecting-IP",
-	"True-Client-IP",
-	"Via",
-}
+// appendedClientHeaders name the relayed client, the local proxy's hop last.
+var appendedClientHeaders = []string{"X-Forwarded-For", "Forwarded"}
+
+// setClientHeaders name the relayed client in a single value.
+var setClientHeaders = []string{"X-Real-Ip", "CF-Connecting-IP", "True-Client-IP"}
+
+// relayOnlyHeaders mark a relayed request without naming its client.
+var relayOnlyHeaders = []string{"X-Forwarded-Host", "X-Forwarded-Proto", "Via"}
 
 // adminWriteHeader must accompany every state-changing request. A cross-site form
 // cannot set a custom header, and a cross-site script would need a CORS preflight
@@ -38,15 +43,51 @@ var proxyHeaders = []string{
 // loopback case.
 const adminWriteHeader = "X-Enode-Admin"
 
-// IsLocalRequest reports whether r comes straight from loopback, not through a proxy.
+// IsLocalRequest reports whether r comes from loopback: straight, or through a
+// reverse proxy on this machine that names a loopback client. See Access rules.
 func IsLocalRequest(r *http.Request) bool {
-	for _, h := range proxyHeaders {
+	ip := net.ParseIP(ratelimit.PeerIP(r.RemoteAddr))
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
+	named := false
+	for _, h := range appendedClientHeaders {
+		values := r.Header.Values(h)
+		if len(values) == 0 {
+			continue
+		}
+		client, ok := lastForwardedClient(h, values)
+		if !ok || !client.IsLoopback() {
+			return false
+		}
+		named = true
+	}
+	for _, h := range setClientHeaders {
+		v := r.Header.Get(h)
+		if v == "" {
+			continue
+		}
+		// Single-valued headers a proxy may pass through from the visitor: they can
+		// only take trust away, never grant it without an appended hop.
+		client, ok := parseForwardedAddr(v)
+		if !ok || !client.IsLoopback() {
+			return false
+		}
+	}
+	if named {
+		return true
+	}
+	for _, h := range setClientHeaders {
 		if r.Header.Get(h) != "" {
 			return false
 		}
 	}
-	ip := net.ParseIP(ratelimit.PeerIP(r.RemoteAddr))
-	return ip != nil && ip.IsLoopback()
+	for _, h := range relayOnlyHeaders {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // isPrivileged reports whether a request that already passed guard() is an
@@ -122,4 +163,37 @@ func sameOriginWrite(r *http.Request) bool {
 	}
 	u, err := url.Parse(origin)
 	return err == nil && u.Host == r.Host
+}
+
+// lastForwardedClient is the right-most client an appended header names: the
+// hop the proxy closest to us added.
+func lastForwardedClient(header string, values []string) (netip.Addr, bool) {
+	last := values[len(values)-1]
+	if header == "Forwarded" {
+		elems := strings.Split(last, ",")
+		for _, pair := range strings.Split(elems[len(elems)-1], ";") {
+			key, val, ok := strings.Cut(strings.TrimSpace(pair), "=")
+			if ok && strings.EqualFold(key, "for") {
+				return parseForwardedAddr(strings.Trim(val, `"`))
+			}
+		}
+		return netip.Addr{}, false
+	}
+	hops := strings.Split(last, ",")
+	return parseForwardedAddr(hops[len(hops)-1])
+}
+
+// parseForwardedAddr reads an address as forwarding headers spell it: bare,
+// with a port, or bracketed IPv6 with or without one.
+func parseForwardedAddr(s string) (netip.Addr, bool) {
+	s = strings.TrimSpace(s)
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
 }

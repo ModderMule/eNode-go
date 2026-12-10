@@ -322,3 +322,51 @@ func TestNatWakeFallsBackToIPv4AfterGrace(t *testing.T) {
 		t.Fatalf("want IPv4 SYNC to both after the grace")
 	}
 }
+
+// TestNatWakeFailedWakeAnswersJoinedWaiter: a second requester that joins the
+// wait while the first one's OP_NAT_WAKE is being sent, and that send fails, gets
+// OP_NAT_FAILED instead of silence.
+func TestNatWakeFailedWakeAnswersJoinedWaiter(t *testing.T) {
+	h := NewNATTraversalHandler(time.Minute)
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.SetSessionWake(func([16]byte, byte) bool {
+		once.Do(func() { close(started) })
+		<-release
+		return false
+	})
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	server, clientA, clientC := listen(), listen(), listen()
+	hashA := bytes.Repeat([]byte{0xa1}, 16)
+	hashB := bytes.Repeat([]byte{0xb2}, 16)
+	hashC := bytes.Repeat([]byte{0xc3}, 16)
+
+	go h.HandlePacket(encodeNATPacket(OpNatSync2, sync2Payload(hashA, hashB, 1)), clientA.LocalAddr().(*net.UDPAddr), server)
+	<-started
+	h.HandlePacket(encodeNATPacket(OpNatSync2, sync2Payload(hashC, hashB, 2)), clientC.LocalAddr().(*net.UDPAddr), server)
+	close(release)
+
+	for name, c := range map[string]*net.UDPConn{"A (sender of the wake)": clientA, "C (joined)": clientC} {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 256)
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("%s got no answer after the wake failed: %v", name, err)
+		}
+		op, payload, _ := decodeNATPacket(buf[:n])
+		t.Logf("input: wake failed; output to %s: %s %x", name, natOpcodeLabel(op), payload)
+		if op != OpNatFailed || !bytes.Equal(payload[1:17], hashB) {
+			t.Fatalf("%s: want FAILED for B, got %s %x", name, natOpcodeLabel(op), payload)
+		}
+	}
+	if h.pendingWakes() != 0 {
+		t.Fatalf("pending not cleared: %d", h.pendingWakes())
+	}
+}

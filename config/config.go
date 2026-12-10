@@ -39,10 +39,9 @@ type Config struct {
 	// NoAssert is accepted for config compatibility with the Node original but is
 	// an intentional no-op: Go bounds-checks every slice/array access, so there is
 	// no assertion layer to disable. Kept so an existing YAML with the key loads.
-	NoAssert   bool   `yaml:"noAssert"`
-	LogLevel   string `yaml:"logLevel"`
-	LogFile    string `yaml:"logFile"`
-	logFileSet bool
+	NoAssert bool   `yaml:"noAssert"`
+	LogLevel string `yaml:"logLevel"`
+	LogFile  string `yaml:"logFile"`
 	// LogRotate bounds the size of LogFile.
 	LogRotate LogRotateConfig `yaml:"logRotate"`
 	// PIDFile is where the server writes its process id once it serves, and where
@@ -1145,28 +1144,6 @@ func (c ManticoreConfig) FallbackToEngineOrDefault() bool {
 	return boolOrDefault(c.FallbackToEngine, true)
 }
 
-func yamlNodeChild(node *yaml.Node, key string) *yaml.Node {
-	if node == nil {
-		return nil
-	}
-	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
-		node = node.Content[0]
-	}
-	if node.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value == key {
-			return node.Content[i+1]
-		}
-	}
-	return nil
-}
-
-func yamlNodeHasKey(node *yaml.Node, key string) bool {
-	return yamlNodeChild(node, key) != nil
-}
-
 func Load(path string) (Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -1175,11 +1152,6 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
-	}
-	var root yaml.Node
-	if err := yaml.Unmarshal(b, &root); err == nil {
-		cfg.logFileSet = yamlNodeHasKey(&root, "logFile")
-		cfg.Memory.keepPercentSet = yamlNodeHasKey(yamlNodeChild(&root, "memory"), "keepPercent")
 	}
 	if err := setDefaults(&cfg); err != nil {
 		return Config{}, err
@@ -1216,7 +1188,7 @@ func setDefaults(cfg *Config) error {
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
 	}
-	if cfg.LogFile == "" && !cfg.logFileSet {
+	if cfg.LogFile == "" {
 		cfg.LogFile = "logs/enode.log"
 	}
 	if cfg.PIDFile == "" {

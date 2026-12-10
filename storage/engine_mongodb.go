@@ -149,8 +149,11 @@ func (m *MongoDBEngine) Init() error {
 	}
 
 	// Its own deadline: one listIndexes per collection, plus a create or drop only
-	// where the database differs from mongoIndexes.
-	indexCtx, indexCancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+	// where the database differs from mongoIndexes. Building a new index on a
+	// large collection after an upgrade takes far longer than one operation's
+	// timeout, so the pass gets mongoIndexMigrationTimeout; a current database
+	// only pays the listIndexes calls.
+	indexCtx, indexCancel := context.WithTimeout(context.Background(), mongoIndexMigrationTimeout)
 	created, dropped, err := m.ensureIndexes(indexCtx)
 	indexCancel()
 	if len(created) > 0 {
@@ -2160,6 +2163,10 @@ type mongoIndex struct {
 	// ignores rows whose field is not set yet.
 	partial bson.D
 }
+
+// mongoIndexMigrationTimeout bounds the startup index pass, which builds the
+// indexes an older build's database lacks.
+const mongoIndexMigrationTimeout = 2 * time.Hour
 
 // mongoIndexes is every index the engine relies on.
 var mongoIndexes = []mongoIndex{

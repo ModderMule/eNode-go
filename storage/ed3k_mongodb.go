@@ -1490,6 +1490,37 @@ func (m *MongoDBEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, r
 	return out, nil
 }
 
+func (m *MongoDBEngine) ed3kFilesKeywords(ctx context.Context, files []ed3kFileRef) (out []Ed3kKeyword, err error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	if err := m.ensureDB(); err != nil {
+		return nil, err
+	}
+	ctx, done, err := m.callAcquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { done(err) }()
+	or := make(bson.A, 0, len(files))
+	for _, f := range files {
+		or = append(or, bson.M{"target": f.Target[:], "root": f.Root[:]})
+	}
+	cur, err := m.db.Collection(collEd3kKeywords).Find(ctx, bson.M{"$or": or})
+	if err != nil {
+		return nil, err
+	}
+	var docs []mongoEd3kKeyword
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out = make([]Ed3kKeyword, len(docs))
+	for i, d := range docs {
+		out[i] = d.keyword()
+	}
+	return out, nil
+}
+
 func (m *MongoDBEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn func(Ed3kKeyword) error) (err error) {
 	if err := m.ensureDB(); err != nil {
 		return err

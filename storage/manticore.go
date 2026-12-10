@@ -48,8 +48,12 @@ type ManticoreConfig struct {
 	// ExpansionLimit caps wildcard infix expansions per query (OPTION expansion_limit).
 	// Zero leaves Manticore's server default.
 	ExpansionLimit int
-	// Columnar appends engine='columnar' docstore_compression='lz4' to TableOptions
-	// when not already set, keeping attributes compressed on disk instead of RAM.
+	// Columnar stores the attributes the server never updates in place (hashes,
+	// size, type, ext, codec, length, bitrate, complete, pass) in Manticore's
+	// columnar storage, compressed on disk instead of held in RAM. online,
+	// time_offer, src_id, src_port and client_key stay row-wise: Manticore cannot
+	// UPDATE a columnar attribute, and every disconnect filters on them. Needs the
+	// Manticore Columnar Library. Turning it on or off migrates the table.
 	Columnar bool
 	// ReconcileInterval is how often the whole index is rewritten from the
 	// database and its orphans removed, counted from the last pass that finished,
@@ -472,9 +476,9 @@ func (m *ManticoreEngine) FindBySearch(expr *SearchExpr) []File {
 		}
 		return nil
 	}
-	// The same guard the database engines apply, so a search does not answer
-	// differently depending on which of them ran it.
-	if SearchNeedsScan(expr, m.queryOpts.minInfix) {
+	// The guard the database engines apply, except that artist/album/title are
+	// full-text fields here and anchor a search on their own.
+	if SearchNeedsScanFullText(expr, m.queryOpts.minInfix) {
 		return nil
 	}
 	files, supported, err := m.searchTree(expr)
@@ -556,15 +560,6 @@ func (c ManticoreConfig) withDefaults() ManticoreConfig {
 	if c.TableOptions == "" {
 		c.TableOptions = DefaultManticoreTableOptions
 	}
-	if c.Columnar {
-		lower := strings.ToLower(c.TableOptions)
-		if !strings.Contains(lower, "engine=") {
-			c.TableOptions += " engine='columnar'"
-		}
-		if !strings.Contains(lower, "docstore_compression=") {
-			c.TableOptions += " docstore_compression='lz4'"
-		}
-	}
 	if c.Timeout <= 0 {
 		c.Timeout = DefaultManticoreTimeout
 	}
@@ -638,7 +633,7 @@ func (m *ManticoreEngine) setup(ctx context.Context) error {
 		}
 		logging.Infof("manticore: recreated table %s; it is rebuilt from the database in the background", m.cfg.Table)
 	} else {
-		if _, err := m.db.ExecContext(ctx, manticoreCreateStatement(m.cfg.Table, m.cfg.TableOptions)); err != nil {
+		if _, err := m.db.ExecContext(ctx, manticoreCreateStatement(m.cfg.Table, m.cfg.TableOptions, m.cfg.Columnar)); err != nil {
 			return fmt.Errorf("manticore: creating table %s: %w", m.cfg.Table, err)
 		}
 		if err := m.checkTable(ctx); err != nil {

@@ -83,7 +83,9 @@ storage:
 	}
 }
 
-func TestAuditRegressionExplicitEmptyLogFileAndZeroKeepPercent(t *testing.T) {
+// TestEmptyLogFileAndZeroKeepPercentTakeDefaults: an empty logFile and a zero
+// memory.keepPercent mean "the default", as before: logs/enode.log and 50.
+func TestEmptyLogFileAndZeroKeepPercentTakeDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cfg.yaml")
 	if err := os.WriteFile(path, []byte(`
@@ -97,11 +99,12 @@ memory:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.LogFile != "" {
-		t.Fatalf("explicit logFile: \"\" was overwritten to %q", cfg.LogFile)
+	t.Logf("input: logFile \"\", keepPercent 0; output: logFile=%q keepPercent=%d", cfg.LogFile, cfg.Memory.KeepPercent)
+	if cfg.LogFile != "logs/enode.log" {
+		t.Fatalf("logFile = %q, want logs/enode.log", cfg.LogFile)
 	}
-	if cfg.Memory.KeepPercent != 0 {
-		t.Fatalf("explicit memory.keepPercent: 0 was overwritten to %d", cfg.Memory.KeepPercent)
+	if cfg.Memory.KeepPercent != 50 {
+		t.Fatalf("memory.keepPercent = %d, want 50", cfg.Memory.KeepPercent)
 	}
 }
 
@@ -125,5 +128,25 @@ func TestAuditRegressionRedactURLCredentials(t *testing.T) {
 		if !strings.Contains(text, host) {
 			t.Errorf("RedactedYAML unexpectedly removed host/path %q:\n%s", host, text)
 		}
+	}
+}
+
+// TestRedactURLCredentialsWithRawSpecials: a password holding a raw '@' or '/'
+// is hidden whole, and the host stays readable.
+func TestRedactURLCredentialsWithRawSpecials(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"https://user:p@ss@host.example:9701/x", "https://" + RedactedMark + "@host.example:9701/x"},
+		{"https://user:pa/ss@host.example", "https://" + RedactedMark + "@host.example"},
+		{"https://user:secret@host.example/?mail=a@b", "https://" + RedactedMark + "@host.example/?mail=a@b"},
+	}
+	for _, c := range cases {
+		got, ok := scrubURLCredentials(c.in)
+		t.Logf("input: %s; output: %s ok=%v", c.in, got, ok)
+		if !ok || got != c.want {
+			t.Fatalf("scrubURLCredentials(%q) = %q, %v; want %q", c.in, got, ok, c.want)
+		}
+	}
+	if _, ok := scrubURLCredentials("https://host.example/path"); ok {
+		t.Fatal("a URL without credentials was scrubbed")
 	}
 }

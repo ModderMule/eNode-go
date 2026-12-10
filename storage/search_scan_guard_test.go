@@ -74,3 +74,47 @@ func TestMongoSearchPipelineDropsUnanchored(t *testing.T) {
 		}
 	}
 }
+
+// TestSearchNeedsScanFullText pins the Manticore variant of the guard: an
+// artist/album/title leaf is a full-text lookup there and anchors a search on
+// its own, while a keyword OR-ed with an attribute still counts as a scan.
+func TestSearchNeedsScanFullText(t *testing.T) {
+	and := func(l, r *SearchExpr) *SearchExpr { return &SearchExpr{Kind: SearchAnd, Left: l, Right: r} }
+	or := func(l, r *SearchExpr) *SearchExpr { return &SearchExpr{Kind: SearchOr, Left: l, Right: r} }
+	media := func(tag uint32, v string) *SearchExpr {
+		return &SearchExpr{Kind: SearchString, TagType: tag, ValueString: v}
+	}
+
+	cases := []struct {
+		name         string
+		expr         *SearchExpr
+		wantFullText bool
+		wantDatabase bool
+	}{
+		{"artist alone", media(searchTypeArtist, "beatles"), false, true},
+		{"album alone", media(searchTypeAlbum, "abbey road"), false, true},
+		{"title alone", media(searchTypeTitle, "yesterday"), false, true},
+		{"artist with a one-letter value", media(searchTypeArtist, "x"), true, true},
+		{"artist with a type filter", and(media(searchTypeArtist, "beatles"), typeExpr("Audio")), false, true},
+		{"artist beside a keyword", and(media(searchTypeArtist, "beatles"), textExpr("help")), false, false},
+		{"artist OR keyword", or(media(searchTypeArtist, "beatles"), textExpr("help")), false, true},
+		{"keyword OR type", or(textExpr("spider"), typeExpr("Video")), true, true},
+		{"empty artist beside a keyword", and(media(searchTypeArtist, " "), textExpr("help")), false, false},
+		{"empty artist alone is pruned", media(searchTypeArtist, " "), false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotFT := SearchNeedsScanFullText(tc.expr, 2)
+			gotDB := SearchNeedsScan(tc.expr, 2)
+			t.Logf("input: %s", describeExpr(tc.expr))
+			t.Logf("output: needsScan fulltext=%v database=%v", gotFT, gotDB)
+			if gotFT != tc.wantFullText {
+				t.Fatalf("fulltext needsScan = %v, want %v", gotFT, tc.wantFullText)
+			}
+			if gotDB != tc.wantDatabase {
+				t.Fatalf("database needsScan = %v, want %v", gotDB, tc.wantDatabase)
+			}
+		})
+	}
+}

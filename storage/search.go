@@ -276,7 +276,18 @@ func CompareSearchValue(op uint8, have, want uint64) bool {
 // AND(x, men), and the `x` LIKE is harmless there because it only filters the
 // rows the `men` MATCH already found.
 func SearchNeedsScan(expr *SearchExpr, minTok int) bool {
-	_, scan, _ := searchAnchor(expr, minTok)
+	_, scan, _ := searchAnchor(expr, minTok, false)
+	return scan
+}
+
+// SearchNeedsScanFullText is SearchNeedsScan for an engine that keeps
+// artist/album/title in its full-text index (Manticore): there a media tag is a
+// dictionary lookup like a name keyword, so it anchors the search on its own
+// instead of needing an indexed name keyword beside it. An OR of a keyword and an
+// attribute (`spider OR type=Video`) still scans: no engine can run it from an
+// index.
+func SearchNeedsScanFullText(expr *SearchExpr, minTok int) bool {
+	_, scan, _ := searchAnchor(expr, minTok, true)
 	return scan
 }
 
@@ -647,9 +658,12 @@ func hasIndexableRun(terms []string, minTok int) bool {
 //	prune    — the node carries no constraint and is removed from the tree,
 //	           exactly as combineWhereNodes removes it.
 //
-// Non-name leaves (type, ext, codec, numeric, artist/album/title) are neutral:
-// neither anchored nor scanning, so their existing behaviour is unchanged.
-func searchAnchor(expr *SearchExpr, minTok int) (anchored, scan, prune bool) {
+// Type, ext, codec and numeric leaves are neutral: neither anchored nor scanning.
+// Artist/album/title scan (a leading-wildcard LIKE/regex on MySQL/MongoDB) unless
+// mediaIndexed says the engine looks them up in its full-text index, where they
+// anchor like a name keyword. An OR anchors only when both branches do: an
+// anchored branch OR-ed with an unanchored one reads every row.
+func searchAnchor(expr *SearchExpr, minTok int, mediaIndexed bool) (anchored, scan, prune bool) {
 	if expr == nil {
 		return false, false, true
 	}
@@ -666,13 +680,21 @@ func searchAnchor(expr *SearchExpr, minTok int) (anchored, scan, prune bool) {
 		return false, true, false
 	case SearchString:
 		if expr.TagType == searchTypeText {
-			return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, minTok)
+			return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, minTok, mediaIndexed)
 		}
 		switch expr.TagType {
 		case searchTypeFileType, searchTypeExt, searchTypeCodec:
 			return false, false, false
 		}
 		if _, ok := mediaStringField(expr.TagType); ok {
+			if mediaIndexed {
+				// An empty value constrains nothing and is pruned, as manticoreNode
+				// prunes it; otherwise the field is looked up like a name keyword.
+				if strings.TrimSpace(expr.ValueString) == "" {
+					return false, false, true
+				}
+				return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, minTok, mediaIndexed)
+			}
 			// Media string tags (artist/album/title) emit leading-wildcard LIKE/regex
 			// scans on MySQL/MongoDB and must be anchored by an indexed sibling.
 			return false, true, false
@@ -691,8 +713,8 @@ func searchAnchor(expr *SearchExpr, minTok int) (anchored, scan, prune bool) {
 		// A point lookup on the hash index: anchored, never a scan.
 		return true, false, false
 	case SearchAnd, SearchOr, SearchAndNot:
-		la, ls, lp := searchAnchor(expr.Left, minTok)
-		ra, rs, rp := searchAnchor(expr.Right, minTok)
+		la, ls, lp := searchAnchor(expr.Left, minTok, mediaIndexed)
+		ra, rs, rp := searchAnchor(expr.Right, minTok, mediaIndexed)
 		if expr.Kind == SearchAndNot {
 			// Only the positive side narrows; the negated side is evaluated on
 			// whatever rows the left side produced.

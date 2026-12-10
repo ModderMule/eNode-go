@@ -879,8 +879,8 @@ storage:
   # holds up a client; anything it loses is repaired by a reconcile pass that
   # rewrites the index from the database. Until the first pass has filled an empty
   # table, and whenever Manticore is unreachable, searches run on the database.
-  # Start once with -reindex-manticore after changing tableOptions. See
-  # docs/manticore-search.local.md.
+  # A table made with other tableOptions or by an older build is recreated and
+  # refilled at startup on its own. See docs/manticore-search.local.md.
   manticore:
     enabled: false
     # go-sql-driver DSN of Manticore's MySQL-protocol port (9306 by default).
@@ -899,7 +899,9 @@ storage:
     queueSize: 20000
     # Pooled connections to Manticore (queries + writer + reconcile); 0 uses 8.
     connections: 0
-    # Use Manticore columnar storage (engine='columnar', requires Manticore Columnar Library).
+    # Store the attributes the server never updates in Manticore's columnar storage
+    # (compressed on disk instead of RAM; needs the Manticore Columnar Library).
+    # online/time_offer/src_id/src_port/client_key stay row-wise. Changing it migrates the table.
     columnar: false
     # Per-query wildcard expansion_limit cap (0 leaves Manticore's server default).
     expansionLimit: 0

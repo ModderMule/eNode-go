@@ -148,10 +148,11 @@ type connKey struct {
 }
 
 // New builds a searcher for every enabled network in cfg, connecting to each daemon
-// over HTTP. Nothing is contacted until Start or the first Search.
-func New(cfg config.MetaSearchConfig) *Searcher {
+// over HTTP. Nothing is contacted until Start or the first Search. maxMetafileBytes
+// is metaApi.maxMetafileBytes, which sizes what a daemon reply may carry.
+func New(cfg config.MetaSearchConfig, maxMetafileBytes int) *Searcher {
 	return NewWithClients(cfg, func(network string, c config.MetaNetworkConfig) metav1connect.MetaIngestClient {
-		return NewClient(c.URL, c.Token)
+		return NewClient(c.URL, c.Token, maxMetafileBytes)
 	})
 }
 

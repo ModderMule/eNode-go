@@ -161,3 +161,82 @@ func TestFeedMatchSubFiles(t *testing.T) {
 		t.Fatalf("got %s, want the second episode under its release's name", fileNames(got))
 	}
 }
+
+// TestFeedRefillsAfterShed: a shed drops releases the cursor has passed; after
+// the quiet delay the feed reopens from a snapshot and gets them back, without
+// dropping the rows it held while the snapshot streams.
+func TestFeedRefillsAfterShed(t *testing.T) {
+	var changes []*metav1.ReleaseChange
+	for i, name := range []string{"one.mkv", "two.mkv", "three.mkv", "four.mkv"} {
+		changes = append(changes, upsert(uint64(i+1), torrentEntry(name, uint32(i+1))))
+	}
+	d := &fakeDaemon{feed: []*metav1.SubscribeResponse{
+		{Reset_: true, Changes: changes, Cursor: 4, SnapshotEnd: true, CaughtUp: true},
+	}}
+	f := NewFeed("torrent", d.client(), 100, 10*time.Millisecond, 20*time.Millisecond)
+	f.refillMinDelay = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	waitRows := func(want int) int {
+		deadline := time.Now().Add(2 * time.Second)
+		for f.Rows() != want && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		return f.Rows()
+	}
+	if got := waitRows(4); got != 4 {
+		t.Fatalf("snapshot rows=%d, want 4", got)
+	}
+	freed := f.Shed(0.5)
+	afterShed := f.Rows()
+	t.Logf("input: Shed(0.5); output: freed=%d rows=%d", freed, afterShed)
+	if afterShed >= 4 {
+		t.Fatalf("shed dropped nothing: rows=%d", afterShed)
+	}
+	got := waitRows(4)
+	d.mu.Lock()
+	subs := append([]uint64(nil), d.subscribes...)
+	d.mu.Unlock()
+	t.Logf("output after refill delay: rows=%d subscribes(after_seq)=%v", got, subs)
+	if got != 4 {
+		t.Fatalf("rows=%d after refill, want 4", got)
+	}
+	if len(subs) < 2 || subs[len(subs)-1] != 0 {
+		t.Fatalf("subscribes=%v, want a second snapshot subscribe (0)", subs)
+	}
+}
+
+// TestFeedRefillSweepsAndCaps applies a refill by hand: the reset keeps held rows,
+// snapshot_end removes held releases the snapshot did not send, and a shed during
+// the refill keeps it from adding releases no longer held.
+func TestFeedRefillSweepsAndCaps(t *testing.T) {
+	f := newTestFeed(100)
+	f.refillMinDelay = time.Hour // never fires inside the test
+	a, b, c := torrentEntry("alpha.mkv", 10), torrentEntry("bravo.mkv", 20), torrentEntry("charlie.mkv", 30)
+	f.apply(&metav1.SubscribeResponse{Reset_: true, Changes: []*metav1.ReleaseChange{upsert(1, a), upsert(2, b)}, Cursor: 2, SnapshotEnd: true})
+
+	f.refilling = true
+	f.apply(&metav1.SubscribeResponse{Reset_: true, Cursor: 3})
+	t.Logf("input: refill reset; output: rows=%d", f.Rows())
+	if f.Rows() != 2 {
+		t.Fatalf("refill reset dropped rows: %d, want 2 still held", f.Rows())
+	}
+	f.apply(&metav1.SubscribeResponse{Changes: []*metav1.ReleaseChange{upsert(3, b), upsert(4, c)}, Cursor: 4, SnapshotEnd: true})
+	t.Logf("output after refill snapshot_end: alpha=%v bravo=%v charlie=%v", f.Holds(a.GetCatalogId()), f.Holds(b.GetCatalogId()), f.Holds(c.GetCatalogId()))
+	if f.Holds(a.GetCatalogId()) || !f.Holds(b.GetCatalogId()) || !f.Holds(c.GetCatalogId()) || f.refilling {
+		t.Fatal("refill did not sweep alpha and keep bravo/charlie")
+	}
+
+	f.refilling = true
+	f.apply(&metav1.SubscribeResponse{Reset_: true, Cursor: 5})
+	f.Shed(0) // pressure during the refill: everything goes, the refill is capped
+	f.apply(&metav1.SubscribeResponse{Changes: []*metav1.ReleaseChange{upsert(6, a), upsert(7, b)}, Cursor: 7, SnapshotEnd: true})
+	t.Logf("output after capped refill: rows=%d capped=%v", f.Rows(), f.refillCapped)
+	if f.Rows() != 0 {
+		t.Fatalf("capped refill added rows: %d, want 0", f.Rows())
+	}
+	f.refillTimer.Stop()
+}

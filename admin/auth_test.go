@@ -95,6 +95,42 @@ func TestIsLocalRequest(t *testing.T) {
 	}
 }
 
+// TestIsLocalRequestThroughLocalProxy: a reverse proxy on this machine that names
+// a loopback client keeps the request local; relay-only headers, a remote or
+// forged hop, or a non-loopback TCP peer never make it local.
+func TestIsLocalRequestThroughLocalProxy(t *testing.T) {
+	cases := []struct {
+		name    string
+		remote  string
+		headers map[string]string
+		want    bool
+	}{
+		{"xff loopback via local proxy", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "127.0.0.1", "X-Forwarded-Proto": "https", "Via": "1.1 nginx"}, true},
+		{"xff ipv6 loopback", "[::1]:1", map[string]string{"X-Forwarded-For": "::1"}, true},
+		{"forwarded loopback", "127.0.0.1:1", map[string]string{"Forwarded": `for="[::1]:5555";proto=https`}, true},
+		{"xff remote client", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "203.0.113.9"}, false},
+		{"forged xff left of the real hop", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "127.0.0.1, 203.0.113.9"}, false},
+		{"x-real-ip remote beside loopback xff", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "127.0.0.1", "X-Real-Ip": "203.0.113.9"}, false},
+		{"x-real-ip loopback alone", "127.0.0.1:1", map[string]string{"X-Real-Ip": "127.0.0.1"}, false},
+		{"x-forwarded-proto only", "127.0.0.1:1", map[string]string{"X-Forwarded-Proto": "https"}, false},
+		{"via only", "127.0.0.1:1", map[string]string{"Via": "1.1 nginx"}, false},
+		{"garbage xff", "127.0.0.1:1", map[string]string{"X-Forwarded-For": "localhost"}, false},
+		{"remote peer with loopback xff", "192.0.2.7:1", map[string]string{"X-Forwarded-For": "127.0.0.1"}, false},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = c.remote
+		for k, v := range c.headers {
+			r.Header.Set(k, v)
+		}
+		got := IsLocalRequest(r)
+		t.Logf("input: %s remote=%s headers=%v output: %v", c.name, c.remote, c.headers, got)
+		if got != c.want {
+			t.Errorf("%s: IsLocalRequest = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestAdminAccessWithoutCredentials(t *testing.T) {
 	s, _ := newAuthServer("", "")
 	remote := "192.0.2.7:4000"

@@ -238,9 +238,9 @@ func (m *MySQLEngine) Init() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), startupResetTimeout)
 	defer cancel()
-	// Create the schema on first connect. No migration support: this only runs on
-	// a fresh database (the clients table absent), so an existing deployment never
-	// reads the file, and a partially-created schema is left untouched.
+	// Create the schema on first connect (the clients table absent); an existing
+	// schema only gets the index changes later builds made (migrateIndexes), so a
+	// partially-created schema is otherwise left untouched.
 	if err := m.ensureSchema(ctx, db); err != nil {
 		_ = db.Close()
 		return err
@@ -1717,7 +1717,10 @@ func (m *MySQLEngine) ensureSchema(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("mysql schema check failed: %w", err)
 	}
 	if n > 0 {
-		return nil
+		// An index build on a large table can outlast startupResetTimeout.
+		mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), mysqlIndexMigrationTimeout)
+		defer mcancel()
+		return m.migrateIndexes(mctx, db)
 	}
 	if err := m.applySchema(ctx); err != nil {
 		return err
@@ -2276,4 +2279,78 @@ func (m *MySQLEngine) insertMissingFiles(missing []File, ids map[offerKey]uint64
 		}
 		return rows.Err()
 	})
+}
+
+// mysqlIndexChange is one index misc/enode.sql gained or lost after a release,
+// applied to a database an older build created.
+type mysqlIndexChange struct {
+	table, name string
+	// columns is the key's column list for an index to add; empty to drop it.
+	columns string
+}
+
+// mysqlIndexMigrationTimeout bounds the one-off index migration of an existing
+// schema, which scales with the table rather than the network.
+const mysqlIndexMigrationTimeout = 2 * time.Hour
+
+// mysqlIndexChanges brings an older schema's indexes in line with misc/enode.sql.
+// Adds come first: sources_ibfk_2 needs an index led by id_client, which
+// id_client_online provides before the bare id_client is dropped.
+var mysqlIndexChanges = []mysqlIndexChange{
+	{table: "files", name: "source_addr", columns: "`source_id`,`source_port`"},
+	{table: "files", name: "sources_time_offer", columns: "`sources`,`time_offer`"},
+	{table: "sources", name: "id_client_online", columns: "`id_client`,`online`"},
+	{table: "sources", name: "id_file_online_time", columns: "`id_file`,`online`,`time_offer`"},
+	{table: "sources", name: "id_file_complete", columns: "`id_file`,`complete`"},
+	{table: "files", name: "time_creation"},
+	{table: "sources", name: "id_client"},
+	{table: "sources", name: "time_offer"},
+	{table: "sources", name: "complete"},
+}
+
+// migrateIndexes adds the indexes an existing schema lacks and drops the ones
+// this build replaced. One information_schema read decides it, so a current
+// schema costs a single query at startup and is never altered. The ALTERs run
+// online (INPLACE, no lock) but take a while on a large table; they run once.
+func (m *MySQLEngine) migrateIndexes(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx,
+		`SELECT DISTINCT table_name, index_name FROM information_schema.statistics
+		 WHERE table_schema = DATABASE() AND table_name IN ('files', 'sources')`)
+	if err != nil {
+		return fmt.Errorf("mysql index check failed: %w", err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var table, name string
+		if err := rows.Scan(&table, &name); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("mysql index check failed: %w", err)
+		}
+		have[strings.ToLower(table)+"."+strings.ToLower(name)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("mysql index check failed: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("mysql index check failed: %w", err)
+	}
+	for _, c := range mysqlIndexChanges {
+		exists := have[c.table+"."+strings.ToLower(c.name)]
+		var stmt string
+		switch {
+		case c.columns != "" && !exists:
+			stmt = fmt.Sprintf("ALTER TABLE `%s` ADD KEY `%s` (%s), ALGORITHM=INPLACE, LOCK=NONE", c.table, c.name, c.columns)
+		case c.columns == "" && exists:
+			stmt = fmt.Sprintf("ALTER TABLE `%s` DROP INDEX `%s`, ALGORITHM=INPLACE, LOCK=NONE", c.table, c.name)
+		default:
+			continue
+		}
+		logging.Infof("mysql: migrating schema: %s (may take a while on a large table)", stmt)
+		start := time.Now()
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("mysql schema migration %q: %w", stmt, err)
+		}
+		logging.Infof("mysql: migrated %s.%s in %s", c.table, c.name, time.Since(start).Round(time.Millisecond))
+	}
+	return nil
 }

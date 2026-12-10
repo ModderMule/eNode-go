@@ -621,8 +621,17 @@ func ed3kFullMemory(kind uint8) time.Duration {
 type ed3kMirrorSource interface {
 	ed3kPageSecret(ctx context.Context, now time.Time) ([]byte, error)
 	ed3kFileKeywords(ctx context.Context, target [16]byte, root [32]byte) ([]Ed3kKeyword, error)
+	// ed3kFilesKeywords is ed3kFileKeywords for many files in one round trip.
+	ed3kFilesKeywords(ctx context.Context, files []ed3kFileRef) ([]Ed3kKeyword, error)
 	ed3kEachKeyword(ctx context.Context, now time.Time, fn func(Ed3kKeyword) error) error
 	Ed3kTarget(ctx context.Context, kind uint8, target [16]byte, now time.Time) (int, bool, error)
+}
+
+// ed3kFileRef names one file of a keyword target: the records kept for it share
+// (target, root).
+type ed3kFileRef struct {
+	Target [16]byte
+	Root   [32]byte
 }
 
 var (

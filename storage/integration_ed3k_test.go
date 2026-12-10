@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	mrand "math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -152,4 +153,111 @@ func sameKeywordPages(a, b Ed3kKeywordPage) bool {
 		}
 	}
 	return true
+}
+
+// TestManticoreEd3kSyncFilesDropsEvicted: the async mirror path syncs whole files
+// from the database, so a record another publisher evicted loses its document.
+func TestManticoreEd3kSyncFilesDropsEvicted(t *testing.T) {
+	requireIntegration(t)
+	dsn := startManticore(t)
+	inner := NewMemoryEngine()
+	m := wrapManticore(t, inner, dsn)
+	ctx := context.Background()
+	if err := m.InitEd3k(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the ed3k mirror", m.Ed3kMirrorReady)
+	now := time.Now().Truncate(time.Second)
+	target, root := rnd16(), rnd32()
+	for i := range 3 {
+		k := testKeyword(target, root, rnd32(), fmt.Sprintf("site-%d", i), now.Add(time.Hour))
+		if res, err := m.StoreEd3kKeyword(ctx, k, Ed3kLimits{}, now.Add(time.Duration(i)*time.Second), nil); res != Ed3kStored || err != nil {
+			t.Fatalf("store %d: %v %v", i, res, err)
+		}
+	}
+	// A fourth publisher takes the least fresh place on the database only, as an
+	// async store does before its flush.
+	k := testKeyword(target, root, rnd32(), "site-3", now.Add(time.Hour))
+	if res, err := inner.StoreEd3kKeyword(ctx, k, Ed3kLimits{}, now.Add(10*time.Second), nil); res != Ed3kStored || err != nil {
+		t.Fatalf("store evicting: %v %v", res, err)
+	}
+	count := func() int {
+		var n int
+		if err := m.db.QueryRow("SELECT COUNT(*) FROM "+m.Ed3kTable()+" WHERE file_key=?", m.ed3kFileKey(target, root)).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := count()
+	m.ed3k.mu.Lock()
+	secret := m.ed3k.secret
+	m.ed3k.mu.Unlock()
+	if err := m.ed3kSyncFiles(ctx, inner, secret, []ed3kFileRef{{Target: target, Root: root}}); err != nil {
+		t.Fatal(err)
+	}
+	after := count()
+	t.Logf("input: 3 mirrored records, a 4th evicting one on the database; output: documents before=%d after sync=%d", before, after)
+	if before != 3 || after != 3 {
+		t.Fatalf("documents before=%d after=%d, want 3 and 3", before, after)
+	}
+	var docs []uint64
+	rows, err := m.db.Query("SELECT id FROM "+m.Ed3kTable()+" WHERE file_key=?", m.ed3kFileKey(target, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id uint64
+		_ = rows.Scan(&id)
+		docs = append(docs, id)
+	}
+	rows.Close()
+	if !slices.Contains(docs, m.ed3kDocID(k)) {
+		t.Fatalf("the new record's document is missing: %v", docs)
+	}
+}
+
+// TestMariaDBEd3kFilesKeywords: the batched kept-records read returns the
+// records of every named file and none of the others.
+func TestMariaDBEd3kFilesKeywords(t *testing.T) {
+	requireIntegration(t)
+	testEd3kFilesKeywords(t, startMariaDB(t, "enode"))
+}
+
+// TestMongoEd3kFilesKeywords is TestMariaDBEd3kFilesKeywords on MongoDB.
+func TestMongoEd3kFilesKeywords(t *testing.T) {
+	requireIntegration(t)
+	testEd3kFilesKeywords(t, startMongoEngine(t, "enode"))
+}
+
+func testEd3kFilesKeywords(t *testing.T, engine interface {
+	Ed3kStore
+	ed3kMirrorSource
+}) {
+	ctx := context.Background()
+	if err := engine.InitEd3k(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	target := rnd16()
+	var files []ed3kFileRef
+	for i := range 3 {
+		root := rnd32()
+		files = append(files, ed3kFileRef{Target: target, Root: root})
+		for j := range 2 {
+			k := testKeyword(target, root, rnd32(), fmt.Sprintf("site-%d-%d", i, j), now.Add(time.Hour))
+			if res, err := engine.StoreEd3kKeyword(ctx, k, Ed3kLimits{}, now, nil); res != Ed3kStored || err != nil {
+				t.Fatalf("store: %v %v", res, err)
+			}
+		}
+	}
+	got, err := engine.ed3kFilesKeywords(ctx, files[:2])
+	t.Logf("input: 3 files x 2 records, ask for 2 files; output: %d records err=%v", len(got), err)
+	if err != nil || len(got) != 4 {
+		t.Fatalf("got %d records err=%v, want 4", len(got), err)
+	}
+	for _, r := range got {
+		if r.Root == files[2].Root {
+			t.Fatal("a record of a file not asked for came back")
+		}
+	}
 }

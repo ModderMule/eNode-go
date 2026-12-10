@@ -132,12 +132,30 @@ func (h *NATTraversalHandler) wakeTarget(src natClientEntry, dstHash [16]byte, c
 
 	// The TCP write runs outside the NAT lock, as touchSession does.
 	if !wake(dstHash, families) {
+		// The caller answers this requester. Any other that joined the wait in the
+		// moment the wake was being sent would otherwise never hear back: it gets
+		// OP_NAT_FAILED here, as it would have from expireWake.
+		var joined []natWakeWaiter
 		h.mu.Lock()
 		if cur, ok := h.pending[dstHash]; ok && cur == p {
 			delete(h.pending, dstHash)
 			p.timer.Stop()
+			for _, w := range p.waiters {
+				if w.hash != src.hash {
+					joined = append(joined, w)
+				}
+			}
 		}
 		h.mu.Unlock()
+		if len(joined) > 0 {
+			out := make([]natOutbound, 0, len(joined))
+			for _, w := range joined {
+				f := h.natFailed(w.remote, dstHash, natFailReasonNotRegistered)
+				f.via = w.conn
+				out = append(out, f)
+			}
+			h.send(nil, joined[0].conn, nil, out)
+		}
 		return false
 	}
 	logging.Debugf("[module=nat] dir=send, opcode=OP_NAT_WAKE(0x%02x), target=%x, families=0x%02x, requester=%x",

@@ -23,6 +23,10 @@ type manticoreColumn struct {
 	name string
 	// decl is the column's type as CREATE TABLE and ALTER TABLE ADD COLUMN spell it.
 	decl string
+	// rowWise keeps the attribute in row-wise storage when columnar is on: the
+	// server UPDATEs it in place (Manticore cannot update a columnar attribute)
+	// or filters every disconnect on it.
+	rowWise bool
 }
 
 // manticoreColumns is the table: one document per source row, carrying its file's
@@ -39,17 +43,17 @@ var manticoreColumns = []manticoreColumn{
 	{name: "hash_hi", decl: "bigint"},
 	{name: "hash_lo", decl: "bigint"},
 	{name: "size", decl: "bigint"},
-	{name: "client_key", decl: "bigint"},
+	{name: "client_key", decl: "bigint", rowWise: true},
 	{name: "type", decl: "uint"},
 	{name: "ext", decl: "string"},
 	{name: "codec", decl: "string"},
 	{name: "length", decl: "uint"},
 	{name: "bitrate", decl: "uint"},
 	{name: "complete", decl: "bool"},
-	{name: "online", decl: "bool"},
-	{name: "time_offer", decl: "timestamp"},
-	{name: "src_id", decl: "uint"},
-	{name: "src_port", decl: "uint"},
+	{name: "online", decl: "bool", rowWise: true},
+	{name: "time_offer", decl: "timestamp", rowWise: true},
+	{name: "src_id", decl: "uint", rowWise: true},
+	{name: "src_port", decl: "uint", rowWise: true},
 	{name: "pass", decl: "uint"},
 }
 
@@ -75,10 +79,11 @@ type manticoreShape struct {
 const manticoreProbeDropTimeout = 5 * time.Second
 
 // manticoreCreateStatement is the CREATE TABLE for this build's definition.
-func manticoreCreateStatement(table, options string) string {
+// columnar puts every attribute but the row-wise ones in columnar storage.
+func manticoreCreateStatement(table, options string, columnar bool) string {
 	declarations := make([]string, 0, len(manticoreColumns))
 	for _, c := range manticoreColumns {
-		declarations = append(declarations, c.name+" "+c.decl)
+		declarations = append(declarations, c.name+" "+c.declaration(columnar))
 	}
 	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s) %s", table, strings.Join(declarations, ", "), options)
 }
@@ -124,6 +129,14 @@ func compareManticoreTable(want, got manticoreShape) (add []manticoreColumn, pro
 				if slices.Contains(wanted.Properties, property) && !slices.Contains(have.Properties, property) {
 					problems = append(problems, fmt.Sprintf("text field %s is not %s", c.name, property))
 				}
+			}
+			// Storage is compared both ways: a columnar attribute the server
+			// updates fails every UPDATE, and a row-wise one where columnar is
+			// configured holds RAM the option was meant to free.
+			wantColumnar := slices.Contains(wanted.Properties, "columnar")
+			if haveColumnar := slices.Contains(have.Properties, "columnar"); haveColumnar != wantColumnar {
+				problems = append(problems, fmt.Sprintf("column %s storage is %s, want %s",
+					c.name, manticoreStorage(haveColumnar), manticoreStorage(wantColumnar)))
 			}
 		}
 	}
@@ -186,14 +199,21 @@ func parseManticoreSettings(value string) map[string]string {
 	return settings
 }
 
-// checkTable makes sure an existing table is the one this build would create.
+// checkTable makes sure an existing table is the one this build would create,
+// migrating one an older build made.
 //
 // The comparison is against a probe: a table made from this build's definition
 // and the configured options, read back and dropped. Manticore reports both
 // tables the same way, so a Manticore upgrade that changes how DESCRIBE spells a
 // type, or which settings count as defaults, cannot make a correct table look
-// wrong. A table that only lacks attribute columns is given them in place;
-// anything else is refused as a whole and nothing is altered.
+// wrong. A table that only lacks attribute columns is given them in place.
+//
+// A table that differs otherwise (a column of another type, other options) or
+// holds documents under the unkeyed ids of a build before the keyed BLAKE3 ids is
+// dropped and recreated, and the background reconcile pass refills it from the
+// database: the index is a copy, and only a rebuild repairs it. Searches go to the
+// database meanwhile when fallbackToEngine is on. A table missing one of our text
+// fields is not ours and is refused untouched, as before.
 func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 	want, err := m.probeShape(ctx)
 	if err != nil {
@@ -205,8 +225,18 @@ func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 	}
 	add, problems := compareManticoreTable(want, got)
 	if len(problems) > 0 {
-		return fmt.Errorf("%w (%s: %s). Start once with -reindex-manticore to recreate it",
-			ErrManticoreSchemaDrift, m.cfg.Table, strings.Join(problems, "; "))
+		if !manticoreTableIsOurs(got) {
+			return fmt.Errorf("%w (%s: %s). Start once with -reindex-manticore to recreate it",
+				ErrManticoreSchemaDrift, m.cfg.Table, strings.Join(problems, "; "))
+		}
+		return m.migrateTable(ctx, strings.Join(problems, "; "))
+	}
+	legacy, err := m.legacyDocIDs(ctx)
+	if err != nil {
+		return err
+	}
+	if legacy {
+		return m.migrateTable(ctx, "documents use the unkeyed ids of an older build")
 	}
 	if len(add) == 0 {
 		return nil
@@ -215,7 +245,7 @@ func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 	// while the next reconcile pass fills it.
 	names := make([]string, 0, len(add))
 	for _, c := range add {
-		alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", m.cfg.Table, c.name, c.decl)
+		alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", m.cfg.Table, c.name, c.declaration(m.cfg.Columnar))
 		if _, err := m.db.ExecContext(ctx, alter); err != nil {
 			return fmt.Errorf("manticore: adding the %s column to %s: %w", c.name, m.cfg.Table, err)
 		}
@@ -231,7 +261,7 @@ func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 // drop each other's probe halfway through reading it.
 func (m *ManticoreEngine) probeShape(ctx context.Context) (manticoreShape, error) {
 	name := manticoreProbeName(m.cfg.Table)
-	if _, err := m.db.ExecContext(ctx, manticoreCreateStatement(name, m.cfg.TableOptions)); err != nil {
+	if _, err := m.db.ExecContext(ctx, manticoreCreateStatement(name, m.cfg.TableOptions, m.cfg.Columnar)); err != nil {
 		return manticoreShape{}, fmt.Errorf("manticore: creating the probe table %s: %w", name, err)
 	}
 	defer func() {
@@ -305,7 +335,7 @@ func (m *ManticoreEngine) recreateTable(ctx context.Context) error {
 			return fmt.Errorf("manticore: dropping %s: %w", table, err)
 		}
 	}
-	if _, err := m.db.ExecContext(ctx, manticoreCreateStatement(m.cfg.Table, m.cfg.TableOptions)); err != nil {
+	if _, err := m.db.ExecContext(ctx, manticoreCreateStatement(m.cfg.Table, m.cfg.TableOptions, m.cfg.Columnar)); err != nil {
 		return fmt.Errorf("manticore: creating table %s: %w", m.cfg.Table, err)
 	}
 	return nil
@@ -323,4 +353,76 @@ func manticoreProbeName(table string) string {
 // older build's, and a table that is not ours is refused rather than reshaped.
 func (c manticoreColumn) fullText() bool {
 	return strings.HasPrefix(c.decl, "text")
+}
+
+// migrateTable recreates a table an older build (or other tableOptions) made.
+func (m *ManticoreEngine) migrateTable(ctx context.Context, reason string) error {
+	logging.Warnf("manticore: migrating table %s (%s): recreating it; the background pass refills it from the database",
+		m.cfg.Table, reason)
+	return m.recreateTable(ctx)
+}
+
+// manticoreTableIsOurs reports whether a table has every text field this build
+// declares. Text fields have not changed between builds, so a table lacking one
+// was made by something else.
+func manticoreTableIsOurs(got manticoreShape) bool {
+	for _, c := range manticoreColumns {
+		if !c.fullText() {
+			continue
+		}
+		if _, ok := got.Columns[c.name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// legacyDocIDs reports whether the table holds documents but its state table has
+// no key secret: an older build wrote them under unkeyed FNV ids, which this
+// build would never overwrite or delete. One single-row read on each table, and
+// only at setup.
+func (m *ManticoreEngine) legacyDocIDs(ctx context.Context) (bool, error) {
+	var id int64
+	err := m.db.QueryRowContext(ctx, "SELECT id FROM "+m.cfg.Table+" LIMIT 1").Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("manticore: reading %s: %w", m.cfg.Table, err)
+	}
+	stateTable := manticoreStateTable(m.cfg.Table)
+	var secretHex string
+	err = m.db.QueryRowContext(ctx, "SELECT key_secret FROM "+stateTable+" WHERE id = ?", manticoreSecretID).Scan(&secretHex)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return true, nil
+	case err != nil:
+		// No key_secret column or no state table also mean an older build; any
+		// other error (a dropped connection) must not wipe a good table.
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown column") || strings.Contains(msg, "unknown local table") {
+			return true, nil
+		}
+		return false, fmt.Errorf("manticore: reading the key secret from %s: %w", stateTable, err)
+	}
+	raw, err := hex.DecodeString(secretHex)
+	return err != nil || len(raw) != 32, nil
+}
+
+// declaration is the column's type, with engine='columnar' when columnar is on
+// and the column is an attribute the server neither updates nor filters on
+// every disconnect.
+func (c manticoreColumn) declaration(columnar bool) string {
+	if !columnar || c.rowWise || c.fullText() {
+		return c.decl
+	}
+	return c.decl + " engine='columnar'"
+}
+
+// manticoreStorage names an attribute's storage for a drift message.
+func manticoreStorage(columnar bool) string {
+	if columnar {
+		return "columnar"
+	}
+	return "row-wise"
 }

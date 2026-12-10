@@ -1259,6 +1259,37 @@ func (m *MySQLEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, roo
 	return out, rows.Err()
 }
 
+func (m *MySQLEngine) ed3kFilesKeywords(ctx context.Context, files []ed3kFileRef) ([]Ed3kKeyword, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	var b strings.Builder
+	args := make([]any, 0, 2*len(files))
+	b.WriteString(`SELECT ` + ed3kMySQLKeywordCols + ` FROM ed3k_keywords WHERE (target, root) IN (`)
+	for i, f := range files {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?)")
+		args = append(args, f.Target[:], f.Root[:])
+	}
+	b.WriteByte(')')
+	rows, err := m.queryContext(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Ed3kKeyword
+	for rows.Next() {
+		r, err := scanEd3kKeyword(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (m *MySQLEngine) ed3kEachKeyword(ctx context.Context, now time.Time, fn func(Ed3kKeyword) error) error {
 	var last uint64
 	for {

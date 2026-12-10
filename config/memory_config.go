@@ -18,8 +18,7 @@ type MemoryConfig struct {
 	ShedAtPercent int `yaml:"shedAtPercent"`
 	// KeepPercent is the share of its bytes each cache keeps per shed, expired
 	// entries dropped first. Default 50.
-	KeepPercent    int `yaml:"keepPercent"`
-	keepPercentSet bool
+	KeepPercent int `yaml:"keepPercent"`
 	// GCPercent is the GC target (GOGC): the heap may grow this many percent past
 	// what the last cycle found live before the next cycle runs. 0 keeps the GOGC the
 	// process started with (100 when unset). Lower trades GC CPU for resident memory:
@@ -43,7 +42,7 @@ func setMemoryDefaults(c *MemoryConfig) error {
 	if c.ShedAtPercent == 0 {
 		c.ShedAtPercent = 80
 	}
-	if c.KeepPercent == 0 && !c.keepPercentSet {
+	if c.KeepPercent == 0 {
 		c.KeepPercent = 50
 	}
 	for _, p := range []struct {

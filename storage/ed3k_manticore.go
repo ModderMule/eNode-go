@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -788,9 +789,13 @@ func (m *ManticoreEngine) ed3kWriteLoop(src ed3kMirrorSource) {
 		if secret == nil {
 			return
 		}
-		for start := 0; start < len(batch); start += m.cfg.BatchSize {
-			chunk := batch[start:min(start+m.cfg.BatchSize, len(batch))]
-			if err := m.ed3kReplace(ctx, secret, chunk); err != nil {
+		// Mirror the files the batch touched from the database's kept records, not
+		// the queued ones: a store that took another publisher's place evicted a
+		// record whose document must go too. One read per chunk of files.
+		files := ed3kBatchFiles(batch)
+		for start := 0; start < len(files); start += m.cfg.BatchSize {
+			chunk := files[start:min(start+m.cfg.BatchSize, len(files))]
+			if err := m.ed3kSyncFiles(ctx, src, secret, chunk); err != nil {
 				if m.stopCtx.Err() == nil {
 					m.ed3k.ready.Store(false)
 					m.setError(fmt.Errorf("ed3k mirror write: %w", err))
@@ -827,4 +832,79 @@ func (m *ManticoreEngine) ed3kWriteLoop(src ed3kMirrorSource) {
 			return
 		}
 	}
+}
+
+// ed3kBatchFiles lists the distinct files of queued records, in queue order.
+func ed3kBatchFiles(batch []Ed3kKeyword) []ed3kFileRef {
+	seen := make(map[ed3kFileRef]struct{}, len(batch))
+	files := make([]ed3kFileRef, 0, len(batch))
+	for _, r := range batch {
+		f := ed3kFileRef{Target: r.Target, Root: r.Root}
+		if _, dup := seen[f]; dup {
+			continue
+		}
+		seen[f] = struct{}{}
+		files = append(files, f)
+	}
+	return files
+}
+
+// ed3kSyncFiles is ed3kSyncFile for many files at a fixed cost: one database
+// read of their kept records, one Manticore read of their documents, one REPLACE
+// per BatchSize records and one DELETE of the documents no longer kept (records
+// another publisher evicted, or that expired or were replaced).
+func (m *ManticoreEngine) ed3kSyncFiles(ctx context.Context, src ed3kMirrorSource, secret []byte, files []ed3kFileRef) error {
+	recs, err := src.ed3kFilesKeywords(ctx, files)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(recs); start += m.cfg.BatchSize {
+		if err := m.ed3kReplace(ctx, secret, recs[start:min(start+m.cfg.BatchSize, len(recs))]); err != nil {
+			return err
+		}
+	}
+	keep := make(map[uint64]struct{}, len(recs))
+	for _, r := range recs {
+		keep[m.ed3kDocID(r)] = struct{}{}
+	}
+	marks := make([]string, 0, len(files))
+	args := make([]any, 0, len(files))
+	for _, f := range files {
+		marks = append(marks, "?")
+		args = append(args, m.ed3kFileKey(f.Target, f.Root))
+	}
+	// Room for every document of these files with plenty to spare: a file keeps
+	// KeywordPlaces (3) records, so more than this means a broken mirror, which
+	// the next rebuild repairs.
+	limit := max(len(files)*16, 64)
+	q := fmt.Sprintf("SELECT id FROM %s WHERE file_key IN (%s) LIMIT %d OPTION max_matches=%d",
+		m.Ed3kTable(), strings.Join(marks, ","), limit, limit)
+	rctx, cancel := context.WithTimeout(ctx, manticoreWriteTimeout)
+	defer cancel()
+	rows, err := m.db.QueryContext(rctx, q, args...)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var id uint64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if _, ok := keep[id]; !ok {
+			stale = append(stale, strconv.FormatUint(id, 10))
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	_, err = m.db.ExecContext(rctx, "DELETE FROM "+m.Ed3kTable()+" WHERE id IN ("+strings.Join(stale, ",")+")")
+	return err
 }

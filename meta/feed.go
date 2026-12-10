@@ -50,6 +50,24 @@ type Feed struct {
 	capWarned  bool
 	caughtUp   bool
 
+	// Refill after a memory shed. Shed drops releases the cursor has already
+	// passed, so the stream would never send them again. Once refillDelay passes
+	// with no further shed, the stream is reopened from a snapshot (after_seq 0)
+	// in refill mode: the reset does not drop the rows held, every release the
+	// snapshot sends is stamped with gen, and snapshot_end removes the held ones it
+	// did not send. A shed during a refill caps it: only releases still held are
+	// updated, so the refill cannot grow the feed back under pressure.
+	refillMinDelay time.Duration
+	refillMaxDelay time.Duration
+	refillDelay    time.Duration
+	refillTimer    *time.Timer
+	lastRefill     time.Time
+	refillNext     bool
+	refilling      bool
+	refillCapped   bool
+	gen            uint32
+	cancelStream   context.CancelFunc
+
 	// Intern tables for repeated release/row strings.
 	indexers   []string
 	indexerMap map[string]uint16
@@ -75,6 +93,7 @@ type feedRelease struct {
 	kind       uint8
 	version    uint8
 	live       bool
+	gen        uint32 // Feed.gen when last sent; a refill sweeps older ones
 	bytes      int64
 	rows       []feedRow
 }
@@ -133,6 +152,9 @@ func NewFeed(network string, client metav1connect.MetaIngestClient, maxRows int,
 		types:      []string{""},
 		typeMap:    map[string]uint16{"": 0},
 		idx:        newFeedIndex(),
+
+		refillMinDelay: feedRefillMinDelay,
+		refillMaxDelay: feedRefillMaxDelay,
 	}
 	return f
 }
@@ -142,13 +164,33 @@ func NewFeed(network string, client metav1connect.MetaIngestClient, maxRows int,
 // held keep answering searches.
 func (f *Feed) Run(ctx context.Context) {
 	wait := f.minWait
+	defer func() {
+		f.mu.Lock()
+		f.cancelStream = nil
+		if f.refillTimer != nil {
+			f.refillTimer.Stop()
+		}
+		f.mu.Unlock()
+	}()
 	for {
-		received, err := f.subscribe(ctx)
+		sctx, cancel := context.WithCancel(ctx)
+		f.mu.Lock()
+		f.cancelStream = cancel
+		f.mu.Unlock()
+		received, err := f.subscribe(sctx)
+		cancel()
 		if ctx.Err() != nil {
 			return
 		}
 		if received {
 			wait = f.minWait
+		}
+		f.mu.RLock()
+		refill := f.refillNext
+		f.mu.RUnlock()
+		if refill {
+			// Closed by refillDue: reopen at once from a snapshot.
+			continue
 		}
 		logging.Warnf("meta feed %s: stream ended (%v), reconnecting in %s", f.network, err, wait)
 		select {
@@ -267,6 +309,7 @@ func (f *Feed) Shed(keep float64) int64 {
 	}
 	if keep == 0 {
 		f.resetLocked()
+		f.shedRefillLocked()
 		return before
 	}
 
@@ -303,6 +346,7 @@ func (f *Feed) Shed(keep float64) int64 {
 		*rel = feedRelease{}
 	}
 	f.compactLocked()
+	f.shedRefillLocked()
 	after := f.totalBytesLocked()
 	if before > after {
 		return before - after
@@ -328,13 +372,21 @@ func (f *Feed) Stats() FeedStats {
 // subscribe runs one stream to its end. It reports whether any message arrived, so
 // a stream that worked for a while resets the backoff.
 func (f *Feed) subscribe(ctx context.Context) (bool, error) {
-	f.mu.RLock()
+	f.mu.Lock()
 	after := f.cursor
-	if f.inSnapshot {
-		// The stream broke inside a snapshot. Ask for the whole snapshot again.
+	if f.refillNext {
+		f.refillNext = false
+		f.refilling = true
+		f.refillCapped = false
+		logging.Infof("meta feed %s: refilling from a snapshot after a memory shed (%d releases held)",
+			f.network, f.liveReleases)
+	}
+	if f.inSnapshot || f.refilling {
+		// The stream broke inside a snapshot, or a refill is due or unfinished.
+		// Ask for the whole snapshot again.
 		after = 0
 	}
-	f.mu.RUnlock()
+	f.mu.Unlock()
 
 	stream, err := f.client.Subscribe(ctx, &metav1.SubscribeRequest{AfterSeq: after, Subscriber: "eNode-go"})
 	if err != nil {
@@ -368,13 +420,23 @@ func (f *Feed) apply(msg *metav1.SubscribeResponse) {
 	defer f.mu.Unlock()
 
 	if msg.GetReset_() {
-		logging.Infof("meta feed %s: reset, dropping %d rows for a fresh snapshot", f.network, f.rows)
-		f.resetLocked()
+		if f.refilling {
+			// Keep answering from the rows held; snapshot_end sweeps the stale ones.
+			f.gen++
+		} else {
+			logging.Infof("meta feed %s: reset, dropping %d rows for a fresh snapshot", f.network, f.rows)
+			f.resetLocked()
+		}
 		f.inSnapshot = true
 		f.capWarned = false
 	}
 	for _, change := range msg.GetChanges() {
 		id := change.GetCatalogId()
+		if f.refillCapped && change.GetOp() == metav1.ChangeOp_CHANGE_OP_UPSERT {
+			if _, held := f.byID[id]; !held {
+				continue
+			}
+		}
 		f.removeLocked(id)
 		if change.GetOp() != metav1.ChangeOp_CHANGE_OP_UPSERT {
 			continue
@@ -383,6 +445,9 @@ func (f *Feed) apply(msg *metav1.SubscribeResponse) {
 	}
 	if msg.GetSnapshotEnd() {
 		f.inSnapshot = false
+		if f.refilling {
+			f.finishRefillLocked()
+		}
 	}
 	if msg.GetCursor() > f.cursor {
 		f.cursor = msg.GetCursor()
@@ -470,6 +535,7 @@ func (f *Feed) addLocked(id string, entries []*metav1.MetaEntry) {
 		sources:   base.Sources,
 		completed: base.Completed,
 		live:      true,
+		gen:       f.gen,
 		rows:      make([]feedRow, 0, len(files)),
 	}
 	if bm != nil {
@@ -984,4 +1050,69 @@ func feedAlnumRuns(lower string) []string {
 		runs = append(runs, lower[start:])
 	}
 	return runs
+}
+
+// Refill delays after a shed: the first refill waits feedRefillMinDelay with no
+// further shed; a shed soon after a refill doubles the wait, up to
+// feedRefillMaxDelay, so a heap that keeps running high is not refilled over and
+// over.
+const (
+	feedRefillMinDelay = 10 * time.Minute
+	feedRefillMaxDelay = 6 * time.Hour
+)
+
+// shedRefillLocked schedules a refill after a shed dropped releases. Every shed
+// pushes the refill back by the full delay. A shed during a refill caps it.
+func (f *Feed) shedRefillLocked() {
+	if f.refilling {
+		f.refillCapped = true
+	}
+	now := time.Now()
+	switch {
+	case f.refillDelay == 0:
+		f.refillDelay = f.refillMinDelay
+	case !f.lastRefill.IsZero() && now.Sub(f.lastRefill) < 2*f.refillDelay:
+		f.refillDelay = min(f.refillDelay*2, f.refillMaxDelay)
+	case !f.lastRefill.IsZero() && now.Sub(f.lastRefill) > f.refillMaxDelay:
+		f.refillDelay = f.refillMinDelay
+	}
+	if f.refillTimer == nil {
+		f.refillTimer = time.AfterFunc(f.refillDelay, f.refillDue)
+		return
+	}
+	f.refillTimer.Reset(f.refillDelay)
+}
+
+// refillDue closes the stream so Run reopens it from a snapshot in refill mode.
+func (f *Feed) refillDue() {
+	f.mu.Lock()
+	if f.refilling || f.cancelStream == nil {
+		f.mu.Unlock()
+		return
+	}
+	f.refillNext = true
+	cancel := f.cancelStream
+	f.mu.Unlock()
+	cancel()
+}
+
+// finishRefillLocked ends a refill at snapshot_end: a release held from before
+// that the snapshot did not send is gone upstream and is removed.
+func (f *Feed) finishRefillLocked() {
+	// Collected first: removeLocked may compact, which renumbers releases.
+	var stale []string
+	for id, relID := range f.byID {
+		if rel := &f.releases[relID]; rel.live && rel.gen != f.gen {
+			stale = append(stale, id)
+		}
+	}
+	for _, id := range stale {
+		f.removeLocked(id)
+	}
+	swept := len(stale)
+	logging.Infof("meta feed %s: refill done, %d releases / %d rows held, %d gone upstream (capped=%v)",
+		f.network, f.liveReleases, f.rows, swept, f.refillCapped)
+	f.refilling = false
+	f.refillCapped = false
+	f.lastRefill = time.Now()
 }

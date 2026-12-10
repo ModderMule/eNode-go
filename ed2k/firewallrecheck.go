@@ -120,6 +120,7 @@ func (c *tcpClient) promoteSession(port uint16, promote bool) {
 			c.v6ProbeGen++
 		}
 	}
+	c.idNoticePending = true
 	info := c.info
 	c.infoMu.Unlock()
 	if info.ID != old.ID || info.Port != old.Port {
@@ -141,12 +142,54 @@ func (c *tcpClient) promoteSession(port uint16, promote bool) {
 		logging.Infof("firewall recheck moved port remote=%s id=%d lowID=%t port=%d->%d",
 			c.remoteHost(), info.ID, info.LowID, old.Port, info.Port)
 	}
+	c.sendIDChangeNotice()
+}
+
+// sendIDChangeNotice writes OP_IDCHANGE with the session's current ID and clears
+// idNoticePending. Holding writeMu is what matters: until ParkSessions holds it
+// the socket and keystream are still this process's, even with parking set. Once
+// the session is handed off the pending flag went with its state, and the
+// successor sends the notice instead.
+func (c *tcpClient) sendIDChangeNotice() {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.handedOff.Load() || c.server.parking.Load() != nil {
+	if c.handedOff.Load() {
 		return
 	}
-	if packet := c.buildIDChange(info.ID); packet != nil {
+	c.infoMu.Lock()
+	pending := c.idNoticePending
+	c.idNoticePending = false
+	id := c.info.ID
+	c.infoMu.Unlock()
+	if !pending {
+		return
+	}
+	if packet := c.buildIDChange(id); packet != nil {
 		_ = c.writeRawLocked(packet.Bytes())
 	}
+}
+
+// sendIdentNotice is sendIDChangeNotice for the OP_SERVERIDENT that carries an
+// IPv6 dial-back verdict.
+func (c *tcpClient) sendIdentNotice() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handedOff.Load() {
+		return
+	}
+	c.infoMu.Lock()
+	pending := c.identNoticePending
+	c.identNoticePending = false
+	c.infoMu.Unlock()
+	if !pending {
+		return
+	}
+	_ = c.writePacketLocked(c.buildServerIdent(nil))
+}
+
+// sendPendingNotices sends what a predecessor changed but could not announce
+// before the handover froze the session.
+func (c *tcpClient) sendPendingNotices() {
+	c.sendIDChangeNotice()
+	c.sendIdentNotice()
 }

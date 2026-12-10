@@ -6,7 +6,7 @@ import (
 )
 
 func TestManticoreCreateStatement(t *testing.T) {
-	got := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions)
+	got := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions, false)
 	t.Logf("output: %s", got)
 	if !strings.HasPrefix(got, "CREATE TABLE IF NOT EXISTS enode_sources (name text, title text, ") ||
 		!strings.HasSuffix(got, "pass uint) "+DefaultManticoreTableOptions) {
@@ -65,5 +65,58 @@ func TestParseManticoreSettings(t *testing.T) {
 	t.Logf("output: %v", got)
 	if got["min_infix_len"] != "2" || got["ngram_chars"] != "cont" || len(got) != 3 {
 		t.Fatalf("parsed %v", got)
+	}
+}
+
+func TestManticoreCreateStatementColumnar(t *testing.T) {
+	got := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions, true)
+	t.Logf("output: %s", got)
+	for _, c := range manticoreColumns {
+		columnar := strings.Contains(got, c.name+" "+c.decl+" engine='columnar'")
+		want := !c.rowWise && !c.fullText()
+		if columnar != want {
+			t.Fatalf("column %s columnar=%v, want %v", c.name, columnar, want)
+		}
+	}
+	if strings.Contains(got, ") engine=") {
+		t.Fatal("columnar must not be table-wide: Manticore cannot UPDATE a columnar attribute")
+	}
+}
+
+func TestCompareManticoreTableStorage(t *testing.T) {
+	shape := func(columnar bool) manticoreShape {
+		s := manticoreShape{Columns: map[string]manticoreDescribed{}, Settings: map[string]string{}}
+		for _, c := range manticoreColumns {
+			d := manticoreDescribed{Type: c.decl}
+			if c.fullText() {
+				d.Properties = []string{"indexed", "stored"}
+			} else if columnar && !c.rowWise {
+				d.Properties = []string{"columnar", "fast_fetch"}
+			}
+			s.Columns[c.name] = d
+		}
+		return s
+	}
+	_, problems := compareManticoreTable(shape(true), shape(true))
+	t.Logf("input: columnar vs columnar, output: problems=%v", problems)
+	if len(problems) != 0 {
+		t.Fatalf("a current columnar table drifted: %v", problems)
+	}
+	_, problems = compareManticoreTable(shape(true), shape(false))
+	t.Logf("input: want columnar, have row-wise, output: problems=%v", problems)
+	if len(problems) == 0 {
+		t.Fatal("turning columnar on is not migrated")
+	}
+	_, problems = compareManticoreTable(shape(false), shape(true))
+	t.Logf("input: want row-wise, have columnar, output: problems=%v", problems)
+	if len(problems) == 0 {
+		t.Fatal("turning columnar off is not migrated")
+	}
+	wholeTable := shape(true)
+	wholeTable.Columns["online"] = manticoreDescribed{Type: "bool", Properties: []string{"columnar", "fast_fetch"}}
+	_, problems = compareManticoreTable(shape(true), wholeTable)
+	t.Logf("input: columnar online attribute, output: problems=%v", problems)
+	if len(problems) != 1 {
+		t.Fatalf("a columnar online attribute (whole-table columnar) is not migrated: %v", problems)
 	}
 }
