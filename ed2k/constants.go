@@ -582,7 +582,7 @@ const (
 )
 
 const (
-	ENodeVersionStr = "v0.5.34"
+	ENodeVersionStr = "v0.5.35"
 	ENodeVersionInt = 0x00000003
 	ENodeName       = "eNode-go"
 
