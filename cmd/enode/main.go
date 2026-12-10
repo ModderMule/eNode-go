@@ -170,6 +170,10 @@ func run(ctx context.Context, configPath string) error {
 	storageCfg := cfg.StorageEngineConfig()
 	storageCfg.Manticore.Recreate = reindexManticore
 	storageCfg.KeepOnline = inherited
+	// The predecessor serves from the same database until the takeover commits, and
+	// waits only handoff.DefaultTimeouts.Ready for this process to boot: schema
+	// migrations run after takeOver below, not in Init.
+	storageCfg.DeferMigrations = inherited
 	engine, err := storage.NewEngine(storageCfg)
 	if err != nil {
 		return fmt.Errorf("storage engine create failed: %w", err)
@@ -785,6 +789,8 @@ func run(ctx context.Context, configPath string) error {
 		if err := takeOver(deps); err != nil {
 			return err
 		}
+		// The predecessor has let go: what Init deferred may reshape tables now.
+		go storage.RunDeferredMigrations(ctx, engine)
 		// systemd follows the service to this process; see docs/server-handoff.md.
 		sdNotify(fmt.Sprintf("MAINPID=%d\nREADY=1", os.Getpid()))
 	} else {

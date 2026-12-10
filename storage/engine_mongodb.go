@@ -40,6 +40,9 @@ type MongoConfig struct {
 	// KeepOnline skips Init's reset of the previous run's online flags; see
 	// Config.KeepOnline.
 	KeepOnline bool
+	// DeferMigrations leaves Init's index pass (creates and obsolete drops) to
+	// RunDeferredMigrations; see Config.DeferMigrations.
+	DeferMigrations bool
 }
 
 type MongoDBEngine struct {
@@ -57,6 +60,9 @@ type MongoDBEngine struct {
 	offered   map[string]int
 	// offerSeq numbers the chunks addFilesChunk writes; see offerMark.
 	offerSeq atomic.Int64
+	// indexesDeferred is set when Init left the index pass to
+	// RunDeferredMigrations (MongoConfig.DeferMigrations).
+	indexesDeferred atomic.Bool
 	// sessions keeps a Connect from running into the middle of a Disconnect of the
 	// same user; see hashGate.
 	sessions hashGate
@@ -148,24 +154,25 @@ func (m *MongoDBEngine) Init() error {
 		}
 	}
 
-	// Its own deadline: one listIndexes per collection, plus a create or drop only
-	// where the database differs from mongoIndexes. Building a new index on a
-	// large collection after an upgrade takes far longer than one operation's
-	// timeout, so the pass gets mongoIndexMigrationTimeout; a current database
-	// only pays the listIndexes calls.
-	indexCtx, indexCancel := context.WithTimeout(context.Background(), mongoIndexMigrationTimeout)
-	created, dropped, err := m.ensureIndexes(indexCtx)
-	indexCancel()
-	if len(created) > 0 {
-		logging.Infof("mongodb: created indexes %s", strings.Join(created, ", "))
+	if m.cfg.DeferMigrations {
+		// A handover successor: the predecessor still serves from these
+		// collections, and an index build would hold up the takeover past its
+		// deadline.
+		m.indexesDeferred.Store(true)
+		logging.Infof("mongodb: the index pass runs once the handover completes")
+		return nil
 	}
-	if len(dropped) > 0 {
-		logging.Infof("mongodb: dropped obsolete indexes %s", strings.Join(dropped, ", "))
-	}
-	if err != nil {
-		logging.Errorf("mongodb ensure indexes failed: %v", err)
-	}
+	m.syncIndexes(context.Background())
 	return nil
+}
+
+// RunDeferredMigrations runs the index pass Init left pending
+// (MongoConfig.DeferMigrations).
+func (m *MongoDBEngine) RunDeferredMigrations(ctx context.Context) {
+	if !m.indexesDeferred.Swap(false) || m.db == nil {
+		return
+	}
+	m.syncIndexes(ctx)
 }
 
 func (m *MongoDBEngine) Close() error {
@@ -2623,4 +2630,24 @@ func mongoNumericField(tag uint8) (field string, needsFile, ok bool) {
 		return "length", false, true
 	}
 	return "", false, false
+}
+
+// syncIndexes runs ensureIndexes and logs what it changed. Its own deadline: one
+// listIndexes per collection, plus a create or drop only where the database
+// differs from mongoIndexes. Building a new index on a large collection after an
+// upgrade takes far longer than one operation's timeout, so the pass gets
+// mongoIndexMigrationTimeout; a current database only pays the listIndexes calls.
+func (m *MongoDBEngine) syncIndexes(ctx context.Context) {
+	indexCtx, indexCancel := context.WithTimeout(ctx, mongoIndexMigrationTimeout)
+	created, dropped, err := m.ensureIndexes(indexCtx)
+	indexCancel()
+	if len(created) > 0 {
+		logging.Infof("mongodb: created indexes %s", strings.Join(created, ", "))
+	}
+	if len(dropped) > 0 {
+		logging.Infof("mongodb: dropped obsolete indexes %s", strings.Join(dropped, ", "))
+	}
+	if err != nil {
+		logging.Errorf("mongodb ensure indexes failed: %v", err)
+	}
 }

@@ -72,6 +72,10 @@ type ManticoreConfig struct {
 	Recreate bool
 	// KeepOnline skips setup's reset of online=1 rows during a graceful handover.
 	KeepOnline bool
+	// DeferMigrations keeps setup from recreating or altering a table an older
+	// build made until RunDeferredMigrations; see Config.DeferMigrations.
+	// Meanwhile the index stays down and searches run on the database.
+	DeferMigrations bool
 }
 
 // Defaults for the ManticoreConfig fields left zero.
@@ -161,6 +165,11 @@ type ManticoreEngine struct {
 
 	// up is set once the table is checked; nothing is written before.
 	up atomic.Bool
+	// migrationsDeferred is set from ManticoreConfig.DeferMigrations until
+	// RunDeferredMigrations; while set, setup refuses to reshape a table with
+	// errManticoreMigrationDeferred. migrateNow wakes retrySetup when it clears.
+	migrationsDeferred atomic.Bool
+	migrateNow         chan struct{}
 	// ready is set once a reconcile pass has finished on the table, in this run or
 	// an earlier one (the state table remembers); until then every search runs on
 	// the database.
@@ -316,7 +325,9 @@ func NewManticoreEngine(inner Engine, cfg ManticoreConfig) (*ManticoreEngine, er
 		stop:             make(chan struct{}),
 		stopCtx:          stopCtx,
 		stopCancel:       stopCancel,
+		migrateNow:       make(chan struct{}, 1),
 	}
+	m.migrationsDeferred.Store(cfg.DeferMigrations)
 	_, _ = rand.Read(m.keySecret[:])
 	return m, nil
 }
@@ -352,7 +363,11 @@ func (m *ManticoreEngine) Init() error {
 	if errors.Is(err, ErrManticoreSchemaDrift) {
 		return err
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, errManticoreMigrationDeferred):
+		m.setError(err)
+		logging.Infof("manticore: %v; searches run on the database until then", err)
+	case err != nil:
 		m.setError(err)
 		logging.Warnf("manticore: %v; searches run on the database until it is reachable", err)
 	}
@@ -372,6 +387,25 @@ func (m *ManticoreEngine) Close() error {
 		_ = m.db.Close()
 	})
 	return m.Engine.Close()
+}
+
+// RunDeferredMigrations lets setup reshape the table (ManticoreConfig.
+// DeferMigrations) and wakes the retry loop that waits on it, which recreates the
+// table and starts its refill from the database; then it runs the database
+// engine's deferred migrations. The index goes first: its refill is background
+// work, while a database index build can take hours.
+func (m *ManticoreEngine) RunDeferredMigrations(ctx context.Context) {
+	if m.migrationsDeferred.Swap(false) {
+		select {
+		case m.migrateNow <- struct{}{}:
+		default:
+		}
+		if m.up.Load() {
+			// The search table needed nothing, but the ed3k mirror may have.
+			m.ed3kOnSetup()
+		}
+	}
+	RunDeferredMigrations(ctx, m.Engine)
 }
 
 func (m *ManticoreEngine) AddFile(file File, info ClientInfo) {
@@ -628,6 +662,9 @@ func (m *ManticoreEngine) setup(ctx context.Context) error {
 		return fmt.Errorf("connecting to %s: %w", m.cfg.DSN, err)
 	}
 	if m.cfg.Recreate {
+		if m.migrationsDeferred.Load() {
+			return fmt.Errorf("%w (-reindex-manticore)", errManticoreMigrationDeferred)
+		}
 		if err := m.recreateTable(ctx); err != nil {
 			return err
 		}
@@ -866,6 +903,7 @@ func (m *ManticoreEngine) retrySetup() bool {
 		case <-m.stop:
 			return false
 		case <-ticker.C:
+		case <-m.migrateNow:
 		}
 		ctx, cancel := context.WithTimeout(m.stopCtx, manticoreSetupTimeout)
 		err := m.setup(ctx)
@@ -879,6 +917,9 @@ func (m *ManticoreEngine) retrySetup() bool {
 			m.setError(err)
 			logging.Errorf("%v; searches keep running on the database", err)
 			return false
+		case errors.Is(err, errManticoreMigrationDeferred):
+			m.setError(err)
+			continue
 		}
 		if m.stopCtx.Err() != nil {
 			return false

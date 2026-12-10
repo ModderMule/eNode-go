@@ -142,8 +142,33 @@ handover.
 | Engine | What crosses | Successor's `Init` |
 |---|---|---|
 | `memory` | Everything: files (including those with no source), every source in offer order, the clients with their StoreIDs, and the StoreID counter. Streamed from the predecessor under its read lock. | `LoadSnapshot` is skipped: the handover is newer and has the sources a snapshot lacks. |
-| `mysql`, `mongodb` | Only the per-session offered counts that `files.softLimit` is checked against. The rows stay in the database. | Does not reset the online flags (`storage.Config.KeepOnline`). The rows belong to live sessions. |
-| + `manticore` | Whatever the wrapped engine sends. The index holds nothing per session. | As the wrapped engine. |
+| `mysql`, `mongodb` | Only the per-session offered counts that `files.softLimit` is checked against. The rows stay in the database. | Does not reset the online flags (`storage.Config.KeepOnline`). The rows belong to live sessions. Defers schema migrations (see below). |
+| + `manticore` | Whatever the wrapped engine sends. The index holds nothing per session. | As the wrapped engine. Defers a table recreate or column add (see below). |
+
+#### Schema migrations wait for the commit
+
+A successor never migrates the schema in `Init` (`storage.Config.DeferMigrations`). The
+predecessor serves from the same database and the same Manticore until the handover
+commits, and waits only `handoff.DefaultTimeouts.Ready` (5 minutes) for the successor
+to boot. An index build on a large table can outlast that. The predecessor would then
+kill the successor and abort its `ALTER`, and every later update would run into the same
+timeout. A Manticore table recreated during the handover would also leave the
+predecessor searching a table that no longer exists.
+
+So `Init` only records what it would change:
+
+- **MySQL:** the `ALTER TABLE … ADD KEY / DROP INDEX` statements from `mysqlIndexChanges`.
+- **MongoDB:** the whole index pass (`ensureIndexes`).
+- **Manticore:** a drifted or legacy-id table, columns to add, `-reindex-manticore`, and
+  an ed3k mirror table of an older format. The index stays down meanwhile, as it does
+  while Manticore is unreachable, so searches run on the database.
+
+Once `takeOver` has committed, `run` starts `storage.RunDeferredMigrations` on a
+goroutine of its own. Manticore goes first: its retry loop wakes, recreates the table
+and refills it in the background. The database migrations follow. They are online
+(`ALGORITHM=INPLACE, LOCK=NONE`; MongoDB builds indexes online), and the server serves
+while they run. A shutdown or another handover cancels them, and the next process plans
+them again from the schema as it is then.
 
 Once committed, and before any restored session reads or a new login is accepted, the
 successor takes offline every client still online that none of its sessions holds

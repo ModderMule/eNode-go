@@ -18,6 +18,10 @@ import (
 // the one this build creates in a way only a rebuild repairs.
 var ErrManticoreSchemaDrift = errors.New("manticore: table does not match this build")
 
+// errManticoreMigrationDeferred is setup's answer, while ManticoreConfig.
+// DeferMigrations holds, for a table it would have to recreate or alter.
+var errManticoreMigrationDeferred = errors.New("manticore: the table migration waits for the handover to complete")
+
 // manticoreColumn is one column of the search table.
 type manticoreColumn struct {
 	name string
@@ -229,6 +233,9 @@ func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 			return fmt.Errorf("%w (%s: %s). Start once with -reindex-manticore to recreate it",
 				ErrManticoreSchemaDrift, m.cfg.Table, strings.Join(problems, "; "))
 		}
+		if m.migrationsDeferred.Load() {
+			return fmt.Errorf("%w (%s)", errManticoreMigrationDeferred, strings.Join(problems, "; "))
+		}
 		return m.migrateTable(ctx, strings.Join(problems, "; "))
 	}
 	legacy, err := m.legacyDocIDs(ctx)
@@ -236,10 +243,16 @@ func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 		return err
 	}
 	if legacy {
+		if m.migrationsDeferred.Load() {
+			return fmt.Errorf("%w (documents use the unkeyed ids of an older build)", errManticoreMigrationDeferred)
+		}
 		return m.migrateTable(ctx, "documents use the unkeyed ids of an older build")
 	}
 	if len(add) == 0 {
 		return nil
+	}
+	if m.migrationsDeferred.Load() {
+		return fmt.Errorf("%w (%d column(s) to add)", errManticoreMigrationDeferred, len(add))
 	}
 	// An attribute starts out empty rather than wrong, so the table stays usable
 	// while the next reconcile pass fills it.

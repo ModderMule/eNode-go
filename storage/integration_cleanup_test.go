@@ -825,3 +825,47 @@ func assertMongoCountersAfterSweep(t *testing.T, engine *MongoDBEngine, files []
 	}
 	t.Logf("output: %d of %d files have sources=1 and the live client's address", len(files)-wrong, len(files))
 }
+
+// TestMongoDefersIndexPass: a handover successor (DeferMigrations) skips the index
+// pass at Init, and RunDeferredMigrations runs it.
+func TestMongoDefersIndexPass(t *testing.T) {
+	requireIntegration(t)
+	first := startMongoEngine(t, "enode_indexes_defer")
+	ctx, cancel := contextWithTimeout(first)
+	defer cancel()
+	sources := first.db.Collection("sources").Indexes()
+	if err := sources.DropAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("input: sources indexes dropped, successor with DeferMigrations=true")
+
+	succ, err := NewMongoDBEngine(MongoConfig{
+		URI: first.cfg.URI, Database: first.cfg.Database, Timeout: 10 * time.Second,
+		KeepOnline: true, DeferMigrations: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := succ.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = succ.Close() })
+	count := func() int {
+		specs, err := sources.ListSpecifications(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(specs)
+	}
+	deferred := count()
+	t.Logf("output: sources indexes after a deferred Init: %d", deferred)
+	if deferred != 1 { // _id only
+		t.Fatalf("%d sources indexes after a deferred Init, want only _id", deferred)
+	}
+	succ.RunDeferredMigrations(context.Background())
+	after := count()
+	t.Logf("output: sources indexes after RunDeferredMigrations: %d", after)
+	if after <= 1 {
+		t.Fatal("RunDeferredMigrations created no index")
+	}
+}

@@ -293,6 +293,51 @@ func TestManticoreMigratesDrift(t *testing.T) {
 	}
 }
 
+// TestManticoreDefersDriftMigration: a handover successor (DeferMigrations) leaves
+// a drifted table and its documents alone, since the predecessor still searches
+// it, and recreates it once RunDeferredMigrations lets it.
+func TestManticoreDefersDriftMigration(t *testing.T) {
+	requireIntegration(t)
+	dsn := startManticore(t)
+	m, err := NewManticoreEngine(NewMemoryEngine(), ManticoreConfig{Enabled: true, DSN: dsn, DeferMigrations: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.db.Close()
+	if _, err := m.db.Exec(manticoreCreateStatement(m.cfg.Table, "min_infix_len='3'", false)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.db.Exec("INSERT INTO " + m.cfg.Table + " (id, name) VALUES (1, 'predecessor')"); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("input: drifted table with 1 document, DeferMigrations=true")
+
+	err = m.setup(t.Context())
+	t.Logf("output: setup while deferred: %v", err)
+	if !errors.Is(err, errManticoreMigrationDeferred) {
+		t.Fatalf("setup on a drifted table while deferred: %v, want errManticoreMigrationDeferred", err)
+	}
+	var kept int
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM " + m.cfg.Table).Scan(&kept); err != nil {
+		t.Fatalf("the table is gone while deferred: %v", err)
+	}
+	if kept != 1 || m.up.Load() {
+		t.Fatalf("while deferred: %d documents (want 1), up=%v (want false)", kept, m.up.Load())
+	}
+
+	m.RunDeferredMigrations(t.Context())
+	if err := m.setup(t.Context()); err != nil {
+		t.Fatalf("setup after RunDeferredMigrations: %v, want it migrated", err)
+	}
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM " + m.cfg.Table).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("output: documents after the deferred migration: %d, up=%v", kept, m.up.Load())
+	if kept != 0 || !m.up.Load() {
+		t.Fatalf("after RunDeferredMigrations: %d documents (want the table recreated), up=%v", kept, m.up.Load())
+	}
+}
+
 // TestManticoreReadyNeedsFinishedPass: a table holding documents is not searched
 // until a pass has finished on it, so a restart halfway through the first fill
 // does not answer searches from a partial index. The record survives a restart

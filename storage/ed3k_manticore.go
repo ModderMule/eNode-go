@@ -378,6 +378,9 @@ func (m *ManticoreEngine) ed3kCreateTable(ctx context.Context) error {
 		return fmt.Errorf("connecting to %s: %w", m.cfg.DSN, err)
 	}
 	if m.cfg.Recreate || m.ed3kOldTable(ctx) {
+		if m.migrationsDeferred.Load() {
+			return fmt.Errorf("%w (%s)", errManticoreMigrationDeferred, m.Ed3kTable())
+		}
 		if _, err := m.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+m.Ed3kTable()); err != nil {
 			return fmt.Errorf("manticore: dropping %s: %w", m.Ed3kTable(), err)
 		}

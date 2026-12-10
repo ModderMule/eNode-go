@@ -57,6 +57,9 @@ type MySQLConfig struct {
 	// KeepOnline skips Init's reset of the previous run's online flags; see
 	// Config.KeepOnline.
 	KeepOnline bool
+	// DeferMigrations leaves the index changes Init finds pending until
+	// RunDeferredMigrations; see Config.DeferMigrations.
+	DeferMigrations bool
 	// Dialect selects the full-text search strategy. DialectMariaDB (the default
 	// when empty) uses a plain word-based FULLTEXT index and word-prefix matching,
 	// which both MariaDB 10.0.5+ and MySQL 5.6.4+ support. DialectMySQL uses the
@@ -96,6 +99,10 @@ type MySQLEngine struct {
 	ed3kState mysqlEd3k
 	// noReturning is set if the server rejects MariaDB's INSERT ... RETURNING syntax.
 	noReturning atomic.Bool
+	// deferredMu guards deferredIndexes: the ALTERs Init found pending and left for
+	// RunDeferredMigrations (MySQLConfig.DeferMigrations).
+	deferredMu      sync.Mutex
+	deferredIndexes []string
 }
 
 func NewMySQLEngine(cfg MySQLConfig) (*MySQLEngine, error) {
@@ -239,7 +246,7 @@ func (m *MySQLEngine) Init() error {
 	ctx, cancel := context.WithTimeout(context.Background(), startupResetTimeout)
 	defer cancel()
 	// Create the schema on first connect (the clients table absent); an existing
-	// schema only gets the index changes later builds made (migrateIndexes), so a
+	// schema only gets the index changes later builds made (planIndexMigration), so a
 	// partially-created schema is otherwise left untouched.
 	if err := m.ensureSchema(ctx, db); err != nil {
 		_ = db.Close()
@@ -266,6 +273,32 @@ func (m *MySQLEngine) Init() error {
 	}
 	m.db = db
 	return nil
+}
+
+// RunDeferredMigrations applies the index changes Init left pending
+// (MySQLConfig.DeferMigrations). It plans them again first: the predecessor
+// shared the database, and the schema is whatever it is now.
+func (m *MySQLEngine) RunDeferredMigrations(ctx context.Context) {
+	m.deferredMu.Lock()
+	pending := len(m.deferredIndexes) > 0
+	m.deferredIndexes = nil
+	m.deferredMu.Unlock()
+	if !pending || m.db == nil {
+		return
+	}
+	mctx, cancel := context.WithTimeout(ctx, mysqlIndexMigrationTimeout)
+	defer cancel()
+	stmts, err := planIndexMigration(mctx, m.db)
+	if err == nil {
+		err = applyIndexMigration(mctx, m.db, stmts)
+	}
+	if err != nil {
+		logging.Errorf("mysql: deferred schema migration failed: %v; the next start retries it", err)
+		return
+	}
+	if len(stmts) > 0 {
+		logging.Infof("mysql: deferred schema migration done")
+	}
 }
 
 func (m *MySQLEngine) Close() error {
@@ -1717,10 +1750,23 @@ func (m *MySQLEngine) ensureSchema(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("mysql schema check failed: %w", err)
 	}
 	if n > 0 {
+		stmts, err := planIndexMigration(ctx, db)
+		if err != nil || len(stmts) == 0 {
+			return err
+		}
+		if m.cfg.DeferMigrations {
+			// A handover successor: the predecessor still serves from these tables,
+			// and an index build would hold up the takeover past its deadline.
+			m.deferredMu.Lock()
+			m.deferredIndexes = stmts
+			m.deferredMu.Unlock()
+			logging.Infof("mysql: %d schema index change(s) pending; they run once the handover completes", len(stmts))
+			return nil
+		}
 		// An index build on a large table can outlast startupResetTimeout.
 		mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), mysqlIndexMigrationTimeout)
 		defer mcancel()
-		return m.migrateIndexes(mctx, db)
+		return applyIndexMigration(mctx, db, stmts)
 	}
 	if err := m.applySchema(ctx); err != nil {
 		return err
@@ -2308,49 +2354,55 @@ var mysqlIndexChanges = []mysqlIndexChange{
 	{table: "sources", name: "complete"},
 }
 
-// migrateIndexes adds the indexes an existing schema lacks and drops the ones
-// this build replaced. One information_schema read decides it, so a current
-// schema costs a single query at startup and is never altered. The ALTERs run
-// online (INPLACE, no lock) but take a while on a large table; they run once.
-func (m *MySQLEngine) migrateIndexes(ctx context.Context, db *sql.DB) error {
+// planIndexMigration returns the ALTERs that add the indexes an existing schema
+// lacks and drop the ones this build replaced, in mysqlIndexChanges order. One
+// information_schema read decides it, so a current schema costs a single query
+// at startup and is never altered.
+func planIndexMigration(ctx context.Context, db *sql.DB) ([]string, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT DISTINCT table_name, index_name FROM information_schema.statistics
 		 WHERE table_schema = DATABASE() AND table_name IN ('files', 'sources')`)
 	if err != nil {
-		return fmt.Errorf("mysql index check failed: %w", err)
+		return nil, fmt.Errorf("mysql index check failed: %w", err)
 	}
 	have := map[string]bool{}
 	for rows.Next() {
 		var table, name string
 		if err := rows.Scan(&table, &name); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("mysql index check failed: %w", err)
+			return nil, fmt.Errorf("mysql index check failed: %w", err)
 		}
 		have[strings.ToLower(table)+"."+strings.ToLower(name)] = true
 	}
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("mysql index check failed: %w", err)
+		return nil, fmt.Errorf("mysql index check failed: %w", err)
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("mysql index check failed: %w", err)
+		return nil, fmt.Errorf("mysql index check failed: %w", err)
 	}
+	var stmts []string
 	for _, c := range mysqlIndexChanges {
 		exists := have[c.table+"."+strings.ToLower(c.name)]
-		var stmt string
 		switch {
 		case c.columns != "" && !exists:
-			stmt = fmt.Sprintf("ALTER TABLE `%s` ADD KEY `%s` (%s), ALGORITHM=INPLACE, LOCK=NONE", c.table, c.name, c.columns)
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE `%s` ADD KEY `%s` (%s), ALGORITHM=INPLACE, LOCK=NONE", c.table, c.name, c.columns))
 		case c.columns == "" && exists:
-			stmt = fmt.Sprintf("ALTER TABLE `%s` DROP INDEX `%s`, ALGORITHM=INPLACE, LOCK=NONE", c.table, c.name)
-		default:
-			continue
+			stmts = append(stmts, fmt.Sprintf("ALTER TABLE `%s` DROP INDEX `%s`, ALGORITHM=INPLACE, LOCK=NONE", c.table, c.name))
 		}
+	}
+	return stmts, nil
+}
+
+// applyIndexMigration runs planIndexMigration's ALTERs in order. They run online
+// (INPLACE, no lock) but take a while on a large table; they run once.
+func applyIndexMigration(ctx context.Context, db *sql.DB, stmts []string) error {
+	for _, stmt := range stmts {
 		logging.Infof("mysql: migrating schema: %s (may take a while on a large table)", stmt)
 		start := time.Now()
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("mysql schema migration %q: %w", stmt, err)
 		}
-		logging.Infof("mysql: migrated %s.%s in %s", c.table, c.name, time.Since(start).Round(time.Millisecond))
+		logging.Infof("mysql: migrated in %s: %s", time.Since(start).Round(time.Millisecond), stmt)
 	}
 	return nil
 }

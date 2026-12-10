@@ -21,6 +21,11 @@ type Config struct {
 	// predecessor's sessions are still connected, and move to this process with
 	// their rows as they are. Not a config key.
 	KeepOnline bool
+	// DeferMigrations leaves the schema migrations Init would run (MySQL and
+	// MongoDB index changes, a Manticore table recreate) pending until
+	// RunDeferredMigrations. Set for a process taking over by handover, which must
+	// not reshape what its predecessor still serves from. Not a config key.
+	DeferMigrations bool
 }
 
 // startupResetTimeout bounds what a DB engine's Init does after it has connected:
@@ -219,9 +224,11 @@ func NewEngine(cfg Config) (Engine, error) {
 		return NewMemoryEngine(), nil
 	case "mysql":
 		cfg.MySQL.KeepOnline = cfg.KeepOnline
+		cfg.MySQL.DeferMigrations = cfg.DeferMigrations
 		engine, err = NewMySQLEngine(cfg.MySQL)
 	case "mongodb":
 		cfg.MongoDB.KeepOnline = cfg.KeepOnline
+		cfg.MongoDB.DeferMigrations = cfg.DeferMigrations
 		engine, err = NewMongoDBEngine(cfg.MongoDB)
 	default:
 		return nil, fmt.Errorf("unknown storage engine: %s", cfg.Engine)
@@ -233,5 +240,6 @@ func NewEngine(cfg Config) (Engine, error) {
 		return engine, nil
 	}
 	cfg.Manticore.KeepOnline = cfg.KeepOnline
+	cfg.Manticore.DeferMigrations = cfg.DeferMigrations
 	return NewManticoreEngine(engine, cfg.Manticore)
 }
