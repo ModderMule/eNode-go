@@ -2261,6 +2261,13 @@ func (m *MongoDBEngine) ensureIndexList(ctx context.Context, indexes, obsolete [
 	}
 
 	var errs []error
+	started := false
+	start := func() {
+		if !started {
+			started = true
+			logging.Infof("mongodb: starting migration: index changes (may take a while on a large collection)")
+		}
+	}
 	for _, collection := range order {
 		view := m.db.Collection(collection).Indexes()
 		// A collection that does not exist yet lists as empty, not as an error.
@@ -2293,6 +2300,7 @@ func (m *MongoDBEngine) ensureIndexList(ctx context.Context, indexes, obsolete [
 			names = append(names, idx.name)
 		}
 		if len(missing) > 0 {
+			start()
 			if _, err := view.CreateMany(ctx, missing); err != nil {
 				errs = append(errs, fmt.Errorf("create %s indexes %s: %w", collection, strings.Join(names, ","), err))
 				continue
@@ -2308,6 +2316,7 @@ func (m *MongoDBEngine) ensureIndexList(ctx context.Context, indexes, obsolete [
 			if _, ok := existing[idx.name]; !ok {
 				continue
 			}
+			start()
 			if err := view.DropOne(ctx, idx.name); err != nil {
 				errs = append(errs, fmt.Errorf("drop %s index %s: %w", collection, idx.name, err))
 				continue

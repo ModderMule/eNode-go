@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"enode/logging"
@@ -135,6 +136,12 @@ func DecodeSessionState(raw []byte) (SessionState, error) {
 // interrupts their reads again.
 const parkPoll = 20 * time.Millisecond
 
+// handoffReleaseWait bounds how long a handover waits for the sessions it drops to
+// be released. Releasing takes the session's storeMu, which a handler stuck in a
+// storage call can hold forever; waiting on it unbounded froze the whole server
+// mid-handover, every session parked and no login accepted.
+var handoffReleaseWait = 5 * time.Second
+
 // parkRound is one handover's parking. Sessions park into it and wait on resume;
 // handoff says, when resume closes, whether they moved to the successor.
 type parkRound struct {
@@ -194,13 +201,14 @@ func (s *ServerRuntime) ParkSessions(timeout time.Duration) *ParkedSessions {
 	}
 	p := &ParkedSessions{rt: s, round: round}
 	lockDeadline := time.Now().Add(max(timeout, 250*time.Millisecond))
+	var dropped []*tcpClient
 	for _, c := range s.liveSessions() {
 		if !round.isParked(c) {
 			p.Stragglers++
 			info := c.snapshotInfo()
 			logging.Warnf("handoff: session did not park in %s, dropping it remote=%s id=%d", timeout, c.remoteHost(), info.ID)
 			c.closeWithReason("handoff-park-timeout")
-			c.releaseSession()
+			dropped = append(dropped, c)
 			continue
 		}
 		locked := c.writeMu.TryLock()
@@ -213,11 +221,14 @@ func (s *ServerRuntime) ParkSessions(timeout time.Duration) *ParkedSessions {
 			info := c.snapshotInfo()
 			logging.Warnf("handoff: session write lock busy past %s, dropping it remote=%s id=%d", timeout, c.remoteHost(), info.ID)
 			c.closeWithReason("handoff-park-timeout")
-			c.releaseSession()
+			dropped = append(dropped, c)
 			continue
 		}
 		p.clients = append(p.clients, c)
 	}
+	// A straggler is busy in a handler by definition, and that handler may hold the
+	// storeMu its release needs.
+	releaseBounded(dropped, handoffReleaseWait)
 	return p
 }
 
@@ -228,11 +239,12 @@ func (s *ServerRuntime) ParkSessions(timeout time.Duration) *ParkedSessions {
 func (p *ParkedSessions) Export() ([]SessionState, []*os.File, error) {
 	states := make([]SessionState, 0, len(p.clients))
 	files := make([]*os.File, 0, len(p.clients))
+	var dropped []*tcpClient
 	for _, c := range p.clients {
 		f, err := connFile(c.conn)
 		if err != nil {
 			logging.Debugf("handoff: session not handed over remote=%s: %v", c.remoteHost(), err)
-			c.releaseSession()
+			dropped = append(dropped, c)
 			continue
 		}
 		states = append(states, c.exportState())
@@ -249,9 +261,10 @@ func (p *ParkedSessions) Export() ([]SessionState, []*os.File, error) {
 	for _, c := range p.rt.liveSessions() {
 		if _, ok := held[c]; !ok {
 			c.closeWithReason("handoff-late-session")
-			c.releaseSession()
+			dropped = append(dropped, c)
 		}
 	}
+	releaseBounded(dropped, handoffReleaseWait)
 	return states, files, nil
 }
 
@@ -593,4 +606,33 @@ func (s *ServerRuntime) admitRestored(c *tcpClient) string {
 		g.NoteClient(c.peerIP)
 	}
 	return key
+}
+
+// releaseBounded releases the sessions concurrently and waits for them at most
+// wait. A release still blocked then — its storeMu held by a handler stuck in
+// storage — finishes on its own if that handler ever returns; the handover goes on
+// without it, and the session's storage row may outlive it.
+func releaseBounded(clients []*tcpClient, wait time.Duration) {
+	if len(clients) == 0 {
+		return
+	}
+	var pending atomic.Int64
+	pending.Store(int64(len(clients)))
+	done := make(chan struct{})
+	for _, c := range clients {
+		go func() {
+			c.releaseSession()
+			if pending.Add(-1) == 0 {
+				close(done)
+			}
+		}()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		logging.Warnf("handoff: %d dropped session(s) still not released after %s (a handler is stuck, probably in storage); handing over without waiting for them",
+			pending.Load(), wait)
+	}
 }

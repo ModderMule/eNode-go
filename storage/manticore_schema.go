@@ -258,11 +258,14 @@ func (m *ManticoreEngine) checkTable(ctx context.Context) error {
 	// while the next reconcile pass fills it.
 	names := make([]string, 0, len(add))
 	for _, c := range add {
+		names = append(names, c.name)
+	}
+	logging.Infof("manticore: starting migration of table %s: adding the %s column(s)", m.cfg.Table, strings.Join(names, ", "))
+	for _, c := range add {
 		alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", m.cfg.Table, c.name, c.declaration(m.cfg.Columnar))
 		if _, err := m.db.ExecContext(ctx, alter); err != nil {
 			return fmt.Errorf("manticore: adding the %s column to %s: %w", c.name, m.cfg.Table, err)
 		}
-		names = append(names, c.name)
 	}
 	logging.Infof("manticore: added the %s column(s) to %s; the startup reconcile pass fills them",
 		strings.Join(names, ", "), m.cfg.Table)
@@ -370,7 +373,7 @@ func (c manticoreColumn) fullText() bool {
 
 // migrateTable recreates a table an older build (or other tableOptions) made.
 func (m *ManticoreEngine) migrateTable(ctx context.Context, reason string) error {
-	logging.Warnf("manticore: migrating table %s (%s): recreating it; the background pass refills it from the database",
+	logging.Warnf("manticore: starting migration of table %s (%s): recreating it; the background pass refills it from the database",
 		m.cfg.Table, reason)
 	return m.recreateTable(ctx)
 }

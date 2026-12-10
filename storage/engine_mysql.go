@@ -294,10 +294,6 @@ func (m *MySQLEngine) RunDeferredMigrations(ctx context.Context) {
 	}
 	if err != nil {
 		logging.Errorf("mysql: deferred schema migration failed: %v; the next start retries it", err)
-		return
-	}
-	if len(stmts) > 0 {
-		logging.Infof("mysql: deferred schema migration done")
 	}
 }
 
@@ -2396,6 +2392,11 @@ func planIndexMigration(ctx context.Context, db *sql.DB) ([]string, error) {
 // applyIndexMigration runs planIndexMigration's ALTERs in order. They run online
 // (INPLACE, no lock) but take a while on a large table; they run once.
 func applyIndexMigration(ctx context.Context, db *sql.DB, stmts []string) error {
+	if len(stmts) == 0 {
+		return nil
+	}
+	logging.Infof("mysql: starting migration: %d schema index change(s)", len(stmts))
+	begin := time.Now()
 	for _, stmt := range stmts {
 		logging.Infof("mysql: migrating schema: %s (may take a while on a large table)", stmt)
 		start := time.Now()
@@ -2404,5 +2405,6 @@ func applyIndexMigration(ctx context.Context, db *sql.DB, stmts []string) error 
 		}
 		logging.Infof("mysql: migrated in %s: %s", time.Since(start).Round(time.Millisecond), stmt)
 	}
+	logging.Infof("mysql: migration done in %s", time.Since(begin).Round(time.Millisecond))
 	return nil
 }

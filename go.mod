@@ -1,6 +1,6 @@
 module enode
 
-go 1.27.0
+go 1.27.5
 
 require (
 	connectrpc.com/connect/v2 v2.0.0-alpha.1

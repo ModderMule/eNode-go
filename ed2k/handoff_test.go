@@ -352,6 +352,52 @@ func TestParkSessionsDropsStragglers(t *testing.T) {
 	parked.HandOff()
 }
 
+// A straggler whose handler holds its storeMu — an offer stuck in a storage call —
+// must not freeze the handover: releasing it waits on that lock, so the handover
+// waits only so long and goes on without it.
+func TestParkSessionsDoesNotWaitOnStuckRelease(t *testing.T) {
+	rt, engine, addr := handoffRuntime(t)
+	c := dialWireClient(t, addr, false)
+	c.login(bytes.Repeat([]byte{0xd5}, 16), 4673)
+
+	var target *tcpClient
+	for _, s := range rt.liveSessions() {
+		target = s
+	}
+	// The handler blocks on its reply; storeMu stands for the stuck storage call.
+	target.writeMu.Lock()
+	target.storeMu.Lock()
+	c.write(c.frame(getSourcesItems(offerHash(2), 10)))
+	time.Sleep(50 * time.Millisecond)
+
+	prev := handoffReleaseWait
+	handoffReleaseWait = 200 * time.Millisecond
+	defer func() { handoffReleaseWait = prev }()
+
+	start := time.Now()
+	returned := make(chan *ParkedSessions, 1)
+	go func() { returned <- rt.ParkSessions(100 * time.Millisecond) }()
+	var parked *ParkedSessions
+	select {
+	case parked = <-returned:
+	case <-time.After(5 * time.Second):
+		target.storeMu.Unlock()
+		target.writeMu.Unlock()
+		t.Fatal("ParkSessions blocked on a release whose storeMu is held")
+	}
+	states, _, _ := parked.Export()
+	t.Logf("input: park 100ms, release wait 200ms, storeMu held; output: returned after %s stragglers=%d exported=%d",
+		time.Since(start).Round(time.Millisecond), parked.Stragglers, len(states))
+	if parked.Stragglers != 1 || len(states) != 0 {
+		t.Fatalf("stragglers=%d exported=%d, want 1 and 0", parked.Stragglers, len(states))
+	}
+	// The stuck call returns: the release it held up completes.
+	target.storeMu.Unlock()
+	target.writeMu.Unlock()
+	parked.HandOff()
+	waitFor(t, "the stuck session to be released", func() bool { return engine.ClientsCount() == 0 })
+}
+
 // The restored LowID table refuses an ID that is taken.
 func TestLowIDRestore(t *testing.T) {
 	l := NewLowIDClients(true, 0, 0)

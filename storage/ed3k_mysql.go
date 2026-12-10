@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"enode/ed3k/ident"
+	"enode/logging"
 )
 
 //go:embed ed3k_mysql.sql
@@ -1382,6 +1383,7 @@ func (m *MySQLEngine) ed3kAddColumns(ctx context.Context) error {
 		if n > 0 {
 			continue
 		}
+		logging.Infof("mysql: starting migration: adding column %s to ed3k_keywords", c.name)
 		if _, err := m.db.ExecContext(ctx, "ALTER TABLE ed3k_keywords ADD COLUMN `"+c.name+"` "+c.decl); err != nil {
 			return fmt.Errorf("mysql ed3k add column %s: %w", c.name, err)
 		}
