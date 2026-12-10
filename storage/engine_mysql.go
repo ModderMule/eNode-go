@@ -1134,12 +1134,17 @@ func (m *MySQLEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource, 
 		return nil, nil, err
 	}
 	limit = browseLimit(limit)
+	// STRAIGHT_JOIN pins sources as the driving table, so a page is a range scan
+	// of its primary key that stops after limit rows. Left to itself the optimizer
+	// may start from the smaller clients table and then sort every source of every
+	// client to find the first page: on a production database that took longer
+	// than the statement deadline and kept the Manticore pass from ever finishing.
 	rows, err := m.query(
 		`SELECT s.id, f.hash, f.size, s.name, s.type, s.title, s.artist, s.album, s.length, s.bitrate,
 		        s.codec, s.complete, s.online, s.time_offer, c.hash, c.id_ed2k, c.port
 		 FROM sources s
-		 INNER JOIN files f ON f.id = s.id_file
-		 INNER JOIN clients c ON c.id = s.id_client
+		 STRAIGHT_JOIN files f ON f.id = s.id_file
+		 STRAIGHT_JOIN clients c ON c.id = s.id_client
 		 WHERE s.id > ?
 		 ORDER BY s.id
 		 LIMIT `+strconv.Itoa(limit),
