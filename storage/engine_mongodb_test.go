@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -23,35 +25,30 @@ func TestHoistTextLeaf(t *testing.T) {
 		expr       *SearchExpr
 		wantHoist  bool
 		wantSearch string
-		wantRest   bool // whether a remaining expression is expected
 	}{
 		{
 			name:       "bare text leaf",
 			expr:       textExpr("movie"),
 			wantHoist:  true,
 			wantSearch: `"movie"`,
-			wantRest:   false,
 		},
 		{
 			name:       "multiple terms are quoted so they AND",
 			expr:       textExpr("big movie"),
 			wantHoist:  true,
 			wantSearch: `"big" "movie"`,
-			wantRest:   false,
 		},
 		{
 			name:       "text AND type",
 			expr:       &SearchExpr{Kind: SearchAnd, Left: textExpr("movie"), Right: typeExpr("Video")},
 			wantHoist:  true,
 			wantSearch: `"movie"`,
-			wantRest:   true,
 		},
 		{
 			name:       "text on the right of AND",
 			expr:       &SearchExpr{Kind: SearchAnd, Left: typeExpr("Video"), Right: textExpr("movie")},
 			wantHoist:  true,
 			wantSearch: `"movie"`,
-			wantRest:   true,
 		},
 		{
 			name:      "text under OR cannot be hoisted",
@@ -71,16 +68,16 @@ func TestHoistTextLeaf(t *testing.T) {
 		{
 			name:       "text on the positive side of AND NOT",
 			expr:       &SearchExpr{Kind: SearchAndNot, Left: textExpr("movie"), Right: typeExpr("Pro")},
-			wantHoist:  false, // removing it would leave a bare negation
-			wantSearch: "",
+			wantHoist:  true,
+			wantSearch: `"movie"`,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			search, rest, hoisted := hoistTextLeaf(tc.expr)
+			search, hoisted := hoistTextLeaf(tc.expr)
 			t.Logf("input: %s", describeExpr(tc.expr))
-			t.Logf("output: hoisted=%v search=%q rest=%s", hoisted, search, describeExpr(rest))
+			t.Logf("output: hoisted=%v search=%q", hoisted, search)
 
 			if hoisted != tc.wantHoist {
 				t.Fatalf("hoisted mismatch: got %v, want %v", hoisted, tc.wantHoist)
@@ -91,32 +88,32 @@ func TestHoistTextLeaf(t *testing.T) {
 			if search != tc.wantSearch {
 				t.Fatalf("search mismatch: got %q, want %q", search, tc.wantSearch)
 			}
-			if (rest != nil) != tc.wantRest {
-				t.Fatalf("rest mismatch: got %v, want non-nil=%v", describeExpr(rest), tc.wantRest)
-			}
-			// The hoisted leaf must be gone, or it would be applied twice.
-			if n := countTextLeaves(rest); n != 0 {
-				t.Fatalf("rest still contains %d text leaf/leaves", n)
-			}
 		})
 	}
 }
 
-// TestHoistTextLeafShortRun: $text finds whole words, so `1x` there would miss
-// `1x05`. A short run stays out of $text and the leaf stays in the regex filter.
-func TestHoistTextLeafShortRun(t *testing.T) {
-	leaf := textExpr("Instinct m1080p 1x")
-	search, rest, ok := hoistTextLeaf(leaf)
-	t.Logf("output: hoisted=%v search=%q rest=%s", ok, search, describeExpr(rest))
-	if !ok || search != `"Instinct" "m1080p"` || rest != leaf {
-		t.Fatalf("got hoisted=%v search=%q rest=%s", ok, search, describeExpr(rest))
-	}
-	if !MatchSearchExpr(leaf, File{Name: "Instinct.1x05.m1080p.mkv"}) {
-		t.Fatal("regex re-check must take 1x as a substring")
-	}
-	// Nothing long enough for $text: not hoisted, the regex filter answers.
-	if _, _, ok := hoistTextLeaf(textExpr("1x ab")); ok {
-		t.Fatal("a leaf of short runs only must not be hoisted")
+// TestHoistTextLeafParts: what $text cannot find, a short word or text in a script
+// without spaces, is left to the regex filter.
+func TestHoistTextLeafParts(t *testing.T) {
+	for _, tc := range []struct{ text, want string }{
+		{"Instinct m1080p 1x", `"instinct" "m1080p"`},
+		{"1x ab", ""},
+		{"電影天堂 star", `"star"`},
+		{"電影天堂", ""},
+		{"電影2024", ""},
+	} {
+		leaf := textExpr(tc.text)
+		search, ok := hoistTextLeaf(leaf)
+		filter, _, _ := mongoFilterNode(leaf)
+		t.Logf("input: %q output: hoisted=%v search=%q", tc.text, ok, search)
+		if search != tc.want || ok != (tc.want != "") {
+			t.Fatalf("%q: got hoisted=%v search=%q, want %q", tc.text, ok, search, tc.want)
+		}
+		for _, word := range NameWords(strings.ToLower(tc.text)) {
+			if word.Continuous && !strings.Contains(fmt.Sprint(filter), word.Text) {
+				t.Fatalf("the filter misses %q: %v", word.Text, filter)
+			}
+		}
 	}
 }
 

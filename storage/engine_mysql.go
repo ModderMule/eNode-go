@@ -61,9 +61,9 @@ type MySQLConfig struct {
 	// RunDeferredMigrations; see Config.DeferMigrations.
 	DeferMigrations bool
 	// Dialect selects the full-text search strategy. DialectMariaDB (the default
-	// when empty) uses a plain word-based FULLTEXT index and word-prefix matching,
-	// which both MariaDB 10.0.5+ and MySQL 5.6.4+ support. DialectMySQL uses the
-	// ngram parser (MySQL 5.7.6+ only) for substring matching. See BuildSearchWhere
+	// when empty) uses a plain word-based FULLTEXT index, which MariaDB 10.0.5+ and
+	// MySQL 8.0.4+ support. DialectMySQL uses the ngram parser (MySQL 8.0.4+ only),
+	// which finds a word in more places. Both match whole words; see BuildSearchWhere
 	// and specializeFulltextIndex.
 	Dialect string
 	// Guard bounds every statement and refuses work while the database is
@@ -75,7 +75,7 @@ const (
 	// DialectMariaDB is the portable, word-based full-text strategy (the default).
 	// It is the only strategy MariaDB can index — MariaDB has no ngram parser.
 	DialectMariaDB = "mariadb"
-	// DialectMySQL uses MySQL's ngram full-text parser for substring search.
+	// DialectMySQL uses MySQL's ngram full-text parser.
 	DialectMySQL = "mysql"
 )
 
@@ -1230,7 +1230,7 @@ func (m *MySQLEngine) FindBySearch(expr *SearchExpr) []File {
 	}
 	// A search whose only name runs are too short for the full-text index would
 	// be a leading-wildcard scan of the whole sources table; drop it instead.
-	if SearchNeedsScan(expr, ftMinTokenSize(m.cfg.Dialect)) {
+	if SearchNeedsScan(expr, m.cfg.Dialect) {
 		logging.Debugf("mysql search: no indexable keyword (dialect=%s), dropping query", m.cfg.Dialect)
 		return nil
 	}
@@ -1783,8 +1783,8 @@ func (m *MySQLEngine) ensureSchema(ctx context.Context, db *sql.DB) error {
 }
 
 // specializeFulltextIndex upgrades the portable word-based name_ft index created
-// by the schema file to MySQL's ngram parser, which the word-prefix baseline
-// cannot do but which the mysql dialect's substring matching requires. It runs
+// by the schema file to MySQL's ngram parser, which the mysql
+// dialect's lookups require. It runs
 // only on a fresh install (right after applySchema, empty table → instant) and
 // only for DialectMySQL — MariaDB has no ngram parser and keeps the baseline
 // index untouched. An existing deployment is out of scope (matching the
@@ -1799,7 +1799,7 @@ func (m *MySQLEngine) specializeFulltextIndex(ctx context.Context, db *sql.DB) e
 	// `DROP INDEX ..., ADD FULLTEXT ... WITH PARSER ngram` silently discards the
 	// parser clause (verified on MySQL 8.0 — SHOW CREATE TABLE comes back without
 	// WITH PARSER), leaving a word-based index that only matches whole tokens and
-	// so never does the substring search the mysql dialect promises.
+	// so misses names the mysql dialect promises to find.
 	//
 	// The index is built without InnoDB's stopword list. The ngram parser drops
 	// every token that contains a stopword, and the default list holds `a`, `i`

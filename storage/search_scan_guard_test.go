@@ -34,13 +34,15 @@ func TestSearchNeedsScan(t *testing.T) {
 		{"short word as the positive side", andNot(textExpr("x"), textExpr("men")), true, true},
 		{"unsupported tag is pruned", and(unsupportedLeaf(), textExpr("x")), true, true},
 		{"whitespace contradiction absorbed by OR", or(textExpr("   "), textExpr("men")), false, false},
+		{"combining marks count", textExpr("हिन्दी"), false, false},
+		{"script change inside a term", textExpr("第1"), true, true},
 		{"type filter alone is unchanged", typeExpr("Video"), false, false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMySQL := SearchNeedsScan(tc.expr, ftMinTokenSize(DialectMySQL))
-			gotMariaDB := SearchNeedsScan(tc.expr, ftMinTokenSize(DialectMariaDB))
+			gotMySQL := SearchNeedsScan(tc.expr, DialectMySQL)
+			gotMariaDB := SearchNeedsScan(tc.expr, DialectMariaDB)
 			t.Logf("input: %s", describeExpr(tc.expr))
 			t.Logf("output: needsScan mysql=%v mariadb=%v", gotMySQL, gotMariaDB)
 
@@ -106,7 +108,7 @@ func TestSearchNeedsScanFullText(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gotFT := SearchNeedsScanFullText(tc.expr, 2)
-			gotDB := SearchNeedsScan(tc.expr, 2)
+			gotDB := SearchNeedsScan(tc.expr, DialectMySQL)
 			t.Logf("input: %s", describeExpr(tc.expr))
 			t.Logf("output: needsScan fulltext=%v database=%v", gotFT, gotDB)
 			if gotFT != tc.wantFullText {

@@ -2,9 +2,8 @@ package storage
 
 import (
 	"path/filepath"
-	"regexp"
+	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -99,31 +98,18 @@ func SearchTerms(text string) []string {
 	return splitTerms(text)
 }
 
-// wordIndexMinRun is the shortest run a word index is asked for. Every engine
-// matches a run as a substring (`1x` finds `1x05`), but a word index without
-// infixes finds whole words only, so `1x` there finds `Show.1x` and misses
-// `Show.1x05`: adding the word returned fewer rows holding it than leaving it
-// out. A shorter run is left to the substring re-check instead. The crawlers'
-// tables deliberately carry no min_infix_len='2': infixes that short blow up
-// the index and slow every lookup, for words that narrow next to nothing.
+// wordIndexMinRun is the shortest run a word index is asked for on its own: a search
+// of nothing longer would fetch next to everything, and MongoDB's stopwords would
+// drop much of it.
 const wordIndexMinRun = 3
 
-// WordIndexable reports whether a word index can be trusted with term: some
-// run of it is at least wordIndexMinRun long, or in a continuous script, which
-// the indexes take a character at a time. A term that is not is matched by the
-// substring re-check alone.
+// WordIndexable reports whether term is worth a word index lookup of its own: some
+// word of it is at least wordIndexMinRun long, or in a continuous script, which the
+// indexes take a character at a time.
 func WordIndexable(term string) bool {
-	for _, run := range alnumRuns(term) {
-		if wordIndexableRun(run) {
-			return true
-		}
-	}
-	return false
-}
-
-func wordIndexableRun(run string) bool {
-	r := []rune(run)
-	return len(r) >= wordIndexMinRun || (len(r) > 0 && isContinuousScript(r[0]))
+	return slices.ContainsFunc(NameWords(strings.ToLower(term)), func(w NameWord) bool {
+		return w.Continuous || utf8.RuneCountInString(w.Text) >= wordIndexMinRun
+	})
 }
 
 // NumericConstraint decodes a numeric leaf. Its TagType is the four bytes that follow
@@ -171,9 +157,14 @@ var (
 
 // BuildSearchWhere renders a search expression to a MySQL/MariaDB WHERE clause.
 // dialect selects the full-text strategy for name terms (DialectMariaDB or
-// DialectMySQL); see ftLeaf. An empty dialect is treated as DialectMariaDB.
+// DialectMySQL); see nameLeaf. An empty dialect is treated as DialectMariaDB.
 func BuildSearchWhere(expr *SearchExpr, dialect string) (string, []any) {
-	node := buildSearchNode(expr, dialect)
+	// A tree that a word with boundaries already anchors reads few rows, so text in a
+	// continuous script can be checked with a LIKE there instead of looked up.
+	anchored, _, _ := searchAnchor(expr, func(terms []string) bool {
+		return hasIndexableRun(terms, dialect, false)
+	}, false)
+	node := sqlSearch{dialect: dialect, lookupContinuous: !anchored}.node(expr)
 	// A tree that is entirely unsupported carries no constraint at all. Return
 	// the empty clause so engines keep their existing "no results" guard rather
 	// than running an unfiltered scan.
@@ -187,22 +178,24 @@ func buildSearchWhere(expr *SearchExpr, dialect string) (string, []any) {
 	return BuildSearchWhere(expr, dialect)
 }
 
-func buildSearchNode(expr *SearchExpr, dialect string) whereNode {
+// sqlSearch renders one search expression.
+type sqlSearch struct {
+	dialect string
+	// lookupContinuous asks the mariadb word index for text in a continuous script.
+	// It only finds where such text starts, so it is the last resort.
+	lookupContinuous bool
+}
+
+func (q sqlSearch) node(expr *SearchExpr) whereNode {
 	if expr == nil {
 		return prunedNode
 	}
 	switch expr.Kind {
 	case SearchText:
-		terms := splitTerms(expr.Text)
-		if len(terms) == 0 {
-			// An all-whitespace term is a real constraint that nothing meets —
-			// distinct from an unsupported tag, and it must not be dropped.
-			return contradictionNode
-		}
-		return ftLeaf(terms, textPhrases(expr.Text), dialect)
+		return q.nameLeaf(expr.Text)
 	case SearchString:
 		if expr.TagType == searchTypeText {
-			return buildSearchNode(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, dialect)
+			return q.nameLeaf(expr.ValueString)
 		}
 		switch expr.TagType {
 		case searchTypeFileType:
@@ -213,7 +206,7 @@ func buildSearchNode(expr *SearchExpr, dialect string) whereNode {
 			return whereNode{sql: "(s.codec = ?)", args: []any{expr.ValueString}}
 		default:
 			if col, ok := mediaStringField(expr.TagType); ok {
-				return whereNode{sql: "(s." + col + " LIKE ?)", args: []any{"%" + escapeLike(expr.ValueString) + "%"}}
+				return mediaLeaf("s."+col, expr.ValueString)
 			}
 			return prunedNode
 		}
@@ -233,8 +226,14 @@ func buildSearchNode(expr *SearchExpr, dialect string) whereNode {
 			return whereNode{sql: "(f.hash = ?)", args: []any{[]byte(expr.ValueString)}}
 		}
 		return whereNode{sql: "(f.hash = ? AND f.size = ?)", args: []any{[]byte(expr.ValueString), expr.ValueUint}}
-	case SearchAnd, SearchOr, SearchAndNot:
-		return combineWhereNodes(expr.Kind, buildSearchNode(expr.Left, dialect), buildSearchNode(expr.Right, dialect))
+	case SearchAnd, SearchOr:
+		return combineWhereNodes(expr.Kind, q.node(expr.Left), q.node(expr.Right))
+	case SearchAndNot:
+		// The left side has narrowed the rows, so the right one needs no lookup; one
+		// would exclude less than it should.
+		right := q
+		right.lookupContinuous = false
+		return combineWhereNodes(expr.Kind, q.node(expr.Left), right.node(expr.Right))
 	default:
 		return prunedNode
 	}
@@ -267,16 +266,15 @@ func CompareSearchValue(op uint8, have, want uint64) bool {
 }
 
 // SearchNeedsScan reports whether running expr would need a leading-wildcard
-// name scan that no full-text lookup narrows first. minTok is the shortest run
-// the engine's index can look up (ftMinTokenSize for MySQL/MariaDB). The SQL and
-// MongoDB engines drop such a search rather than scan the whole table; the
-// memory engine still answers it, its trigram index makes the scan cheap.
+// name scan that no full-text lookup narrows first. dialect names the index; MongoDB
+// takes DialectMySQL's cutoff. The SQL and MongoDB engines drop such a search rather
+// than scan the whole table; the memory engine still answers it from RAM.
 //
 // The check is made on the whole tree, not leaf by leaf: eMule sends `x men` as
 // AND(x, men), and the `x` LIKE is harmless there because it only filters the
 // rows the `men` MATCH already found.
-func SearchNeedsScan(expr *SearchExpr, minTok int) bool {
-	_, scan, _ := searchAnchor(expr, minTok, false)
+func SearchNeedsScan(expr *SearchExpr, dialect string) bool {
+	_, scan, _ := searchAnchor(expr, func(terms []string) bool { return hasIndexableRun(terms, dialect, true) }, false)
 	return scan
 }
 
@@ -285,9 +283,9 @@ func SearchNeedsScan(expr *SearchExpr, minTok int) bool {
 // dictionary lookup like a name keyword, so it anchors the search on its own
 // instead of needing an indexed name keyword beside it. An OR of a keyword and an
 // attribute (`spider OR type=Video`) still scans: no engine can run it from an
-// index.
-func SearchNeedsScanFullText(expr *SearchExpr, minTok int) bool {
-	_, scan, _ := searchAnchor(expr, minTok, true)
+// index. minLen is the shortest word worth a lookup of its own.
+func SearchNeedsScanFullText(expr *SearchExpr, minLen int) bool {
+	_, scan, _ := searchAnchor(expr, func(terms []string) bool { return hasIndexableWord(terms, minLen) }, true)
 	return scan
 }
 
@@ -295,7 +293,7 @@ func SearchNeedsScanFullText(expr *SearchExpr, minTok int) bool {
 // it matched and whether the node should be pruned (carried no constraint).
 // lowerName is file.Name lowercased, computed once by match.
 //
-// It mirrors buildSearchNode's rules exactly. Before this existed the memory
+// It mirrors sqlSearch.node's rules exactly. Before this existed the memory
 // engine returned plain false for an unsupported leaf, so `supported OR
 // unsupported` matched here but returned nothing from MySQL and MongoDB — the
 // three engines gave different answers for identical input.
@@ -305,10 +303,10 @@ func (sm *searchMatcher) matchNode(expr *SearchExpr, file File, lowerName string
 	}
 	switch expr.Kind {
 	case SearchText:
-		return sm.matchText(expr, expr.Text, lowerName), false
+		return sm.needle(expr, expr.Text).match(lowerName), false
 	case SearchString:
 		if expr.TagType == searchTypeText {
-			return sm.matchText(expr, expr.ValueString, lowerName), false
+			return sm.needle(expr, expr.ValueString).match(lowerName), false
 		}
 		switch expr.TagType {
 		case searchTypeFileType:
@@ -319,11 +317,11 @@ func (sm *searchMatcher) matchNode(expr *SearchExpr, file File, lowerName string
 		case searchTypeCodec:
 			return strings.EqualFold(file.Codec, expr.ValueString), false
 		case searchTypeArtist:
-			return containsFold(file.Artist, expr.ValueString), false
+			return sm.matchField(expr, file.Artist), false
 		case searchTypeAlbum:
-			return containsFold(file.Album, expr.ValueString), false
+			return sm.matchField(expr, file.Album), false
 		case searchTypeTitle:
-			return containsFold(file.Title, expr.ValueString), false
+			return sm.matchField(expr, file.Title), false
 		default:
 			return false, true
 		}
@@ -466,71 +464,109 @@ func fileExt(name string) string {
 	return strings.ToLower(strings.TrimPrefix(ext, "."))
 }
 
-// ftLeaf builds the WHERE fragment for a group of AND-ed name terms, using the
-// full-text index as the access path instead of a leading-wildcard LIKE scan.
+// nameLeaf builds the WHERE fragment for a keyword leaf: a boolean-mode MATCH that
+// finds the rows through the full-text index, and a check per word that makes the
+// result exact, since neither index gives whole words on its own.
 //
-// Every term's indexable alphanumeric runs go into a single boolean-mode MATCH:
+//	DialectMariaDB — `+word*` prefix operators on the word index. Not `+word`: the
+//	                 index keeps `nics_2024` and `nics电影` as one token.
+//	DialectMySQL   — `+"word"` phrase operators on the ngram index, which find the
+//	                 word anywhere in a name.
 //
-//	DialectMariaDB — `+run*` prefix operators: word-prefix matching, the only
-//	                 strategy MariaDB can index.
-//	DialectMySQL   — `+"run"` phrase operators over the ngram index: substring
-//	                 candidates, then a residual `s.name LIKE '%run%'` per run
-//	                 pins the exact substring (the MATCH is a superset).
+// The check is wordsRegexp, or a LIKE for text in a continuous script, which
+// matches anywhere. A word below the index's minimum token size has only its check,
+// with a LIKE in front because that is cheaper than the REGEXP. A term with no word
+// in it (punctuation) is matched literally.
 //
-// A term is matched run by run, never literally: `spider-man` must find
-// `Spider.Man.avi`, as it does on the memory engine (termRuns). A run shorter than
-// the server's minimum token size (e.g. the `x` of `x-men`) contributes
-// `s.name LIKE '%run%'` instead of being dropped, which used to widen `x-men` to
-// any name with `men` in it. A term with no run at all (punctuation only) keeps a
-// literal LIKE. Because the MATCH is the index access path, a residual/short-run
-// LIKE rides an indexed query; the only leading-`%` scan left is a leaf whose
-// every run is sub-token-size, which is rare and unavoidable.
-//
-// A quoted phrase (textPhrases) adds a residual REGEXP on top: the MATCH has
-// already narrowed the rows to those holding every run, the REGEXP pins order
-// and adjacency.
-func ftLeaf(terms []string, quoted [][]string, dialect string) whereNode {
-	minTok := ftMinTokenSize(dialect)
+// The mariadb index has no way to find text inside a token, so text in a continuous
+// script is looked up there only when nothing else in the tree anchors the search
+// (lookupContinuous), and then found only where a stretch of it starts.
+func (q sqlSearch) nameLeaf(text string) whereNode {
+	needle := newTextNeedle(text)
+	if needle == nil {
+		// An all-whitespace term is a real constraint that nothing meets —
+		// distinct from an unsupported tag, and it must not be dropped.
+		return contradictionNode
+	}
+	var lookups []string
+	var checks whereParts
+	for _, words := range needle.words {
+		runs := q.lookupRuns(words)
+		for _, run := range runs {
+			lookups = append(lookups, ftPhrase(run, q.dialect))
+		}
+		checks.addWords("s.name", words, len(runs) > 0)
+	}
+	for _, words := range needle.phrases {
+		checks.add("s.name REGEXP ?", wordsRegexp(words))
+	}
+	for _, literal := range needle.literals {
+		checks.add("s.name LIKE ?", "%"+escapeLike(literal)+"%")
+	}
+	var parts whereParts
+	if len(lookups) > 0 {
+		parts.add("MATCH(s.name) AGAINST (? IN BOOLEAN MODE)", strings.Join(lookups, " "))
+	}
+	parts.sql = append(parts.sql, checks.sql...)
+	parts.args = append(parts.args, checks.args...)
+	return parts.node()
+}
 
-	var phrases []string // boolean-mode operators, joined into one MATCH probe
-	parts := make([]string, 0, len(terms)+1)
-	args := make([]any, 0, len(terms)+1)
+// lookupRuns returns what the full-text index is asked for to find words.
+func (q sqlSearch) lookupRuns(words []NameWord) []string {
+	if q.dialect != DialectMySQL && hasContinuous(words) && !q.lookupContinuous {
+		return nil
+	}
+	return indexableTexts(words, q.dialect)
+}
 
-	for _, t := range terms {
-		for _, run := range alnumRuns(t) {
-			if !ftIndexable(run, minTok) {
-				continue
-			}
-			phrases = append(phrases, ftPhrase(run, dialect))
+// mediaLeaf matches an artist, album or title leaf by its words, like a name. These
+// columns have no index. An empty value constrains nothing.
+func mediaLeaf(column, value string) whereNode {
+	needle := newTextNeedle(value)
+	if needle == nil {
+		return whereNode{sql: "(" + column + " LIKE ?)", args: []any{"%"}}
+	}
+	var parts whereParts
+	for _, words := range needle.words {
+		parts.addWords(column, words, false)
+	}
+	for _, words := range needle.phrases {
+		parts.add(column+" REGEXP ?", wordsRegexp(words))
+	}
+	for _, literal := range needle.literals {
+		parts.add(column+" LIKE ?", "%"+escapeLike(literal)+"%")
+	}
+	return parts.node()
+}
+
+// whereParts collects conditions to be AND-ed, one argument each.
+type whereParts struct {
+	sql  []string
+	args []any
+}
+
+func (p *whereParts) add(sql string, arg any) {
+	p.sql = append(p.sql, sql)
+	p.args = append(p.args, arg)
+}
+
+// addWords adds the check for words; lookedUp says the index already found names
+// holding them.
+func (p *whereParts) addWords(column string, words []NameWord, lookedUp bool) {
+	onlyContinuous := len(words) == 1 && words[0].Continuous
+	if !lookedUp || onlyContinuous {
+		for _, w := range words {
+			p.add(column+" LIKE ?", "%"+escapeLike(w.Text)+"%")
 		}
 	}
-	if len(phrases) > 0 {
-		parts = append(parts, "MATCH(s.name) AGAINST (? IN BOOLEAN MODE)")
-		args = append(args, strings.Join(phrases, " "))
+	if !onlyContinuous {
+		p.add(column+" REGEXP ?", wordsRegexp(words))
 	}
+}
 
-	for _, t := range terms {
-		// The ngram MATCH only narrows to a superset, so every mysql run also
-		// gets an exact-substring LIKE. A mariadb run is fully expressed by its
-		// `+run*` prefix; only a run too short to index needs the LIKE fallback
-		// (and that fallback is the sole sanctioned leading-`%`).
-		// A term with no alphanumeric run is matched literally and never reached
-		// the MATCH, so it always needs its LIKE — whatever its length.
-		literal := len(alnumRuns(t)) == 0
-		for _, run := range termRuns(t) {
-			if dialect == DialectMySQL || literal || !ftIndexable(run, minTok) {
-				parts = append(parts, "s.name LIKE ?")
-				args = append(args, "%"+escapeLike(run)+"%")
-			}
-		}
-	}
-
-	for _, ph := range quoted {
-		parts = append(parts, "s.name REGEXP ?")
-		args = append(args, phraseRegexp(ph))
-	}
-
-	return whereNode{sql: "(" + strings.Join(parts, " AND ") + ")", args: args}
+func (p *whereParts) node() whereNode {
+	return whereNode{sql: "(" + strings.Join(p.sql, " AND ") + ")", args: p.args}
 }
 
 // ftMinTokenSize is the shortest term the full-text index can tokenize, which
@@ -544,9 +580,9 @@ func ftMinTokenSize(dialect string) int {
 	return 3
 }
 
-// ftPhrase renders one alphanumeric run as a required boolean-mode operator. The
-// run holds only letters/digits (alnumRuns strips everything else), so it can
-// carry no boolean operator or quote that would corrupt the AGAINST expression.
+// ftPhrase renders one run as a required boolean-mode operator. The run holds only
+// letters, digits and marks, so it can carry no boolean operator or quote that would
+// corrupt the AGAINST expression.
 func ftPhrase(run, dialect string) string {
 	if dialect == DialectMySQL {
 		// A quoted phrase forces the bigrams to be adjacent, i.e. a contiguous
@@ -554,40 +590,6 @@ func ftPhrase(run, dialect string) string {
 		return `+"` + run + `"`
 	}
 	return "+" + run + "*"
-}
-
-// alnumRuns splits a term into maximal runs of Unicode letters/digits, the
-// delimiters being exactly the characters a full-text tokenizer also drops.
-// Splitting at least as aggressively as the tokenizer keeps the MATCH a superset
-// of the term, so the residual LIKE never has to recover a false negative.
-func alnumRuns(s string) []string {
-	var runs []string
-	var b strings.Builder
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-			continue
-		}
-		if b.Len() > 0 {
-			runs = append(runs, b.String())
-			b.Reset()
-		}
-	}
-	if b.Len() > 0 {
-		runs = append(runs, b.String())
-	}
-	return runs
-}
-
-// termRuns is what a query word has to match: each of its alphanumeric runs, so
-// separators inside the word (`spider-man`, `ac/dc`, `o'brien`) match any
-// separator in the name, as they do on the full-text path. eMule's keyword lexer
-// keeps such a word whole. A word with no run at all is matched literally.
-func termRuns(term string) []string {
-	if runs := alnumRuns(term); len(runs) > 0 {
-		return runs
-	}
-	return []string{term}
 }
 
 // sqlOperators maps a numeric leaf's operator to SQL, indexed by SearchOp*.
@@ -625,24 +627,35 @@ func mediaStringField(tagType uint32) (string, bool) {
 	return "", false
 }
 
-// containsFold reports whether needle occurs in s, ignoring case. An artist, album or
-// title constraint is a substring match — a user types part of a name, not all of it.
-func containsFold(s, needle string) bool {
-	return strings.Contains(strings.ToLower(s), strings.ToLower(needle))
+// indexableTexts returns the parts of one run long enough for the full-text index to
+// look up. nameLeaf and searchAnchor both use it, so the SQL builder and the scan
+// guard can never disagree about what is indexed. Combining marks stay in: both
+// indexes hold them as part of the word.
+func indexableTexts(words []NameWord, dialect string) []string {
+	var texts []string
+	if dialect == DialectMySQL {
+		for _, w := range words {
+			texts = append(texts, w.Text)
+		}
+	} else {
+		// The words of one run touch, so the word index holds them as one token.
+		text := ""
+		for _, w := range words {
+			text += w.Text
+		}
+		texts = []string{text}
+	}
+	return slices.DeleteFunc(texts, func(text string) bool {
+		return utf8.RuneCountInString(text) < ftMinTokenSize(dialect)
+	})
 }
 
-// ftIndexable reports whether a run is long enough for the full-text index to
-// look it up. ftLeaf and searchAnchor both use it, so the SQL builder and the
-// scan guard can never disagree about which runs are indexed.
-func ftIndexable(run string, minTok int) bool {
-	return len([]rune(run)) >= minTok
-}
-
-// hasIndexableRun reports whether any term has a run the index can look up.
-func hasIndexableRun(terms []string, minTok int) bool {
+// hasIndexableRun reports whether any term has a run the index can look up, those
+// holding text in a continuous script only if continuous is set.
+func hasIndexableRun(terms []string, dialect string, continuous bool) bool {
 	for _, t := range terms {
-		for _, run := range alnumRuns(t) {
-			if ftIndexable(run, minTok) {
+		for _, words := range wordRuns(strings.ToLower(t)) {
+			if (continuous || !hasContinuous(words)) && len(indexableTexts(words, dialect)) > 0 {
 				return true
 			}
 		}
@@ -650,7 +663,20 @@ func hasIndexableRun(terms []string, minTok int) bool {
 	return false
 }
 
-// searchAnchor classifies a node for SearchNeedsScan:
+// hasIndexableWord is hasIndexableRun for an index of NameWords.
+func hasIndexableWord(terms []string, minLen int) bool {
+	for _, t := range terms {
+		for _, w := range NameWords(strings.ToLower(t)) {
+			if utf8.RuneCountInString(w.Text) >= minLen {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// searchAnchor classifies a node for SearchNeedsScan; indexed tells whether a keyword
+// leaf's terms hold one the index can look up:
 //
 //	anchored — every row the node matches is reached through a full-text lookup.
 //	scan     — the node needs a leading-wildcard name scan over rows nothing
@@ -663,7 +689,7 @@ func hasIndexableRun(terms []string, minTok int) bool {
 // mediaIndexed says the engine looks them up in its full-text index, where they
 // anchor like a name keyword. An OR anchors only when both branches do: an
 // anchored branch OR-ed with an unanchored one reads every row.
-func searchAnchor(expr *SearchExpr, minTok int, mediaIndexed bool) (anchored, scan, prune bool) {
+func searchAnchor(expr *SearchExpr, indexed func(terms []string) bool, mediaIndexed bool) (anchored, scan, prune bool) {
 	if expr == nil {
 		return false, false, true
 	}
@@ -674,13 +700,13 @@ func searchAnchor(expr *SearchExpr, minTok int, mediaIndexed bool) (anchored, sc
 			// A contradiction matches nothing and so never scans.
 			return true, false, false
 		}
-		if hasIndexableRun(terms, minTok) {
+		if indexed(terms) {
 			return true, false, false
 		}
 		return false, true, false
 	case SearchString:
 		if expr.TagType == searchTypeText {
-			return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, minTok, mediaIndexed)
+			return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, indexed, mediaIndexed)
 		}
 		switch expr.TagType {
 		case searchTypeFileType, searchTypeExt, searchTypeCodec:
@@ -693,7 +719,7 @@ func searchAnchor(expr *SearchExpr, minTok int, mediaIndexed bool) (anchored, sc
 				if strings.TrimSpace(expr.ValueString) == "" {
 					return false, false, true
 				}
-				return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, minTok, mediaIndexed)
+				return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, indexed, mediaIndexed)
 			}
 			// Media string tags (artist/album/title) emit leading-wildcard LIKE/regex
 			// scans on MySQL/MongoDB and must be anchored by an indexed sibling.
@@ -713,8 +739,8 @@ func searchAnchor(expr *SearchExpr, minTok int, mediaIndexed bool) (anchored, sc
 		// A point lookup on the hash index: anchored, never a scan.
 		return true, false, false
 	case SearchAnd, SearchOr, SearchAndNot:
-		la, ls, lp := searchAnchor(expr.Left, minTok, mediaIndexed)
-		ra, rs, rp := searchAnchor(expr.Right, minTok, mediaIndexed)
+		la, ls, lp := searchAnchor(expr.Left, indexed, mediaIndexed)
+		ra, rs, rp := searchAnchor(expr.Right, indexed, mediaIndexed)
 		if expr.Kind == SearchAndNot {
 			// Only the positive side narrows; the negated side is evaluated on
 			// whatever rows the left side produced.
@@ -746,15 +772,12 @@ func searchAnchor(expr *SearchExpr, minTok int, mediaIndexed bool) (anchored, sc
 }
 
 // searchMatcher matches one expression against many files. It gives the answers
-// MatchSearchExpr gives, but splits each text leaf into its runs once instead of
-// once per file, which was most of what matching a file cost. A nil matcher works
-// and remembers nothing.
+// MatchSearchExpr gives, but splits each text leaf once instead of once per file,
+// which was most of what matching a file cost. A nil matcher works and remembers
+// nothing.
 type searchMatcher struct {
-	// runs holds, per text leaf, the runs a name must contain; nil for a leaf with
-	// no term in it, which matches nothing.
-	runs map[*SearchExpr][]string
-	// phrases holds, per text leaf, its quoted phrases (textPhrases).
-	phrases map[*SearchExpr][][]string
+	// needles holds each text leaf's words; nil for a leaf with no term in it.
+	needles map[*SearchExpr]*textNeedle
 }
 
 func (sm *searchMatcher) match(expr *SearchExpr, file File) bool {
@@ -769,131 +792,44 @@ func (sm *searchMatcher) match(expr *SearchExpr, file File) bool {
 	return matches
 }
 
-// textRuns returns the runs leaf's text asks for, and false when it holds no term.
-func (sm *searchMatcher) textRuns(leaf *SearchExpr, text string) ([]string, bool) {
-	if sm != nil {
-		if runs, ok := sm.runs[leaf]; ok {
-			return runs, runs != nil
-		}
-	}
-	var runs []string
-	for _, t := range splitTerms(text) {
-		runs = append(runs, termRuns(strings.ToLower(t))...)
-	}
-	if sm != nil {
-		if sm.runs == nil {
-			sm.runs = map[*SearchExpr][]string{}
-		}
-		sm.runs[leaf] = runs
-	}
-	return runs, runs != nil
-}
-
-// matchText reports whether a lowercased name contains every run of a text leaf.
-func (sm *searchMatcher) matchText(leaf *SearchExpr, text, lowerName string) bool {
-	runs, ok := sm.textRuns(leaf, text)
-	if !ok {
-		return false
-	}
-	for _, run := range runs {
-		if !strings.Contains(lowerName, run) {
-			return false
-		}
-	}
-	for _, ph := range sm.textPhrases(leaf, text) {
-		if !containsPhrase(lowerName, ph) {
-			return false
-		}
-	}
-	return true
-}
-
-func (sm *searchMatcher) textPhrases(leaf *SearchExpr, text string) [][]string {
+// needle returns leaf's text split into what a name must hold.
+func (sm *searchMatcher) needle(leaf *SearchExpr, text string) *textNeedle {
 	if sm == nil {
-		return textPhrases(text)
+		return newTextNeedle(text)
 	}
-	if ph, ok := sm.phrases[leaf]; ok {
-		return ph
+	n, ok := sm.needles[leaf]
+	if !ok {
+		n = newTextNeedle(text)
+		if sm.needles == nil {
+			sm.needles = map[*SearchExpr]*textNeedle{}
+		}
+		sm.needles[leaf] = n
 	}
-	ph := textPhrases(text)
-	if sm.phrases == nil {
-		sm.phrases = map[*SearchExpr][][]string{}
-	}
-	sm.phrases[leaf] = ph
-	return ph
+	return n
 }
 
-// textPhrases returns the quoted phrases of a keyword leaf, each as its lowercased
-// runs. eMule keeps the quotes of a quoted string in the search packet (MFC
-// GetSearchPacket, LexInit(.., true)), as eserver 17.4+ expects. A quote without
-// its partner is ignored, as on Kad (TokenizeOptQuotedSearchTerm). A phrase of one
-// run says nothing the plain run match does not, so it is left out.
-func textPhrases(text string) [][]string {
-	var out [][]string
-	rest := text
+// matchField matches an artist, album or title leaf. Its value is words of the
+// field, not all of it; an empty one constrains nothing.
+func (sm *searchMatcher) matchField(leaf *SearchExpr, value string) bool {
+	if strings.TrimSpace(leaf.ValueString) == "" {
+		return true
+	}
+	return sm.needle(leaf, leaf.ValueString).match(strings.ToLower(value))
+}
+
+// quotedTexts returns what stands between each pair of quotes.
+func quotedTexts(text string) []string {
+	var out []string
 	for {
-		i := strings.IndexByte(rest, '"')
-		if i < 0 {
+		_, rest, ok := strings.Cut(text, `"`)
+		if !ok {
 			return out
 		}
-		j := strings.IndexByte(rest[i+1:], '"')
-		if j < 0 {
+		quoted, after, ok := strings.Cut(rest, `"`)
+		if !ok {
 			return out
 		}
-		if runs := alnumRuns(strings.ToLower(rest[i+1 : i+1+j])); len(runs) > 1 {
-			out = append(out, runs)
-		}
-		rest = rest[i+1+j+1:]
+		out = append(out, quoted)
+		text = after
 	}
-}
-
-// containsPhrase reports whether the runs follow each other in lowerName in
-// order, with nothing but non-letters/digits between them: `matrix reloaded`
-// finds `The.Matrix.Reloaded` and `matrix_reloaded`, not `Reloaded.Matrix` or
-// `Matrix.2.Reloaded`. Like a plain run, the first may start and the last may end
-// inside a word. phraseRegexp is the same rule for the databases.
-func containsPhrase(lowerName string, runs []string) bool {
-	for start := 0; start < len(lowerName); {
-		i := strings.Index(lowerName[start:], runs[0])
-		if i < 0 {
-			return false
-		}
-		pos := start + i + len(runs[0])
-		matched := true
-		for _, r := range runs[1:] {
-			pos = skipSeparators(lowerName, pos)
-			if !strings.HasPrefix(lowerName[pos:], r) {
-				matched = false
-				break
-			}
-			pos += len(r)
-		}
-		if matched {
-			return true
-		}
-		_, size := utf8.DecodeRuneInString(lowerName[start+i:])
-		start += i + size
-	}
-	return false
-}
-
-func skipSeparators(s string, pos int) int {
-	for pos < len(s) {
-		r, size := utf8.DecodeRuneInString(s[pos:])
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			break
-		}
-		pos += size
-	}
-	return pos
-}
-
-// phraseRegexp renders a phrase as a case-insensitive regular expression that
-// MySQL (ICU), MariaDB and MongoDB (PCRE) read alike: containsPhrase's rule.
-func phraseRegexp(runs []string) string {
-	quoted := make([]string, len(runs))
-	for i, r := range runs {
-		quoted[i] = regexp.QuoteMeta(r)
-	}
-	return `(?i)` + strings.Join(quoted, `[^\p{L}\p{N}]*`)
 }

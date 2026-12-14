@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -1317,11 +1319,10 @@ func mongoSourceConjunctFilter(expr *SearchExpr) bson.M {
 // mongoFilter translates a search expression into a match filter. It reports
 // whether the filter needs the joined files document.
 //
-// Text leaves become case-insensitive regexes rather than $text: a regex composes
-// inside $or/$nor, works in any pipeline stage, needs no $meta, and matches the
-// substring semantics of the MySQL (LIKE '%t%') and memory (strings.Contains)
-// engines. FindBySearch separately hoists a single AND-spine text leaf to a $text
-// stage so the text index still gets used for the common case.
+// Text leaves become regexes rather than $text: a regex composes inside $or/$nor,
+// works in any pipeline stage, needs no $meta, and matches whole words without
+// stemming, as the other engines do. A text leaf on the AND spine also gets a $text
+// stage in front, so that the text index narrows the common search (hoistTextLeaf).
 func mongoFilter(expr *SearchExpr) (bson.M, bool) {
 	f, needsFile, prune := mongoFilterNode(expr)
 	if prune {
@@ -1347,7 +1348,7 @@ func isMongoMatchNothing(f bson.M) bool {
 	return ok && len(arr) == 0
 }
 
-// mongoFilterNode mirrors storage.buildSearchNode: prune reports that the node
+// mongoFilterNode mirrors sqlSearch.node: prune reports that the node
 // carries no constraint, so it is removed from the tree and its siblings
 // survive. Returning nil for both "unsupported" and "matches nothing" is what
 // previously let one unrecognised tag discard the whole query.
@@ -1357,19 +1358,11 @@ func mongoFilterNode(expr *SearchExpr) (filter bson.M, needsFile, prune bool) {
 	}
 	switch expr.Kind {
 	case SearchText:
-		terms := splitTerms(expr.Text)
-		if len(terms) == 0 {
+		needle := newTextNeedle(expr.Text)
+		if needle == nil {
 			return mongoMatchNothing(), false, false
 		}
-		filter := mongoNameRegexFilter(terms)
-		if phrases := textPhrases(expr.Text); len(phrases) > 0 {
-			parts := []bson.M{filter}
-			for _, ph := range phrases {
-				parts = append(parts, bson.M{"name": bson.M{"$regex": phraseRegexp(ph)}})
-			}
-			filter = bson.M{"$and": parts}
-		}
-		return filter, false, false
+		return mongoWordsFilter("name", needle), false, false
 	case SearchString:
 		if expr.TagType == searchTypeText {
 			return mongoFilterNode(&SearchExpr{Kind: SearchText, Text: expr.ValueString})
@@ -1383,7 +1376,12 @@ func mongoFilterNode(expr *SearchExpr) (filter bson.M, needsFile, prune bool) {
 			return bson.M{"codec": bson.M{"$regex": "^" + regexp.QuoteMeta(expr.ValueString) + "$", "$options": "i"}}, false, false
 		default:
 			if field, ok := mediaStringField(expr.TagType); ok {
-				return bson.M{field: bson.M{"$regex": regexp.QuoteMeta(expr.ValueString), "$options": "i"}}, false, false
+				needle := newTextNeedle(expr.ValueString)
+				if needle == nil {
+					// An empty value constrains nothing.
+					return bson.M{field: bson.M{"$regex": ""}}, false, false
+				}
+				return mongoWordsFilter(field, needle), false, false
 			}
 			return nil, false, true
 		}
@@ -1634,15 +1632,15 @@ func (m *MongoDBEngine) ServersAll() []Server {
 	return append([]Server(nil), m.servers...)
 }
 
-// mongoNameRegexFilter matches every term's runs (termRuns) against the file
-// name, case insensitively. They are AND-ed, matching BuildSearchWhere and
-// MatchSearchExpr.
-func mongoNameRegexFilter(terms []string) bson.M {
-	parts := make([]bson.M, 0, len(terms))
-	for _, t := range terms {
-		for _, run := range termRuns(t) {
-			parts = append(parts, bson.M{"name": bson.M{"$regex": regexp.QuoteMeta(run), "$options": "i"}})
-		}
+// mongoWordsFilter matches what a text leaf asks for against a field, word by word
+// (wordsRegexp).
+func mongoWordsFilter(field string, needle *textNeedle) bson.M {
+	var parts []bson.M
+	for _, words := range slices.Concat(needle.words, needle.phrases) {
+		parts = append(parts, bson.M{field: bson.M{"$regex": wordsRegexp(words)}})
+	}
+	for _, literal := range needle.literals {
+		parts = append(parts, bson.M{field: bson.M{"$regex": regexp.QuoteMeta(literal), "$options": "i"}})
 	}
 	if len(parts) == 1 {
 		return parts[0]
@@ -1651,23 +1649,21 @@ func mongoNameRegexFilter(terms []string) bson.M {
 }
 
 // hoistTextLeaf reports whether the expression contains exactly one text leaf
-// reachable through conjunctions only, and if so returns the $text search string
-// plus the expression with that leaf removed.
+// reachable through conjunctions only, and if so returns a $text search string that
+// narrows the rows for it. The leaf itself stays in the filter: $text stems, so
+// `star` finds `stars` there too, and the regex makes it whole words.
 //
 // The restriction exists because MongoDB requires a $match containing $text to be
 // the first pipeline stage and forbids $text inside $or/$nor. Anything that does
-// not qualify is matched by regex instead (see mongoFilter).
+// not qualify is matched by regex alone (see mongoFilter).
 //
-// Known divergence: $text tokenizes and stems, so it matches whole words only,
-// whereas the MySQL and memory engines do substring matching. A search for "emul"
-// finds "eMule.zip" on those engines but not through this path. Terms are emitted
-// as quoted phrases so that multiple terms are AND-ed; an unquoted $text search
-// would OR them, which would not match the other two engines.
-func hoistTextLeaf(expr *SearchExpr) (string, *SearchExpr, bool) {
+// Terms are emitted as quoted phrases so that multiple terms are AND-ed; an unquoted
+// $text search would OR them.
+func hoistTextLeaf(expr *SearchExpr) (string, bool) {
 	if countTextLeaves(expr) != 1 {
-		return "", nil, false
+		return "", false
 	}
-	return removeTextLeaf(expr)
+	return spineTextSearch(expr)
 }
 
 func countTextLeaves(expr *SearchExpr) int {
@@ -1707,22 +1703,18 @@ func textLeafSearch(expr *SearchExpr) (string, bool) {
 	default:
 		return "", false
 	}
-	terms := splitTerms(raw)
-	if len(terms) == 0 {
-		return "", false
-	}
-	quoted := make([]string, 0, len(terms))
-	for _, t := range terms {
-		// One phrase per run: a phrase is matched literally, so `"spider-man"`
-		// would miss `Spider.Man`. A stray quote would unbalance the syntax.
-		for _, run := range termRuns(t) {
-			// $text finds whole words: a short run (`1x`) would miss `1x05`. It
-			// stays with the regex filter (textLeafPartial), as on the meta path.
-			if !wordIndexableRun(run) {
+	var quoted []string
+	for _, term := range splitTerms(strings.ToLower(raw)) {
+		for _, words := range wordRuns(term) {
+			// The text index holds a stretch of a continuous script as one word, so
+			// it cannot find a part of it.
+			if hasContinuous(words) {
 				continue
 			}
-			if run = strings.ReplaceAll(run, `"`, ""); run != "" {
-				quoted = append(quoted, `"`+run+`"`)
+			// One phrase per run: a phrase is matched literally, so `"spider-man"`
+			// would miss `Spider.Man`.
+			if text := words[0].Text; utf8.RuneCountInString(text) >= wordIndexMinRun {
+				quoted = append(quoted, `"`+text+`"`)
 			}
 		}
 	}
@@ -1732,64 +1724,22 @@ func textLeafSearch(expr *SearchExpr) (string, bool) {
 	return strings.Join(quoted, " "), true
 }
 
-// textLeafPartial reports whether $text leaves part of a text leaf out: a short
-// run (see textLeafSearch) or a quoted phrase. The leaf then stays in the regex
-// filter as well, which matches every run as a substring.
-func textLeafPartial(expr *SearchExpr) bool {
-	raw := expr.Text
-	if expr.Kind == SearchString {
-		raw = expr.ValueString
-	}
-	if len(textPhrases(raw)) > 0 {
-		return true
-	}
-	for _, t := range splitTerms(raw) {
-		for _, run := range termRuns(t) {
-			if !wordIndexableRun(run) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// removeTextLeaf finds the first text leaf reachable through conjunctions and
-// returns it together with the remaining expression. It descends the left side of
-// AND NOT only: the right side is negated, so a $text there cannot be hoisted.
-func removeTextLeaf(expr *SearchExpr) (string, *SearchExpr, bool) {
+// spineTextSearch returns the $text search of the first text leaf reachable through
+// conjunctions. It descends the left side of AND NOT only: the right side is negated.
+func spineTextSearch(expr *SearchExpr) (string, bool) {
 	if expr == nil {
-		return "", nil, false
-	}
-	if search, ok := textLeafSearch(expr); ok {
-		// $text finds the long words only; a leaf with a short run or a quoted
-		// phrase stays in the regex filter, which checks them and pins the order.
-		if textLeafPartial(expr) {
-			return search, expr, true
-		}
-		return search, nil, true
+		return "", false
 	}
 	switch expr.Kind {
 	case SearchAnd:
-		if search, rest, ok := removeTextLeaf(expr.Left); ok {
-			if rest == nil {
-				return search, expr.Right, true
-			}
-			return search, &SearchExpr{Kind: SearchAnd, Left: rest, Right: expr.Right}, true
+		if search, ok := spineTextSearch(expr.Left); ok {
+			return search, true
 		}
-		if search, rest, ok := removeTextLeaf(expr.Right); ok {
-			if rest == nil {
-				return search, expr.Left, true
-			}
-			return search, &SearchExpr{Kind: SearchAnd, Left: expr.Left, Right: rest}, true
-		}
+		return spineTextSearch(expr.Right)
 	case SearchAndNot:
-		if search, rest, ok := removeTextLeaf(expr.Left); ok && rest != nil {
-			return search, &SearchExpr{Kind: SearchAndNot, Left: rest, Right: expr.Right}, true
-		}
-		// A bare negation has no positive side left to anchor the query, so fall
-		// back to regex rather than emitting a $nor-only filter.
+		return spineTextSearch(expr.Left)
 	}
-	return "", nil, false
+	return textLeafSearch(expr)
 }
 
 // lookupSources resolves source documents to their clients in a single
@@ -1845,12 +1795,6 @@ func (m *MongoDBEngine) lookupSources(ctx context.Context, match bson.M) ([]Sour
 // 270,000 file keys), and only then does the driver need a getMore; with the default
 // first batch of 101 documents, any sweep touching more files than that needed one.
 const mongoWholeResultBatch = math.MaxInt32
-
-// mongoMinTokenSize is the shortest name run a search may rely on (see
-// SearchNeedsScan). The hoisted $text stage is word-based, but every other text
-// leaf is a regex over the whole collection, and a 1-letter run is never worth
-// that scan. It matches the mysql/ngram cutoff.
-const mongoMinTokenSize = 2
 
 // fileKey identifies a file document by its (hash, size) pair, matching the
 // unique index.
@@ -2427,33 +2371,13 @@ func sourceLookupPipeline(match bson.M) mongo.Pipeline {
 func mongoSearchPipeline(expr *SearchExpr) (mongo.Pipeline, bool) {
 	// The same guard as the MySQL engine: a search with no indexable keyword
 	// would end in a regex collection scan.
-	if SearchNeedsScan(expr, mongoMinTokenSize) {
+	if SearchNeedsScan(expr, DialectMySQL) {
 		logging.Debugf("mongodb search: no indexable keyword, dropping query")
 		return nil, false
 	}
-	textSearch, rest, hoisted := hoistTextLeaf(expr)
-
-	filterExpr := expr
-	if hoisted {
-		filterExpr = rest // may be nil when the whole query was just that text leaf
-	}
-
-	var fullMatch bson.M
-	needsFile := false
-	if filterExpr != nil {
-		var restPruned bool
-		fullMatch, needsFile, restPruned = mongoFilterNode(filterExpr)
-		if restPruned {
-			// The remaining branch carried only pruned/unsupported tags; keep the
-			// hoisted $text search if one exists, otherwise reject.
-			fullMatch = nil
-			filterExpr = nil
-		} else if fullMatch == nil {
-			logging.Errorf("mongodb search: unsupported search expression, dropping query")
-			return nil, false
-		}
-	}
-	if !hoisted && fullMatch == nil {
+	textSearch, hoisted := hoistTextLeaf(expr)
+	fullMatch, needsFile, pruned := mongoFilterNode(expr)
+	if pruned || fullMatch == nil {
 		logging.Errorf("mongodb search: search expression produced no filter, dropping query")
 		return nil, false
 	}
@@ -2467,9 +2391,6 @@ func mongoSearchPipeline(expr *SearchExpr) (mongo.Pipeline, bool) {
 			bson.D{{Key: "$addFields", Value: bson.M{"_textScore": bson.M{"$meta": "textScore"}}}},
 		)
 	}
-	if sourceMatch := mongoSourceConjunctFilter(filterExpr); sourceMatch != nil {
-		pipeline = append(pipeline, bson.D{{Key: "$match", Value: sourceMatch}})
-	}
 
 	byScore := bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}}
 	bySources := bson.D{{Key: "$sort", Value: bson.D{{Key: "sources", Value: -1}}}}
@@ -2480,6 +2401,9 @@ func mongoSearchPipeline(expr *SearchExpr) (mongo.Pipeline, bool) {
 	}
 
 	if needsFile {
+		if sourceMatch := mongoSourceConjunctFilter(expr); sourceMatch != nil {
+			pipeline = append(pipeline, bson.D{{Key: "$match", Value: sourceMatch}})
+		}
 		pipeline = append(pipeline, mongoFileJoin("$file_hash", "$file_size")...)
 		pipeline = append(pipeline,
 			bson.D{{Key: "$match", Value: fullMatch}},
@@ -2488,9 +2412,7 @@ func mongoSearchPipeline(expr *SearchExpr) (mongo.Pipeline, bool) {
 		)
 		return pipeline, true
 	}
-	if fullMatch != nil {
-		pipeline = append(pipeline, bson.D{{Key: "$match", Value: fullMatch}})
-	}
+	pipeline = append(pipeline, bson.D{{Key: "$match", Value: fullMatch}})
 	pipeline = append(pipeline, bson.D{{Key: "$group", Value: mongoSearchGroup(hoisted, false)}})
 	if hoisted {
 		pipeline = append(pipeline, byScore, limit)

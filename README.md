@@ -282,7 +282,7 @@ storage:
     connections: 8           # MySQL connection pool cap
     deadlockDelay: 100       # Base deadlock retry delay (ms), doubled per retry with jitter, 6 retries
     schemaFile: misc/enode.sql # DDL applied on first connect when tables are missing
-    dialect: mariadb         # Full-text search: mariadb (portable) | mysql (ngram substring)
+    dialect: mariadb         # Full-text search: mariadb (word index) | mysql (ngram index, 8.0.4+)
   mongodb:
     host: 127.0.0.1          # MongoDB host (used when uri is empty)
     port: 27017              # MongoDB port (used when uri is empty)

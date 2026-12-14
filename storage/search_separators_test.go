@@ -37,25 +37,17 @@ func TestMemorySearchSeparatorInsideWord(t *testing.T) {
 	}
 }
 
-// Both SQL dialects match a word run by run. The mariadb word index used to drop a
-// run shorter than its token size, so `x-men` became `+men*` and found "Mad Men".
+// Both SQL dialects match a term word by word. The mariadb word index used to drop a
+// word shorter than its token size, so `x-men` became `+men*` and found "Mad Men".
 func TestBuildSearchWhereSeparatorInsideWord(t *testing.T) {
 	for _, tc := range []struct {
 		dialect, text, wantSQL string
 		wantArgs               []any
 	}{
-		{DialectMySQL, "spider-man",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ? AND s.name LIKE ?)",
-			[]any{`+"spider" +"man"`, "%spider%", "%man%"}},
-		{DialectMariaDB, "spider-man",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE))",
-			[]any{"+spider* +man*"}},
-		{DialectMariaDB, "x-men",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ?)",
-			[]any{"+men*", "%x%"}},
-		{DialectMySQL, "x-men",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ? AND s.name LIKE ?)",
-			[]any{`+"men"`, "%x%", "%men%"}},
+		{DialectMySQL, "spider-man", "(" + sqlMatch + sqlRe + sqlRe + ")",
+			[]any{`+"spider" +"man"`, nameRe("spider"), nameRe("man")}},
+		{DialectMariaDB, "spider-man", "(" + sqlMatch + sqlRe + sqlRe + ")",
+			[]any{"+spider* +man*", nameRe("spider"), nameRe("man")}},
 	} {
 		sql, args := BuildSearchWhere(&SearchExpr{Kind: SearchText, Text: tc.text}, tc.dialect)
 		t.Logf("input: dialect=%s text=%q output: sql=%q args=%v", tc.dialect, tc.text, sql, args)
@@ -65,15 +57,15 @@ func TestBuildSearchWhereSeparatorInsideWord(t *testing.T) {
 	}
 }
 
-// Mongo's regex fallback and its $text phrases split the word the same way; a
+// Mongo's regex filter and its $text phrases split the word the same way; a
 // `"spider-man"` phrase is matched literally by MongoDB.
 func TestMongoSearchSeparatorInsideWord(t *testing.T) {
 	expr := &SearchExpr{Kind: SearchText, Text: "spider-man"}
 
-	filter := mongoNameRegexFilter(splitTerms(expr.Text))
+	filter := mongoWordsFilter("name", newTextNeedle(expr.Text))
 	want := bson.M{"$and": []bson.M{
-		{"name": bson.M{"$regex": "spider", "$options": "i"}},
-		{"name": bson.M{"$regex": "man", "$options": "i"}},
+		{"name": bson.M{"$regex": nameRe("spider")}},
+		{"name": bson.M{"$regex": nameRe("man")}},
 	}}
 	t.Logf("input: %q output: regex filter=%v", expr.Text, filter)
 	if !reflect.DeepEqual(filter, want) {

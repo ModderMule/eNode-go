@@ -158,14 +158,23 @@ func compareManticoreTable(want, got manticoreShape) (add []manticoreColumn, pro
 		have, inGot := got.Settings[key]
 		switch {
 		case !inGot:
-			problems = append(problems, fmt.Sprintf("option %s is the default, want %s", key, wanted))
+			problems = append(problems, fmt.Sprintf("option %s is the default, want %s", key, shortSetting(wanted)))
 		case !inWant:
-			problems = append(problems, fmt.Sprintf("option %s is %s, want the default", key, have))
+			problems = append(problems, fmt.Sprintf("option %s is %s, want the default", key, shortSetting(have)))
 		case have != wanted:
-			problems = append(problems, fmt.Sprintf("option %s is %s, want %s", key, have, wanted))
+			problems = append(problems, fmt.Sprintf("option %s is %s, want %s", key, shortSetting(have), shortSetting(wanted)))
 		}
 	}
 	return add, problems
+}
+
+// shortSetting cuts a setting down for a log line: a charset_table runs to 40 KB.
+func shortSetting(value string) string {
+	const limit = 60
+	if len(value) <= limit {
+		return value
+	}
+	return value[:limit] + "..."
 }
 
 // parseManticoreDescribe turns DESCRIBE rows — field, type and, where the version

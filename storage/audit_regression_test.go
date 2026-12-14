@@ -155,15 +155,15 @@ func TestAuditRegressionManticoreSecurityAndSchema(t *testing.T) {
 	if me.sourceDoc(sample).id == me2.sourceDoc(sample).id {
 		t.Fatal("two Manticore engines with independent secrets produced identical doc IDs")
 	}
-	// Compact schema columns and infix_fields='name'.
+	// Compact schema columns, and no infix index: searches match whole words.
 	stmt := manticoreCreateStatement("enode_sources", DefaultManticoreTableOptions, false)
-	for _, want := range []string{"hash_hi bigint", "hash_lo bigint", "type uint", "pass uint", "infix_fields='name'"} {
+	for _, want := range []string{"hash_hi bigint", "hash_lo bigint", "type uint", "pass uint"} {
 		if !strings.Contains(stmt, want) {
 			t.Fatalf("CREATE TABLE missing %q: %s", want, stmt)
 		}
 	}
-	if strings.Contains(stmt, "file_hash string") || strings.Contains(stmt, "type string") {
-		t.Fatalf("CREATE TABLE still has wide string attributes: %s", stmt)
+	if strings.Contains(stmt, "infix") || strings.Contains(stmt, "file_hash string") || strings.Contains(stmt, "type string") {
+		t.Fatalf("CREATE TABLE has an infix index or wide string attributes: %s", stmt)
 	}
 
 	// Compound HAVING pushdown.
@@ -214,7 +214,7 @@ func TestAuditRegressionSearchNeedsScan(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := SearchNeedsScan(tc.expr, 2); got != tc.want {
+			if got := SearchNeedsScan(tc.expr, DialectMySQL); got != tc.want {
 				t.Fatalf("SearchNeedsScan = %v, want %v", got, tc.want)
 			}
 		})
@@ -315,7 +315,7 @@ func TestAuditRegressionMirrorNormalizesFile(t *testing.T) {
 		Name: longName,
 		Type: "EmuleCollection",
 	}})
-	got := mr.Search(textLeaf("aaa"), 10)
+	got := mr.Search(textLeaf(strings.Repeat("a", maxNameLen)), 10)
 	if len(got) != 1 {
 		t.Fatalf("expected 1 mirrored file, got %d", len(got))
 	}

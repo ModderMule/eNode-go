@@ -20,7 +20,7 @@ func textLeaf(s string) *SearchExpr {
 // compiles to under the default mariadb dialect: a word-prefix MATCH, not a
 // leading-`%` LIKE. These tests exercise the AND/OR/NOT pruning combiner, which
 // is dialect-independent, so they pin one dialect and reuse this leaf shape.
-const fooLeafSQL = "(MATCH(s.name) AGAINST (? IN BOOLEAN MODE))"
+const fooLeafSQL = "(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name REGEXP ?)"
 
 // One unsupported leaf used to poison the whole tree: buildSearchWhere returned
 // "" for it, and the AND/OR combiner propagated that "" upward through every

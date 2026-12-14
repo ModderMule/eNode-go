@@ -353,7 +353,6 @@ func TestStorageAlerts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	off, on := false, true
 
 	cases := []struct {
 		name   string
@@ -365,9 +364,9 @@ func TestStorageAlerts(t *testing.T) {
 		{"database answering", config.ManticoreConfig{}, closed, nil},
 		{"database circuit open", config.ManticoreConfig{}, open, []string{"MongoDB|logins are refused|" + since.Format(time.RFC3339)}},
 		{"manticore off", config.ManticoreConfig{Enabled: false}, manticore, nil},
-		{"manticore unreachable, fallback", config.ManticoreConfig{Enabled: true, FallbackToEngine: &on}, manticore,
+		{"manticore unreachable, fallback", config.ManticoreConfig{Enabled: true, FallbackToEngine: true}, manticore,
 			[]string{"Manticore|searches run on the database|"}},
-		{"manticore unreachable, no fallback", config.ManticoreConfig{Enabled: true, FallbackToEngine: &off}, manticore,
+		{"manticore unreachable, no fallback", config.ManticoreConfig{Enabled: true, FallbackToEngine: false}, manticore,
 			[]string{"Manticore|searches return no results|"}},
 	}
 	for _, tc := range cases {

@@ -154,9 +154,9 @@ func TestFeedMatchSubFiles(t *testing.T) {
 		t.Fatalf("got %s, want only the whole-set row", fileNames(got))
 	}
 
-	expr := node(storage.SearchAnd, text("season"), text("e02"))
-	got = f.Match(expr, []string{"season", "e02"}, 10)
-	t.Logf("input: season AND e02; output: %s", fileNames(got))
+	expr := node(storage.SearchAnd, text("season"), text("s01e02"))
+	got = f.Match(expr, []string{"season", "s01e02"}, 10)
+	t.Logf("input: season AND s01e02; output: %s", fileNames(got))
 	if len(got) != 1 || got[0].Name != "Foo.Season.1 - foo.s01e02.mkv" {
 		t.Fatalf("got %s, want the second episode under its release's name", fileNames(got))
 	}

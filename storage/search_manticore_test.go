@@ -32,55 +32,55 @@ func TestBuildManticoreQuery(t *testing.T) {
 		having     string
 		postFilter bool
 	}{
-		{name: "one word", expr: textLeaf("Spider"), match: "(@name *spider*)"},
+		{name: "one word", expr: textLeaf("Spider"), match: `(@name "spider")`},
 		{name: "words and separators split into runs", expr: textLeaf("spider-man 2002"),
-			match: "(@name *spider* *man* *2002*)"},
-		{name: "a one-letter run is a whole word", expr: textLeaf("x-men"), match: "(@name x *men*)"},
+			match: `(@name "spider" "man" "2002")`},
+		{name: "a one-letter word", expr: textLeaf("x-men"), match: `(@name "x" "men")`},
 		{name: "CJK is a phrase", expr: textLeaf("東京ラブ"), match: `(@name "東京ラブ")`},
 		{name: "mixed script splits where the tokenizer does", expr: textLeaf("abc東京"),
-			match: `(@name *abc* "東京")`},
+			match: `(@name "abc 東京")`},
 		{name: "AND", expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("a1"), Right: textLeaf("b2")},
-			match: "(@name *a1*) (@name *b2*)"},
+			match: `(@name "a1") (@name "b2")`},
 		{name: "OR is bracketed both sides", expr: &SearchExpr{Kind: SearchOr, Left: textLeaf("a1"), Right: textLeaf("b2")},
-			match: "(((@name *a1*)) | ((@name *b2*)))"},
+			match: `(((@name "a1")) | ((@name "b2")))`},
 		{name: "AND NOT of a keyword", expr: &SearchExpr{Kind: SearchAndNot, Left: textLeaf("a1"), Right: textLeaf("b2")},
-			match: "(@name *a1*) -((@name *b2*))"},
-		{name: "artist is field limited", expr: artistLeaf("Foo Fighters"), match: "(@artist foo fighters)"},
+			match: `(@name "a1") -((@name "b2"))`},
+		{name: "artist is field limited", expr: artistLeaf("Foo Fighters"), match: `(@artist "foo" "fighters")`},
 		{name: "type is normalized", expr: typeExpr("Iso"), filter: "type = ?", args: func() []any {
 			code, _ := manticoreFileType("Pro")
 			return []any{code}
 		}()},
 		{name: "keyword AND attributes",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: &SearchExpr{Kind: SearchAnd, Left: extLeaf("avi"), Right: sizeGt}},
-			match: "(@name *abc*)", filter: "(ext = ? AND size > ?)", args: []any{"avi", uint64(100)}},
+			match: `(@name "abc")`, filter: "(ext = ? AND size > ?)", args: []any{"avi", uint64(100)}},
 		{name: "attributes OR-ed",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: &SearchExpr{Kind: SearchOr, Left: extLeaf("avi"), Right: extLeaf("mkv")}},
-			match: "(@name *abc*)", filter: "(ext = ? OR ext = ?)", args: []any{"avi", "mkv"}},
+			match: `(@name "abc")`, filter: "(ext = ? OR ext = ?)", args: []any{"avi", "mkv"}},
 		{name: "attribute negated",
 			expr:  &SearchExpr{Kind: SearchAndNot, Left: textLeaf("abc"), Right: extLeaf("avi")},
-			match: "(@name *abc*)", filter: "NOT (ext = ?)", args: []any{"avi"}},
+			match: `(@name "abc")`, filter: "NOT (ext = ?)", args: []any{"avi"}},
 		{name: "one counter goes to HAVING",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: sourcesGe},
-			match: "(@name *abc*)", having: "sources >= ?"},
+			match: `(@name "abc")`, having: "sources >= ?"},
 		{name: "two counters push best mandatory leaf to HAVING and post-filter",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: &SearchExpr{Kind: SearchAnd, Left: sourcesGe, Right: completeGe}},
-			match: "(@name *abc*)", having: "completed >= ?", postFilter: true},
+			match: `(@name "abc")`, having: "completed >= ?", postFilter: true},
 		{name: "a size above int64 is clamped", expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"),
 			Right: numericLeaf(SearchTagSize, SearchOpLess, math.MaxUint64)},
-			match: "(@name *abc*)", filter: "size < ?", args: []any{uint64(math.MaxInt64)}},
+			match: `(@name "abc")`, filter: "size < ?", args: []any{uint64(math.MaxInt64)}},
 		{name: "keyword OR attribute is unsupported",
 			expr: &SearchExpr{Kind: SearchOr, Left: textLeaf("abc"), Right: extLeaf("avi")}, outcome: manticoreUnsupported},
 		{name: "negated keyword with no keyword to subtract from is unsupported",
 			expr: &SearchExpr{Kind: SearchAndNot, Left: extLeaf("avi"), Right: textLeaf("abc")}, outcome: manticoreUnsupported},
-		{name: "punctuation-only term is dropped", expr: textLeaf("abc ."), match: "(@name *abc*)"},
+		{name: "punctuation-only term is dropped", expr: textLeaf("abc ."), match: `(@name "abc")`},
 		{name: "ampersand between words is dropped", expr: textLeaf("locke & key 3x06"),
-			match: "(@name *locke* *key* *3x06*)"},
+			match: `(@name "locke" "key" "3x06")`},
 		{name: "punctuation-only leaf matches nothing", expr: textLeaf(". &"), outcome: manticoreEmpty},
 		{name: "punctuation-only leaf is dropped from an OR", expr: &SearchExpr{Kind: SearchOr, Left: textLeaf("abc"), Right: textLeaf("&")},
-			match: "(@name *abc*)"},
+			match: `(@name "abc")`},
 		{name: "empty artist alone is empty", expr: artistLeaf(" "), outcome: manticoreEmpty},
 		{name: "empty artist is pruned beside a keyword",
-			expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: artistLeaf(" ")}, match: "(@name *abc*)"},
+			expr: &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: artistLeaf(" ")}, match: `(@name "abc")`},
 		{name: "hash is a filter", expr: hashLeaf(bytes.Repeat([]byte{0xab}, 16), 0),
 			filter: "(hash_hi = ? AND hash_lo = ?)", args: func() []any {
 				hi, lo, _ := splitHash128(bytes.Repeat([]byte{0xab}, 16))
@@ -88,17 +88,17 @@ func TestBuildManticoreQuery(t *testing.T) {
 			}()},
 		{name: "hash with size filters both",
 			expr:  &SearchExpr{Kind: SearchAnd, Left: textLeaf("abc"), Right: hashLeaf(bytes.Repeat([]byte{0x01}, 16), 1234)},
-			match: "(@name *abc*)", filter: "(hash_hi = ? AND hash_lo = ? AND size = ?)",
+			match: `(@name "abc")`, filter: "(hash_hi = ? AND hash_lo = ? AND size = ?)",
 			args: func() []any {
 				hi, lo, _ := splitHash128(bytes.Repeat([]byte{0x01}, 16))
 				return []any{hi, lo, uint64(1234)}
 			}()},
 		{name: "unsupported pruned by an AND NOT", expr: &SearchExpr{Kind: SearchAndNot, Left: textLeaf("abc"), Right: textLeaf("  ")},
-			match: "(@name *abc*)"},
+			match: `(@name "abc")`},
 		{name: "all-whitespace keyword is empty", expr: textLeaf("   "), outcome: manticoreEmpty},
 		{name: "unknown tag alone is empty", expr: unsupportedLeaf(), outcome: manticoreEmpty},
 		{name: "unknown tag is pruned beside a keyword",
-			expr: &SearchExpr{Kind: SearchAnd, Left: unsupportedLeaf(), Right: textLeaf("abc")}, match: "(@name *abc*)"},
+			expr: &SearchExpr{Kind: SearchAnd, Left: unsupportedLeaf(), Right: textLeaf("abc")}, match: `(@name "abc")`},
 		{name: "contradiction wins over unsupported under AND",
 			expr:    &SearchExpr{Kind: SearchAnd, Left: textLeaf(" "), Right: &SearchExpr{Kind: SearchOr, Left: textLeaf("abc"), Right: extLeaf("avi")}},
 			outcome: manticoreEmpty},
@@ -200,7 +200,7 @@ func hasPunctuationOnlyTerm(expr *SearchExpr) bool {
 		text = expr.ValueString
 	}
 	for _, term := range splitTerms(text) {
-		if len(alnumRuns(term)) == 0 {
+		if len(NameWords(term)) == 0 {
 			return true
 		}
 	}

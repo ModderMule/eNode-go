@@ -3,26 +3,13 @@ package storage
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"strings"
-	"unicode"
 )
 
-// manticoreMinInfix is the min_infix_len the default table options set: the
-// shortest run a `*run*` wildcard expands. A shorter run matched as a wildcard
-// finds nothing at all, so it is looked up as a whole keyword instead.
-const manticoreMinInfix = 2
-
-// manticoreQueryOpts controls how buildManticoreQueryOpts matches the table's
-// infix configuration.
-type manticoreQueryOpts struct {
-	minInfix      int
-	infixNameOnly bool
-}
-
-var defaultManticoreQueryOpts = manticoreQueryOpts{
-	minInfix:      manticoreMinInfix,
-	infixNameOnly: true,
-}
+// manticoreMinWord is the shortest word that anchors a search on its own. A single
+// letter or digit is in a good part of all names.
+const manticoreMinWord = 2
 
 // manticoreTypeCodes maps canonical eD2K file types to compact uint attribute values.
 var manticoreTypeCodes = [...]string{"", "Image", "Audio", "Video", "Pro", "Doc"}
@@ -103,16 +90,9 @@ type aggNode struct {
 	right *aggNode
 }
 
-// buildManticoreQuery renders a search tree for Manticore using default options.
+// buildManticoreQuery renders a search tree for Manticore.
 func buildManticoreQuery(expr *SearchExpr) (manticoreQuery, manticoreOutcome) {
-	return buildManticoreQueryOpts(expr, defaultManticoreQueryOpts)
-}
-
-func buildManticoreQueryOpts(expr *SearchExpr, opts manticoreQueryOpts) (manticoreQuery, manticoreOutcome) {
-	if opts.minInfix <= 0 {
-		opts.minInfix = manticoreMinInfix
-	}
-	node := manticoreNode(expr, opts)
+	node := manticoreNode(expr)
 	switch {
 	case node.unsupported:
 		return manticoreQuery{}, manticoreUnsupported
@@ -240,16 +220,16 @@ var (
 	mUnsupported   = mNode{unsupported: true}
 )
 
-func manticoreNode(expr *SearchExpr, opts manticoreQueryOpts) mNode {
+func manticoreNode(expr *SearchExpr) mNode {
 	if expr == nil {
 		return mPruned
 	}
 	switch expr.Kind {
 	case SearchText:
-		return manticoreTextLeaf("name", expr.Text, opts)
+		return manticoreTextLeaf("name", expr.Text)
 	case SearchString:
 		if expr.TagType == searchTypeText {
-			return manticoreTextLeaf("name", expr.ValueString, opts)
+			return manticoreTextLeaf("name", expr.ValueString)
 		}
 		switch expr.TagType {
 		case searchTypeFileType:
@@ -269,7 +249,7 @@ func manticoreNode(expr *SearchExpr, opts manticoreQueryOpts) mNode {
 			if strings.TrimSpace(expr.ValueString) == "" {
 				return mPruned
 			}
-			return manticoreTextLeaf(field, expr.ValueString, opts)
+			return manticoreTextLeaf(field, expr.ValueString)
 		}
 		return mPruned
 	case SearchUInt32, SearchUInt64:
@@ -296,7 +276,7 @@ func manticoreNode(expr *SearchExpr, opts manticoreQueryOpts) mNode {
 		}
 		return mNode{filter: "(hash_hi = ? AND hash_lo = ? AND size = ?)", args: []any{hi, lo, clampInt64(expr.ValueUint)}}
 	case SearchAnd, SearchOr, SearchAndNot:
-		return combineManticoreNodes(expr.Kind, manticoreNode(expr.Left, opts), manticoreNode(expr.Right, opts))
+		return combineManticoreNodes(expr.Kind, manticoreNode(expr.Left), manticoreNode(expr.Right))
 	default:
 		return mPruned
 	}
@@ -421,110 +401,41 @@ var aggTrue = &aggNode{kind: SearchUInt64, tag: SearchTagSources, op: SearchOpGr
 
 // manticoreTextLeaf renders a keyword leaf as a MATCH group limited to one field.
 //
-// The words are split into runs exactly as the other engines split them
-// (termRuns), and each run becomes:
+// The leaf is split as the memory engine splits it (newTextNeedle), and each word or
+// run of words becomes a phrase: one word is that whole word, and for a script
+// without spaces, which the index holds one character at a time, the phrase is the
+// characters in order.
 //
-//	*run*  — a substring of a word, the memory engine's semantics, through the
-//	         min_infix_len index
-//	run    — a whole word, for a run shorter than min_infix_len, which a wildcard
-//	         would not find at all
-//	"run"  — a phrase, for a run in a script without spaces (CJK, Thai): the
-//	         ngram tokenizer indexes every character on its own, so the phrase
-//	         is the characters in order
-//
-// A run holds only letters and digits (alnumRuns), so it can carry none of the
-// characters Manticore's query syntax reserves. A term with no run at all — pure
-// punctuation such as the `&` of `locke & key` — is matched literally by the
-// other engines, but the tokenizer indexes no punctuation, so it is dropped here:
-// the rest of the leaf answers, a little wider than the database would. A leaf
-// that is nothing but punctuation matches nothing, as a search too short to index.
-func manticoreTextLeaf(field, text string, opts manticoreQueryOpts) mNode {
-	terms := splitTerms(text)
-	if len(terms) == 0 {
+// A word holds only letters, digits and marks, so it can carry none of the
+// characters Manticore's query syntax reserves, and the quotes keep it from reading
+// as an operator. A term with no word at all — pure punctuation such as the `&` of
+// `locke & key` — is matched literally by the other engines, but the tokenizer
+// indexes no punctuation, so it is dropped here: the rest of the leaf answers, a
+// little wider than the database would. A leaf that is nothing but punctuation
+// matches nothing, as a search too short to index.
+func manticoreTextLeaf(field, text string) mNode {
+	needle := newTextNeedle(text)
+	if needle == nil || len(needle.words) == 0 {
 		return mContradiction
 	}
-	allowInfix := !opts.infixNameOnly || field == "name"
-	var parts []string
-	for _, term := range terms {
-		for _, run := range alnumRuns(term) {
-			parts = append(parts, manticoreRunTerms(strings.ToLower(run), opts.minInfix, allowInfix)...)
-		}
-	}
-	if len(parts) == 0 {
-		return mContradiction
-	}
-	for _, ph := range textPhrases(text) {
-		parts = append(parts, manticorePhrase(ph, opts.minInfix, allowInfix))
+	parts := make([]string, 0, len(needle.words))
+	for _, words := range slices.Concat(needle.words, needle.phrases) {
+		parts = append(parts, manticorePhrase(words))
 	}
 	return mNode{match: "(@" + field + " " + strings.Join(parts, " ") + ")"}
 }
 
-// manticorePhrase renders a quoted phrase as a Manticore phrase: `"*matrix
-// reloaded*"`. The first run may start and the last may end inside a word, the
-// runs between are whole words, as containsPhrase has it. Words glued together
-// with no separator (TheMatrixReloaded) are one token and not found: best effort.
-func manticorePhrase(runs []string, minInfix int, allowInfix bool) string {
-	var segs []string
-	for _, run := range runs {
-		segs = append(segs, manticoreScriptSegments(run)...)
-	}
-	wild := func(seg string) bool {
-		if !allowInfix {
-			return false
-		}
-		r := []rune(seg)
-		return len(r) >= minInfix && !isContinuousScript(r[0])
-	}
-	if wild(segs[0]) {
-		segs[0] = "*" + segs[0]
-	}
-	if last := len(segs) - 1; wild(segs[last]) {
-		segs[last] += "*"
-	}
-	return `"` + strings.Join(segs, " ") + `"`
-}
-
-// manticoreScriptSegments splits a run where it changes between a spaced and an
-// unspaced script, since the tokenizer splits it there too.
-func manticoreScriptSegments(run string) []string {
-	var out []string
+func manticorePhrase(words []NameWord) string {
 	var b strings.Builder
-	cont := false
-	for _, r := range run {
-		if c := isContinuousScript(r); c != cont && b.Len() > 0 {
-			out = append(out, b.String())
-			b.Reset()
+	b.WriteByte('"')
+	for i, w := range words {
+		if i > 0 {
+			b.WriteByte(' ')
 		}
-		cont = isContinuousScript(r)
-		b.WriteRune(r)
+		b.WriteString(w.Text)
 	}
-	if b.Len() > 0 {
-		out = append(out, b.String())
-	}
-	return out
-}
-
-// manticoreRunTerms renders a run as MATCH terms, one per script segment.
-func manticoreRunTerms(run string, minInfix int, allowInfix bool) []string {
-	var out []string
-	for _, seg := range manticoreScriptSegments(run) {
-		switch {
-		case isContinuousScript([]rune(seg)[0]):
-			out = append(out, `"`+seg+`"`)
-		case !allowInfix || len([]rune(seg)) < minInfix:
-			out = append(out, seg)
-		default:
-			out = append(out, "*"+seg+"*")
-		}
-	}
-	return out
-}
-
-// isContinuousScript reports whether r belongs to a script written without
-// spaces, the set Manticore's ngram_chars='cont' covers.
-func isContinuousScript(r rune) bool {
-	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul,
-		unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar, unicode.Tibetan)
+	b.WriteByte('"')
+	return b.String()
 }
 
 // manticoreNumericAttr is the attribute a numeric leaf constrains. Sources and

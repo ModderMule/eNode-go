@@ -31,10 +31,10 @@ func TestBuildQuery(t *testing.T) {
 		ok   bool
 	}{
 		{"single keyword", text("ubuntu"), Query{Terms: []string{"ubuntu"}}, true},
-		{"multi-word leaf", text("ubuntu  24.04 iso"), Query{Terms: []string{"ubuntu", "iso"}}, true},
-		// A word index finds whole words: `1x` would miss `1x05`, so short words
-		// are left to the substring re-check.
-		{"short word not forwarded", text("Instinct m1080p 1x"), Query{Terms: []string{"Instinct", "m1080p"}}, true},
+		{"multi-word leaf", text("ubuntu  24.04 iso"), Query{Terms: []string{"ubuntu", "24.04", "iso"}}, true},
+		// A short word is forwarded beside a longer one, but makes no search alone.
+		{"short word forwarded", text("Instinct m1080p 1x"), Query{Terms: []string{"Instinct", "m1080p", "1x"}}, true},
+		{"punctuation not forwarded", text("locke & key"), Query{Terms: []string{"locke", "key"}}, true},
 		{"only short words forward nothing", text("1x ab"), Query{}, false},
 		{"continuous script forwarded", text("电影"), Query{Terms: []string{"电影"}}, true},
 		{"and of leaves", node(storage.SearchAnd, text("ubuntu"), tagString(storage.SearchTermTag, "desktop")),

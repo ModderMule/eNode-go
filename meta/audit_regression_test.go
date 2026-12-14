@@ -143,11 +143,11 @@ func TestAuditRegressionFeedCompactAndShedder(t *testing.T) {
 		t.Errorf("5000 feed rows retained %d bytes (> 2.2 MB); Feed not compacted", retained)
 	}
 
-	// Substring query inside a sub-file name must still match via inverted index.
-	expr := node(storage.SearchAnd, text("series.042"), text("e12"))
-	got := f.Match(expr, []string{"series.042", "e12"}, 10)
+	// A word of a sub-file name must still match via inverted index.
+	expr := node(storage.SearchAnd, text("series.042"), text("s01e12"))
+	got := f.Match(expr, []string{"series.042", "s01e12"}, 10)
 	if len(got) != 1 || !strings.Contains(got[0].Name, "s01e12") {
-		t.Fatalf("substring match = %s, want series.042 s01e12", fileNames(got))
+		t.Fatalf("sub-file match = %s, want series.042 s01e12", fileNames(got))
 	}
 
 	sh, ok := any(f).(shedder)

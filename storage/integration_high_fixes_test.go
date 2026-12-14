@@ -270,7 +270,7 @@ func TestMySQLAddFileWithHostileTags(t *testing.T) {
 	hostile := File{
 		Hash: []byte("1111111111111111"),
 		// Over varchar(255), and an extension over varchar(8).
-		Name: strings.Repeat("x", 400) + ".torrent-part001",
+		Name: "hostile " + strings.Repeat("x", 400) + ".torrent-part001",
 		Size: 4096,
 		// Not an ENUM member: eMule sends this for collection files.
 		Type:      "EmuleCollection",
@@ -316,7 +316,7 @@ func TestMySQLAddFileWithHostileTags(t *testing.T) {
 	}
 
 	// And the file must actually be findable, which is the point of the fix.
-	found := engine.FindBySearch(&SearchExpr{Kind: SearchText, Text: strings.Repeat("x", 20)})
+	found := engine.FindBySearch(&SearchExpr{Kind: SearchText, Text: "hostile"})
 	t.Logf("output: search found %d results", len(found))
 	if len(found) == 0 {
 		t.Fatal("file with hostile tags was stored but is not searchable")
@@ -458,7 +458,7 @@ func TestMySQLAddFilesBatch(t *testing.T) {
 		{Hash: h1, Size: 100, Name: "alpha first.avi"},
 		{Hash: h2, Size: 200, Name: "beta.mp3", Completed: 1},
 		{Hash: h1, Size: 100, Name: "alpha renamed.avi"},
-		{Hash: h3, Size: 4096, Name: strings.Repeat("x", 400) + ".torrent-part001",
+		{Hash: h3, Size: 4096, Name: "hostile " + strings.Repeat("x", 400) + ".torrent-part001",
 			Type: "EmuleCollection", Codec: strings.Repeat("c", 100), Completed: 1},
 	}
 	offerB := []File{
@@ -520,7 +520,7 @@ func TestMySQLAddFilesBatch(t *testing.T) {
 	if got := len(engine.GetSources(h1, 100)); got != 2 {
 		t.Errorf("GetSources(h1/100) returned %d, want 2", got)
 	}
-	found := engine.FindBySearch(&SearchExpr{Kind: SearchText, Text: strings.Repeat("x", 20)})
+	found := engine.FindBySearch(&SearchExpr{Kind: SearchText, Text: "hostile"})
 	t.Logf("output: hostile file search found %d", len(found))
 	if len(found) != 1 {
 		t.Errorf("hostile file search found %d results, want 1", len(found))
@@ -586,7 +586,7 @@ func TestMongoAddFilesBatch(t *testing.T) {
 		{Hash: h1, Size: 100, Name: "alpha first.avi"},
 		{Hash: h2, Size: 200, Name: "beta.mp3", Completed: 1},
 		{Hash: h1, Size: 100, Name: "alpha renamed.avi"},
-		{Hash: h3, Size: 4096, Name: strings.Repeat("x", 400) + ".torrent-part001",
+		{Hash: h3, Size: 4096, Name: "hostile " + strings.Repeat("x", 400) + ".torrent-part001",
 			Type: "EmuleCollection", Codec: strings.Repeat("c", 100), Completed: 1},
 	}
 	offerB := []File{

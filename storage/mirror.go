@@ -156,13 +156,14 @@ func (m *Mirror) Search(expr *SearchExpr, limit int) []File {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var out []File
+	matcher := &searchMatcher{}
 	match := func(id uint32) bool {
 		rec := m.recs.at(id)
 		if rec.flags&mirrorLive == 0 {
 			return false
 		}
 		f := rec.file(false)
-		if MatchSearchExpr(expr, f) {
+		if matcher.match(expr, f) {
 			f.Hash = append([]byte(nil), rec.hash[:]...)
 			out = append(out, f)
 		}

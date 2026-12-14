@@ -24,11 +24,11 @@ The suite runs these query kinds:
 |---|---|
 | `rare1` | one word of a stored name |
 | `and2` | two words of a stored name, ANDed |
-| `substr` | a 4-character piece from inside a word, which only a substring match finds |
+| `substr` | a 4-character piece from inside a word: whole-word matching finds nothing (versions up to 0.5.37 matched substrings) |
 | `common` | `bin`, which is in every name |
 | `miss` | `zzqxv`, which is in none |
 
-`rare1`, `and2` and `substr` must return hits, so a broken index fails the run
+`rare1` and `and2` must return hits, so a broken index fails the run
 instead of timing empty answers.
 
 ## Running

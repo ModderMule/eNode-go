@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unsafe"
 
 	"enode/logging"
@@ -822,9 +821,9 @@ func containsFold(s, lowerNeedle string) bool {
 	return false
 }
 
-// feedIndex is a compact release-level trigram-over-vocabulary inverted index
-// (same principle as storage.nameIndex) so Feed.Match avoids scanning all rows
-// while preserving exact case-insensitive substring semantics (e.g. "e02" inside "s01e02").
+// feedIndex is a compact release-level inverted index over storage.NameWords (same
+// principle as storage.nameIndex) so Feed.Match avoids scanning all rows. Only text
+// in scripts without spaces needs the trigrams: every other word is looked up whole.
 type feedIndex struct {
 	vocab map[string]uint32
 	words []string
@@ -843,7 +842,8 @@ func newFeedIndex() feedIndex {
 	}
 }
 
-func (x *feedIndex) internWord(w string) uint32 {
+func (x *feedIndex) internWord(word storage.NameWord) uint32 {
+	w := word.Text
 	if wid, ok := x.vocab[w]; ok {
 		return wid
 	}
@@ -869,7 +869,7 @@ func (x *feedIndex) internWord(w string) uint32 {
 	x.post = append(x.post, nil)
 	x.bytes += 64 // map entry + slice slots
 
-	if len(stored) >= 3 {
+	if word.Continuous {
 		var seenBuf [16]uint32
 		seen := seenBuf[:0]
 		for i := 0; i+3 <= len(stored); i++ {
@@ -890,8 +890,8 @@ func (x *feedIndex) indexRelease(relID uint32, rel *feedRelease) {
 		if s == "" {
 			return
 		}
-		for _, run := range feedAlnumRuns(strings.ToLower(s)) {
-			wid := x.internWord(run)
+		for _, w := range storage.NameWords(strings.ToLower(s)) {
+			wid := x.internWord(w)
 			if _, ok := seen[wid]; ok {
 				continue
 			}
@@ -908,33 +908,29 @@ func (x *feedIndex) indexRelease(relID uint32, rel *feedRelease) {
 }
 
 // candidates returns a superset of live release IDs that can match lowerTerms.
-// narrowed is false when no term yields a >= 3-byte run or postings are too wide,
+// narrowed is false when no term holds a word or postings are too wide,
 // telling Match to fall back to scanning all releases.
 func (x *feedIndex) candidates(lowerTerms []string, liveReleases int) ([]uint32, bool) {
 	if len(lowerTerms) == 0 || liveReleases == 0 {
 		return nil, false
 	}
-	var runs []string
+	var words []storage.NameWord
 	for _, t := range lowerTerms {
-		for _, r := range feedAlnumRuns(t) {
-			if len(r) >= 3 {
-				runs = append(runs, r)
-			}
-		}
+		words = append(words, storage.NameWords(t)...)
 	}
-	if len(runs) == 0 {
+	if len(words) == 0 {
 		return nil, false
 	}
 
-	// Pick runs with smallest matching word lists first to minimize work.
-	type runMatch struct {
+	// Pick words with smallest matching word lists first to minimize work.
+	type wordMatch struct {
 		wids  []uint32
 		total int
 	}
 	maxTotal := max(4096, liveReleases/2)
-	var matches []runMatch
-	for _, r := range runs {
-		wids := x.wordsContaining(r)
+	var matches []wordMatch
+	for _, w := range words {
+		wids := x.wordsMatching(w)
 		if len(wids) == 0 {
 			return nil, true // guaranteed zero matches
 		}
@@ -942,7 +938,7 @@ func (x *feedIndex) candidates(lowerTerms []string, liveReleases int) ([]uint32,
 		for _, wid := range wids {
 			tot += len(x.post[wid])
 		}
-		matches = append(matches, runMatch{wids: wids, total: tot})
+		matches = append(matches, wordMatch{wids: wids, total: tot})
 	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i].total < matches[j].total })
 	if matches[0].total > maxTotal {
@@ -963,10 +959,18 @@ func (x *feedIndex) candidates(lowerTerms []string, liveReleases int) ([]uint32,
 	return cur, true
 }
 
-func (x *feedIndex) wordsContaining(run string) []uint32 {
-	if len(run) < 3 {
-		return nil
+// wordsMatching returns the ids of the vocabulary words w matches.
+func (x *feedIndex) wordsMatching(w storage.NameWord) []uint32 {
+	if w.Continuous {
+		return x.wordsContaining(w.Text)
 	}
+	if wid, ok := x.vocab[w.Text]; ok {
+		return []uint32{wid}
+	}
+	return nil
+}
+
+func (x *feedIndex) wordsContaining(run string) []uint32 {
 	// Intersect trigram posting lists (shortest first).
 	var lists [][]uint32
 	for i := 0; i+3 <= len(run); i++ {
@@ -1031,25 +1035,6 @@ func intersectSortedU32(a, b []uint32) []uint32 {
 
 func feedTrigram(s string, i int) uint32 {
 	return uint32(s[i])<<16 | uint32(s[i+1])<<8 | uint32(s[i+2])
-}
-
-func feedAlnumRuns(lower string) []string {
-	var runs []string
-	start := -1
-	for i, r := range lower {
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			if start < 0 {
-				start = i
-			}
-		} else if start >= 0 {
-			runs = append(runs, lower[start:i])
-			start = -1
-		}
-	}
-	if start >= 0 {
-		runs = append(runs, lower[start:])
-	}
-	return runs
 }
 
 // Refill delays after a shed: the first refill waits feedRefillMinDelay with no

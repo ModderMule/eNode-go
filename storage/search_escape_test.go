@@ -1,7 +1,7 @@
 package storage
 
 import (
-	"strings"
+	"reflect"
 	"testing"
 )
 
@@ -53,12 +53,8 @@ func TestBuildSearchWhereWildcardSeparatesRuns(t *testing.T) {
 	t.Logf("input: text search %q", "a%b")
 	t.Logf("output: sql=%q args=%v", sql, args)
 
-	if len(args) != 2 || args[0] != "%a%" || args[1] != "%b%" {
-		t.Fatalf("args = %v, want [%%a%% %%b%%]", args)
-	}
-	for _, a := range args {
-		if strings.Count(a.(string), "%") != 2 {
-			t.Fatalf("bound arg %q carries a wildcard from the term", a)
-		}
+	want := []any{"%a%", nameRe("a"), "%b%", nameRe("b")}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("args = %v, want %v", args, want)
 	}
 }

@@ -934,6 +934,12 @@ type StorageConfig struct {
 	// CountCacheSeconds is how long the advertised client and file totals are
 	// served from one reading before the engine is asked again. Read at startup.
 	CountCacheSeconds int `yaml:"countCacheSeconds"`
+	// ContinuousScripts are the Unicode scripts written without spaces between words,
+	// whose text a search finds anywhere in a name; any other keyword matches whole
+	// words only. Read by the memory engine, Manticore and the re-check of meta and
+	// peer rows. Absent is storage.DefaultContinuousScripts, [] is none. Read at
+	// startup; changing it rebuilds the Manticore index.
+	ContinuousScripts []string `yaml:"continuousScripts"`
 
 	Cleanup  CleanupConfig  `yaml:"cleanup"`
 	Snapshot SnapshotConfig `yaml:"snapshot"`
@@ -1086,8 +1092,8 @@ type MySQLConfig struct {
 	SchemaFile string `yaml:"schemaFile"`
 	// Dialect selects the full-text search strategy, since MariaDB and MySQL do
 	// not share one. "mariadb" (the default) uses a plain word-based FULLTEXT
-	// index and word-prefix matching, portable to both servers. "mysql" uses the
-	// ngram parser (MySQL 5.7.6+ only) for true substring matching. See
+	// index, portable to both servers. "mysql" uses the ngram parser (MySQL 8.0.4+
+	// only). Both match whole words. See
 	// storage.DialectMariaDB / storage.DialectMySQL and docs/database-engines.local.md.
 	Dialect string `yaml:"dialect"`
 }
@@ -1121,8 +1127,9 @@ type ManticoreConfig struct {
 	// ReconcileIntervalMinutes is a *int so that an explicit 0, which turns the
 	// periodic pass off, is told apart from an absent key, which is the default.
 	ReconcileIntervalMinutes *int `yaml:"reconcileIntervalMinutes"`
-	// FallbackToEngine is a *bool because its default is on.
-	FallbackToEngine *bool `yaml:"fallbackToEngine"`
+	// FallbackToEngine runs the searches Manticore cannot answer on the database;
+	// off by default.
+	FallbackToEngine bool `yaml:"fallbackToEngine"`
 }
 
 // DefaultManticoreReconcileMinutes is storage.manticore.reconcileIntervalMinutes
@@ -1135,13 +1142,6 @@ func (c ManticoreConfig) ReconcileIntervalMinutesOrDefault() int {
 		return DefaultManticoreReconcileMinutes
 	}
 	return max(*c.ReconcileIntervalMinutes, 0)
-}
-
-// FallbackToEngineOrDefault reports whether a search Manticore fails, cannot
-// express, or gets before its index is filled runs on the database, defaulting to
-// true. Off, no search reaches the database's full-text index.
-func (c ManticoreConfig) FallbackToEngineOrDefault() bool {
-	return boolOrDefault(c.FallbackToEngine, true)
 }
 
 func Load(path string) (Config, error) {
@@ -1336,6 +1336,9 @@ func setDefaults(cfg *Config) error {
 	if cfg.Storage.Engine == "" {
 		cfg.Storage.Engine = "memory"
 	}
+	if err := storage.CheckContinuousScripts(cfg.Storage.ContinuousScripts); err != nil {
+		return fmt.Errorf("storage.continuousScripts: %w", err)
+	}
 	if cfg.Storage.CountCacheSeconds <= 0 {
 		cfg.Storage.CountCacheSeconds = DefaultCountCacheSeconds
 	}
@@ -1363,7 +1366,7 @@ func setDefaults(cfg *Config) error {
 		cfg.Storage.MySQL.SchemaFile = "misc/enode.sql"
 	}
 	// Default to the portable word-based dialect; an operator on real MySQL opts
-	// into the ngram substring path explicitly. Fail fast on a typo rather than
+	// into the ngram path explicitly. Fail fast on a typo rather than
 	// silently picking a strategy the operator did not intend.
 	if cfg.Storage.MySQL.Dialect == "" {
 		cfg.Storage.MySQL.Dialect = storage.DialectMariaDB
@@ -1551,14 +1554,15 @@ func (c Config) StorageEngineConfig() storage.Config {
 		Columnar:          mc.Columnar,
 		ExpansionLimit:    mc.ExpansionLimit,
 		ReconcileInterval: time.Duration(mc.ReconcileIntervalMinutesOrDefault()) * time.Minute,
-		FallbackToEngine:  mc.FallbackToEngineOrDefault(),
+		FallbackToEngine:  mc.FallbackToEngine,
 		Guard:             guard,
 	}
 	return storage.Config{
-		Engine:    c.Storage.Engine,
-		MySQL:     mysqlCfg,
-		MongoDB:   mongoCfg,
-		Manticore: manticoreCfg,
+		Engine:            c.Storage.Engine,
+		MySQL:             mysqlCfg,
+		MongoDB:           mongoCfg,
+		Manticore:         manticoreCfg,
+		ContinuousScripts: c.Storage.ContinuousScripts,
 	}
 }
 

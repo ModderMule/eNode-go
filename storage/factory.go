@@ -16,6 +16,9 @@ type Config struct {
 	// mysql or mongodb engine's searches. The memory engine has its own index and
 	// ignores it.
 	Manticore ManticoreConfig
+	// ContinuousScripts are the scripts matched anywhere in a name instead of by whole
+	// word; see SetContinuousScripts. nil is the default list.
+	ContinuousScripts []string
 	// KeepOnline leaves the online flags of the previous run alone in Init. Set for
 	// a process taking over from a predecessor by handover (internal/handoff): the
 	// predecessor's sessions are still connected, and move to this process with
@@ -214,6 +217,9 @@ type preparedOfferEngine interface {
 }
 
 func NewEngine(cfg Config) (Engine, error) {
+	if err := SetContinuousScripts(cfg.ContinuousScripts); err != nil {
+		return nil, fmt.Errorf("storage.continuousScripts: %w", err)
+	}
 	var engine Engine
 	var err error
 	switch cfg.Engine {

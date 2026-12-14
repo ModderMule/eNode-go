@@ -31,7 +31,9 @@ type ManticoreConfig struct {
 	DSN string
 	// Table is the real-time table the source rows are mirrored into.
 	Table string
-	// TableOptions follow the column list of CREATE TABLE. A change to them only
+	// TableOptions follow the column list of CREATE TABLE. The character set aliases
+	// `non_cont` and `cont` are replaced by the sets of the continuous scripts
+	// (manticoreTableOptions). A change to them only
 	// takes effect after a start with Recreate.
 	TableOptions string
 	// Timeout bounds one search: Manticore's max_query_time, and a client deadline
@@ -45,7 +47,8 @@ type ManticoreConfig struct {
 	// Connections sizes Manticore's SQL connection pool (MaxOpenConns and MaxIdleConns).
 	// Zero defaults to DefaultManticoreConnections (8).
 	Connections int
-	// ExpansionLimit caps wildcard infix expansions per query (OPTION expansion_limit).
+	// ExpansionLimit caps wildcard expansions per query (OPTION expansion_limit).
+	// Whole-word searches have none.
 	// Zero leaves Manticore's server default.
 	ExpansionLimit int
 	// Columnar stores the attributes the server never updates in place (hashes,
@@ -82,7 +85,7 @@ type ManticoreConfig struct {
 const (
 	DefaultManticoreDSN               = "tcp(127.0.0.1:9306)/"
 	DefaultManticoreTable             = "enode_sources"
-	DefaultManticoreTableOptions      = "min_infix_len='2' infix_fields='name' charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
+	DefaultManticoreTableOptions      = "charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
 	DefaultManticoreTimeout           = 2 * time.Second
 	DefaultManticoreBatchSize         = 500
 	DefaultManticoreQueueSize         = 20000
@@ -150,10 +153,9 @@ const (
 type ManticoreEngine struct {
 	Engine
 
-	cfg       ManticoreConfig
-	queryOpts manticoreQueryOpts
-	db        *sql.DB
-	guard     *dbGuard
+	cfg   ManticoreConfig
+	db    *sql.DB
+	guard *dbGuard
 	// bumpOnDisconnect mirrors the mongodb engine, which stamps time_offer on the
 	// sources of a client that leaves; mysql keeps the time of the last offer.
 	bumpOnDisconnect bool
@@ -300,6 +302,7 @@ type manticoreDoc struct {
 // NewManticoreEngine wraps inner. Nothing is connected until Init.
 func NewManticoreEngine(inner Engine, cfg ManticoreConfig) (*ManticoreEngine, error) {
 	cfg = cfg.withDefaults()
+	cfg.TableOptions = manticoreTableOptions(cfg.TableOptions)
 	dsn, err := manticoreDSN(cfg.DSN)
 	if err != nil {
 		return nil, err
@@ -317,7 +320,6 @@ func NewManticoreEngine(inner Engine, cfg ManticoreConfig) (*ManticoreEngine, er
 	m := &ManticoreEngine{
 		Engine:           inner,
 		cfg:              cfg,
-		queryOpts:        parseManticoreQueryOpts(cfg.TableOptions),
 		db:               db,
 		guard:            newDBGuard("manticore", cfg.Guard, mysqlOutage),
 		bumpOnDisconnect: mongo,
@@ -512,7 +514,7 @@ func (m *ManticoreEngine) FindBySearch(expr *SearchExpr) []File {
 	}
 	// The guard the database engines apply, except that artist/album/title are
 	// full-text fields here and anchor a search on their own.
-	if SearchNeedsScanFullText(expr, m.queryOpts.minInfix) {
+	if SearchNeedsScanFullText(expr, manticoreMinWord) {
 		return nil
 	}
 	files, supported, err := m.searchTree(expr)
@@ -607,39 +609,6 @@ func (c ManticoreConfig) withDefaults() ManticoreConfig {
 		c.Connections = DefaultManticoreConnections
 	}
 	return c
-}
-
-// parseManticoreQueryOpts derives min_infix_len and infix_fields from TableOptions.
-func parseManticoreQueryOpts(tableOptions string) manticoreQueryOpts {
-	opts := manticoreQueryOpts{minInfix: manticoreMinInfix}
-	lower := strings.ToLower(tableOptions)
-	if idx := strings.Index(lower, "min_infix_len"); idx >= 0 {
-		rest := lower[idx+len("min_infix_len"):]
-		if _, after, ok := strings.Cut(rest, "="); ok {
-			after = strings.TrimLeft(after, " \t'\"")
-			end := 0
-			for end < len(after) && after[end] >= '0' && after[end] <= '9' {
-				end++
-			}
-			if n, err := strconv.Atoi(after[:end]); err == nil && n > 0 {
-				opts.minInfix = n
-			}
-		}
-	}
-	if idx := strings.Index(lower, "infix_fields"); idx >= 0 {
-		rest := lower[idx+len("infix_fields"):]
-		if _, after, ok := strings.Cut(rest, "="); ok {
-			after = strings.TrimLeft(after, " \t")
-			if len(after) > 0 && (after[0] == '\'' || after[0] == '"') {
-				q := after[0]
-				if end := strings.IndexByte(after[1:], q); end >= 0 {
-					fields := strings.TrimSpace(after[1 : 1+end])
-					opts.infixNameOnly = fields == "name"
-				}
-			}
-		}
-	}
-	return opts
 }
 
 // manticoreDSN fixes up a DSN for Manticore. It has no prepared statements, so
@@ -1604,7 +1573,7 @@ func (m *ManticoreEngine) searchTree(expr *SearchExpr) (files []File, supported 
 }
 
 func (m *ManticoreEngine) collectSearchBranches(expr *SearchExpr, out *[]manticoreQuery) bool {
-	query, outcome := buildManticoreQueryOpts(expr, m.queryOpts)
+	query, outcome := buildManticoreQuery(expr)
 	switch outcome {
 	case manticoreEmpty:
 		return true

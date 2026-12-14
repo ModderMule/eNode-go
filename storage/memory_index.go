@@ -4,7 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -13,13 +13,10 @@ import (
 // every candidate with MatchSearchExpr, so the index only has to return a superset
 // of the files that match, and search answers stay exactly what the full scan gave.
 //
-// Matching is by case-insensitive substring (searchMatcher), which a plain word
-// index cannot answer: "bin" must still find "cabinet". So names are split into
-// words — maximal runs of letters and digits of the lowercased name, the same
-// alnumRuns a query term is split with — and a query run is looked up as a
-// substring of the vocabulary, through a trigram index over the words. A query run
-// holds only letters and digits, so wherever it occurs in a lowercased name it lies
-// inside one word; the words containing it therefore cover every file it can match.
+// Names are split into words as searchMatcher splits them (eachWord), and a query word
+// is a lookup in the vocabulary. Only text in a script written without spaces is
+// matched anywhere inside a name: there a "word" is a whole stretch of text, found
+// through a trigram index over those stretches alone.
 //
 // Everything is guarded by MemoryEngine.mu: writes under the write lock, lookups
 // under the read lock.
@@ -35,8 +32,8 @@ type nameIndex struct {
 	// tails holds out-of-order ids of a long posting list (see add), kept sorted and
 	// merged into post once full, so an insert never shifts a list of millions.
 	tails map[uint32][]uint32
-	// grams maps a byte trigram of a word to the ascending ids of the words that
-	// contain it. Word ids are never freed, so the lists only ever grow at the end.
+	// grams maps a byte trigram of a continuous-script word (see NameWord) to the
+	// ascending ids of the words that contain it. Word ids are never freed, so the lists only ever grow at the end.
 	grams map[uint32][]uint32
 	// entries counts posting entries, live the words of the names files hold now.
 	// The difference is what renames left behind: stale entries the re-check filters
@@ -232,23 +229,19 @@ func (x *nameIndex) candidates(expr *SearchExpr, limit int, byHash hashLookup) (
 
 // textCandidates is a text leaf: every term must occur, so the term sets intersect.
 func (x *nameIndex) textCandidates(text string, limit int) ([]uint32, bool) {
-	terms := splitTerms(text)
-	if len(terms) == 0 {
+	needle := newTextNeedle(text)
+	if needle == nil {
 		// The matcher answers false for an all-whitespace leaf.
 		return nil, false
 	}
-	type runSet struct {
+	type wordSet struct {
 		wids []uint32
 		size int
 	}
-	var sets []runSet
-	for _, t := range terms {
-		for _, run := range alnumRuns(strings.ToLower(t)) {
-			if len(run) < 3 {
-				// Too short for a trigram. Leaving it out keeps the set a superset.
-				continue
-			}
-			wids := x.wordsContaining(run)
+	var sets []wordSet
+	for _, words := range needle.words {
+		for _, w := range words {
+			wids := x.wordsMatching(w)
 			size := 0
 			for _, wid := range wids {
 				size += x.postingLen(wid)
@@ -256,7 +249,7 @@ func (x *nameIndex) textCandidates(text string, limit int) ([]uint32, bool) {
 			if size == 0 {
 				return nil, false
 			}
-			sets = append(sets, runSet{wids, size})
+			sets = append(sets, wordSet{wids, size})
 		}
 	}
 	if len(sets) == 0 {
@@ -277,8 +270,19 @@ func (x *nameIndex) textCandidates(text string, limit int) ([]uint32, bool) {
 	return out, false
 }
 
-// wordsContaining returns the ids of the words run occurs in. run is at least three
-// bytes long.
+// wordsMatching returns the ids of the vocabulary words w matches.
+func (x *nameIndex) wordsMatching(w NameWord) []uint32 {
+	if w.Continuous {
+		return x.wordsContaining(w.Text)
+	}
+	if wid, ok := x.vocab[w.Text]; ok {
+		return []uint32{wid}
+	}
+	return nil
+}
+
+// wordsContaining returns the ids of the continuous-script words run occurs in. No
+// letter of such a script is shorter than three bytes in UTF-8.
 func (x *nameIndex) wordsContaining(run string) []uint32 {
 	var lists [][]uint32
 	for i := 0; i+3 <= len(run); i++ {
@@ -324,7 +328,8 @@ func (x *nameIndex) internWord(w string) string {
 	return unsafe.String(&chunk[off], len(w))
 }
 
-// wordID returns w's id, adding it to the vocabulary and the trigram lists if new.
+// wordID returns w's id, adding it to the vocabulary if new, and to the trigram lists
+// if it is text in a script without spaces.
 func (x *nameIndex) wordID(w string) uint32 {
 	if wid, ok := x.vocab[w]; ok {
 		return wid
@@ -334,6 +339,9 @@ func (x *nameIndex) wordID(w string) uint32 {
 	x.vocab[w] = wid
 	x.words = append(x.words, w)
 	x.post = append(x.post, nil)
+	if first, _ := utf8.DecodeRuneInString(w); !isContinuousScript(first) {
+		return wid
+	}
 	for i := 0; i+3 <= len(w); i++ {
 		g := trigram(w[i:])
 		l := x.grams[g]
@@ -396,28 +404,10 @@ func (x *nameIndex) collect(wids []uint32) []uint32 {
 	return slices.Compact(out)
 }
 
-// nameWords splits a name into the distinct words the index lists it under: the
-// runs alnumRuns finds, taken as substrings of the lowercased name instead of built
-// rune by rune, since this runs for every name published.
+// nameWords returns the distinct words the index lists a name under.
 func nameWords(name string) []string {
-	lower := strings.ToLower(name)
 	words := make([]string, 0, 8)
-	start := -1
-	for i, r := range lower {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if start < 0 {
-				start = i
-			}
-			continue
-		}
-		if start >= 0 {
-			words = append(words, lower[start:i])
-			start = -1
-		}
-	}
-	if start >= 0 {
-		words = append(words, lower[start:])
-	}
+	eachWord(strings.ToLower(name), func(text string, _ bool) { words = append(words, text) })
 	slices.Sort(words)
 	return slices.Compact(words)
 }

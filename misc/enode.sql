@@ -123,9 +123,8 @@ CREATE TABLE IF NOT EXISTS `sources` (
   -- Full-text index backing name search, so OP_SEARCHREQUEST uses an index
   -- instead of a leading-wildcard `LIKE '%term%'` table scan. This baseline is
   -- the plain word parser, portable to MariaDB 10.0.5+ and MySQL 5.6.4+, and it
-  -- gives word-prefix matching (dialect: mariadb). On MySQL the engine
-  -- specializes it to `WITH PARSER ngram` for substring matching on first connect
-  -- (dialect: mysql, MySQL 5.7.6+); see specializeFulltextIndex. Keeping the index
+  -- serves `dialect: mariadb`. On MySQL the engine specializes it to `WITH PARSER
+  -- ngram` on first connect (dialect: mysql); see specializeFulltextIndex. Keeping the index
   -- here means a manually-applied schema still answers MATCH on either server.
   FULLTEXT KEY `name_ft` (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

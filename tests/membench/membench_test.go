@@ -48,8 +48,9 @@ var queries = []queryKind{
 		t := w.tokens(w.pick(k))
 		return &storage.SearchExpr{Kind: storage.SearchAnd, Left: text(word(t[1])), Right: text(word(t[2]))}
 	}},
-	// substr is a piece from inside a word, which only a substring match finds.
-	{"substr", true, func(w workload, k uint64) *storage.SearchExpr {
+	// substr is a piece from inside a word. Searches match whole words, so it finds
+	// nothing; kept to compare with versions and servers that match substrings.
+	{"substr", false, func(w workload, k uint64) *storage.SearchExpr {
 		wd := word(w.tokens(w.pick(k))[3])
 		if len(wd) > 5 {
 			wd = wd[1:5]

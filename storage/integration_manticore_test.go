@@ -129,7 +129,7 @@ func TestManticoreMatchesMemoryEngine(t *testing.T) {
 	compared, skipped := 0, 0
 	for range 3000 {
 		expr := randomExpr(rng, 3)
-		if !manticoreComparable(expr) || SearchNeedsScan(expr, manticoreMinInfix) {
+		if !manticoreComparable(expr) || SearchNeedsScanFullText(expr, manticoreMinWord) {
 			skipped++
 			continue
 		}
@@ -154,8 +154,7 @@ func TestManticoreMatchesMemoryEngine(t *testing.T) {
 }
 
 // TestManticoreQuotedPhrase runs quoted phrases on Manticore itself and requires
-// the memory engine's answer, except words glued with no separator, which
-// Manticore indexes as one token.
+// the memory engine's answer.
 func TestManticoreQuotedPhrase(t *testing.T) {
 	requireIntegration(t)
 	dsn := startManticore(t)
@@ -180,7 +179,7 @@ func TestManticoreQuotedPhrase(t *testing.T) {
 		ref.AddFile(f, refCi)
 	}
 	waitFor(t, "the offers to reach the index", func() bool { return countDocs(t, m) == len(names) })
-	for _, text := range []string{`"matrix reloaded"`, `"atrix reload"`, `"matrix reloaded" dvd`,
+	for _, text := range []string{`"matrix reloaded"`, `"matrix reloaded" dvd`,
 		`"the darkest knight"`, `"dark knight"`, `"x men"`, `"語 spider man"`} {
 		expr := &SearchExpr{Kind: SearchText, Text: text}
 		if _, outcome := buildManticoreQuery(expr); outcome != manticoreRun {
@@ -192,6 +191,15 @@ func TestManticoreQuotedPhrase(t *testing.T) {
 		t.Logf("input: %s output: %d file(s)", text, len(got))
 		if m.unsupported.Load() != before || !slices.Equal(got, want) || len(got) == 0 {
 			t.Fatalf("%s: manticore %v, memory %v", text, got, want)
+		}
+	}
+	// Parts of words match on neither.
+	for _, text := range []string{`"atrix reload"`, `"matrix reloadedz"`, "knigh"} {
+		expr := &SearchExpr{Kind: SearchText, Text: text}
+		got, want := m.FindBySearch(expr), ref.FindBySearch(expr)
+		t.Logf("input: %s output: manticore %d, memory %d file(s)", text, len(got), len(want))
+		if len(got) != 0 || len(want) != 0 {
+			t.Fatalf("%s: part of a word matched", text)
 		}
 	}
 	// NOT "phrase" keeps the names without it.
@@ -406,8 +414,13 @@ func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn st
 	if got := m.FindBySearch(textLeaf("東京")); len(got) != 1 {
 		t.Fatalf("CJK search found %d file(s)", len(got))
 	}
-	if got := m.FindBySearch(textLeaf("spéc")); len(got) != 1 {
-		t.Fatalf("accented search found %d file(s)", len(got))
+	for _, term := range []string{"spécial", "SPECIAL", "spe\u0301cial"} {
+		if got := m.FindBySearch(textLeaf(term)); len(got) != 1 {
+			t.Fatalf("%q found %d file(s)", term, len(got))
+		}
+	}
+	if got := m.FindBySearch(textLeaf("spéc")); len(got) != 0 {
+		t.Fatalf("part of a word found %d file(s)", len(got))
 	}
 
 	shared := File{Hash: fileHash(1), Size: 700, Name: "Spider-Man (2002) it's.avi", Completed: 1}
@@ -470,7 +483,7 @@ func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn st
 }
 
 // manticoreComparable reports whether every keyword run in expr is one both
-// engines match the same way: two or more characters, folded alike.
+// engines match the same way.
 func manticoreComparable(expr *SearchExpr) bool {
 	if expr == nil {
 		return true
@@ -483,19 +496,13 @@ func manticoreComparable(expr *SearchExpr) bool {
 		text = expr.ValueString
 	}
 	for _, term := range splitTerms(text) {
-		if len(alnumRuns(term)) == 0 {
+		if len(NameWords(term)) == 0 {
 			// Dropped by Manticore, matched literally by the memory engine.
 			return false
 		}
-		for _, run := range alnumRuns(term) {
-			if len([]rune(run)) < manticoreMinInfix && !strings.ContainsFunc(run, isContinuousScript) {
-				return false
-			}
-			for _, r := range run {
-				if r > unicode.MaxASCII && !isContinuousScript(r) {
-					return false
-				}
-			}
+		// Manticore folds accents away (Ägypten is agypten), the memory engine does not.
+		if strings.ContainsFunc(term, func(r rune) bool { return unicode.Is(unicode.Latin, r) && r > unicode.MaxASCII }) {
+			return false
 		}
 	}
 	return manticoreComparable(expr.Left) && manticoreComparable(expr.Right)

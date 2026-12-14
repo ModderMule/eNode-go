@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -96,8 +97,8 @@ func TestNumericOperatorsSQLAndMongo(t *testing.T) {
 	}
 }
 
-// Artist, album and title constraints (0xd0-0xd2) were pruned. They are substring
-// matches, case-insensitive, in all three engines.
+// Artist, album and title constraints (0xd0-0xd2) were pruned. They match by
+// whole words, case-insensitively, in all three engines.
 func TestMediaStringConstraints(t *testing.T) {
 	file := File{Name: "Snow Fight.mp3", Artist: "Jan Morgenstern", Album: "Sintel OST", Title: "Snow Fight"}
 	cases := []struct {
@@ -107,11 +108,12 @@ func TestMediaStringConstraints(t *testing.T) {
 		want    bool
 	}{
 		{searchTypeArtist, "artist", "morgenstern", true},
-		{searchTypeArtist, "artist", "nobody", false},
+		{searchTypeArtist, "artist", "morgen", false},
 		{searchTypeAlbum, "album", "SINTEL", true},
 		{searchTypeAlbum, "album", "other", false},
 		{searchTypeTitle, "title", "fight", true},
 		{searchTypeTitle, "title", "50%", false},
+		{searchTypeTitle, "title", " ", true}, // constrains nothing
 	}
 	for _, tc := range cases {
 		expr := &SearchExpr{Kind: SearchString, TagType: tc.tagType, ValueString: tc.value}
@@ -122,7 +124,13 @@ func TestMediaStringConstraints(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("memory: %s %q matched=%t, want %t", tc.column, tc.value, got, tc.want)
 		}
-		if want := "(s." + tc.column + " LIKE ?)"; sql != want || args[0] != "%"+escapeLike(tc.value)+"%" {
+		col := "s." + tc.column
+		want, wantArgs := "("+col+" LIKE ?)", []any{"%"}
+		if needle := newTextNeedle(tc.value); needle != nil {
+			word := needle.words[0][0].Text
+			want, wantArgs = "("+col+" LIKE ? AND "+col+" REGEXP ?)", []any{"%" + word + "%", nameRe(word)}
+		}
+		if sql != want || !reflect.DeepEqual(args, wantArgs) {
 			t.Fatalf("sql: got %q %v", sql, args)
 		}
 		if _, ok := filter[tc.column]; !ok || prune {

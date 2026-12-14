@@ -2,7 +2,6 @@ package storage
 
 import (
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -11,23 +10,29 @@ import (
 
 // eMule sends a quoted string with its quotes (MFC GetSearchPacket). The words of a
 // phrase must follow each other, with only separators between them.
-func TestTextPhrases(t *testing.T) {
+func TestNeedlePhrases(t *testing.T) {
 	for _, tc := range []struct {
 		text string
-		want [][]string
+		want []string
 	}{
 		{`matrix reloaded`, nil},
-		{`"Matrix Reloaded"`, [][]string{{"matrix", "reloaded"}}},
-		{`"matrix reloaded" dvd`, [][]string{{"matrix", "reloaded"}}},
-		{`"spider-man" "the  dark knight"`, [][]string{{"spider", "man"}, {"the", "dark", "knight"}}},
-		{`"matrix" dvd`, nil},     // one run: the plain match covers it
+		{`"Matrix Reloaded"`, []string{"matrix reloaded"}},
+		{`"matrix reloaded" dvd`, []string{"matrix reloaded"}},
+		{`"spider-man" "the  dark knight"`, []string{"spider man", "the dark knight"}},
+		{`"matrix" dvd`, nil},     // one word: the plain match covers it
 		{`"matrix reloaded`, nil}, // unpaired quote is ignored
-		{`""`, nil},
 	} {
-		got := textPhrases(tc.text)
-		t.Logf("input: %q output: %v", tc.text, got)
+		var got []string
+		for _, words := range newTextNeedle(tc.text).phrases {
+			texts := make([]string, len(words))
+			for i, w := range words {
+				texts[i] = w.Text
+			}
+			got = append(got, strings.Join(texts, " "))
+		}
+		t.Logf("input: %q output: %q", tc.text, got)
 		if !reflect.DeepEqual(got, tc.want) {
-			t.Fatalf("%q: got %v, want %v", tc.text, got, tc.want)
+			t.Fatalf("%q: got %q, want %q", tc.text, got, tc.want)
 		}
 	}
 }
@@ -41,7 +46,7 @@ func TestContainsPhrase(t *testing.T) {
 		{"The.Matrix.Reloaded.2003.mkv", true},
 		{"matrix_reloaded.avi", true},
 		{"Matrix - Reloaded", true},
-		{"TheMatrixReloadedX.avi", true}, // substring at both ends, as a plain run
+		{"TheMatrixReloadedX.avi", false}, // whole words
 		{"Reloaded.Matrix.avi", false},
 		{"Matrix.2.Reloaded.avi", false},
 		{"Matrix Revolutions (Reloaded edit)", false},
@@ -50,15 +55,10 @@ func TestContainsPhrase(t *testing.T) {
 		{"", false},
 	} {
 		lower := strings.ToLower(tc.name)
-		got := containsPhrase(lower, ph)
+		got := containsWords(lower, NameWords(strings.Join(ph, " ")))
 		t.Logf("input: %q output: %v", tc.name, got)
 		if got != tc.want {
 			t.Fatalf("%q: got %v, want %v", tc.name, got, tc.want)
-		}
-		// The database regexp follows the same rule (checked here with Go's engine).
-		re := regexp.MustCompile(phraseRegexp(ph))
-		if re.MatchString(tc.name) != tc.want {
-			t.Fatalf("%q: regexp %q disagrees", tc.name, re)
 		}
 	}
 }
@@ -97,17 +97,15 @@ func TestMemorySearchQuotedPhrase(t *testing.T) {
 }
 
 func TestBuildSearchWhereQuotedPhrase(t *testing.T) {
-	re := `(?i)matrix[^\p{L}\p{N}]*reloaded`
+	first, second, phrase := nameRe("matrix"), nameRe("reloaded"), nameRe("matrix reloaded")
 	for _, tc := range []struct {
 		dialect, wantSQL string
 		wantArgs         []any
 	}{
-		{DialectMariaDB,
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name REGEXP ?)",
-			[]any{"+matrix* +reloaded*", re}},
-		{DialectMySQL,
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ? AND s.name LIKE ? AND s.name REGEXP ?)",
-			[]any{`+"matrix" +"reloaded"`, "%matrix%", "%reloaded%", re}},
+		{DialectMariaDB, "(" + sqlMatch + sqlRe + sqlRe + sqlRe + ")",
+			[]any{"+matrix* +reloaded*", first, second, phrase}},
+		{DialectMySQL, "(" + sqlMatch + sqlRe + sqlRe + sqlRe + ")",
+			[]any{`+"matrix" +"reloaded"`, first, second, phrase}},
 	} {
 		sql, args := BuildSearchWhere(&SearchExpr{Kind: SearchText, Text: `"matrix reloaded"`}, tc.dialect)
 		t.Logf("input: dialect=%s output: sql=%q args=%v", tc.dialect, sql, args)
@@ -121,36 +119,29 @@ func TestMongoSearchQuotedPhrase(t *testing.T) {
 	leaf := &SearchExpr{Kind: SearchText, Text: `"matrix reloaded"`}
 	filter, _, _ := mongoFilterNode(leaf)
 	want := bson.M{"$and": []bson.M{
-		{"$and": []bson.M{
-			{"name": bson.M{"$regex": "matrix", "$options": "i"}},
-			{"name": bson.M{"$regex": "reloaded", "$options": "i"}},
-		}},
-		{"name": bson.M{"$regex": `(?i)matrix[^\p{L}\p{N}]*reloaded`}},
+		{"name": bson.M{"$regex": nameRe("matrix")}},
+		{"name": bson.M{"$regex": nameRe("reloaded")}},
+		{"name": bson.M{"$regex": nameRe("matrix reloaded")}},
 	}}
 	t.Logf("input: %q output: %v", leaf.Text, filter)
 	if !reflect.DeepEqual(filter, want) {
 		t.Fatalf("filter = %v, want %v", filter, want)
 	}
-	// $text finds the words; the leaf stays behind for the regex stage.
-	search, rest, ok := hoistTextLeaf(leaf)
-	if !ok || search != `"matrix" "reloaded"` || rest != leaf {
-		t.Fatalf("hoist = %q %v %v", search, rest, ok)
-	}
-	if _, rest, ok := hoistTextLeaf(&SearchExpr{Kind: SearchText, Text: "matrix reloaded"}); !ok || rest != nil {
-		t.Fatalf("unquoted leaf must hoist whole, rest=%v", rest)
+	if search, ok := hoistTextLeaf(leaf); !ok || search != `"matrix" "reloaded"` {
+		t.Fatalf("hoist = %q %v", search, ok)
 	}
 }
 
 // Manticore runs the phrase itself: no fallback to the database.
 func TestManticorePhraseMatch(t *testing.T) {
 	for _, tc := range []struct{ text, want string }{
-		{`"matrix reloaded"`, `(@name *matrix* *reloaded* "*matrix reloaded*")`},
-		{`"the dark knight" dvd`, `(@name *the* *dark* *knight* *dvd* "*the dark knight*")`},
-		{`"x men"`, `(@name x *men* "x men*")`},
-		{`"東京 matrix"`, `(@name "東京" *matrix* "東京 matrix*")`},
-		{`"matrix reloaded`, `(@name *matrix* *reloaded*)`},
+		{`"matrix reloaded"`, `(@name "matrix" "reloaded" "matrix reloaded")`},
+		{`"the dark knight" dvd`, `(@name "the" "dark" "knight" "dvd" "the dark knight")`},
+		{`"x men"`, `(@name "x" "men" "x men")`},
+		{`"東京 matrix"`, `(@name "東京" "matrix" "東京 matrix")`},
+		{`"matrix reloaded`, `(@name "matrix" "reloaded")`},
 	} {
-		n := manticoreTextLeaf("name", tc.text, defaultManticoreQueryOpts)
+		n := manticoreTextLeaf("name", tc.text)
 		t.Logf("input: %q output: %+v", tc.text, n)
 		if n.unsupported || n.match != tc.want {
 			t.Fatalf("%q: got %+v, want match %q", tc.text, n, tc.want)

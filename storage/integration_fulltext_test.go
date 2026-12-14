@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -14,10 +15,8 @@ import (
 	"github.com/ory/dockertest/v3/docker"
 )
 
-// ftSeedNames separates word-prefix from substring matching for the query
-// "star": superstar and rockstar contain "star" only as an infix, so a
-// word-prefix engine (mariadb) drops them while a substring engine (mysql/ngram,
-// memory) keeps them.
+// ftSeedNames holds one name with the word `star`; the rest only have it as a part of
+// a word.
 var ftSeedNames = []string{
 	"star.mkv", "stars.txt", "starcraft.iso", "stardust.flac",
 	"superstar.mp3", "rockstar.avi",
@@ -30,34 +29,101 @@ var ftShortRunNames = []string{"X-Men.avi", "Men.in.Black.avi"}
 type ftDialectParams struct {
 	repo, tag, dialect string
 	env                []string
-	want               []string // expected names for a search of "star"
 }
 
-// TestSQLFullTextSearchDialects proves both halves of the dialect switch on real
-// servers: MariaDB word-prefix and MySQL ngram substring, each using the
-// full-text index rather than a leading-`%` scan. Against the pre-fix build the
-// query is `s.name LIKE '%star%'` (a scan that also returns superstar/rockstar on
-// mariadb), so both the EXPLAIN assertion and the mariadb result set fail.
+// TestSQLFullTextSearchDialects proves both dialects on real servers: whole words,
+// found through the full-text index rather than a leading-`%` scan.
 func TestSQLFullTextSearchDialects(t *testing.T) {
 	requireIntegration(t)
+	t.Run("mariadb word index", func(t *testing.T) { runFTDialectTest(t, ftMariaDB) })
+	t.Run("mysql ngram index", func(t *testing.T) { runFTDialectTest(t, ftMySQL) })
+}
 
-	t.Run("mariadb word-prefix", func(t *testing.T) {
-		runFTDialectTest(t, ftDialectParams{
-			repo: "mariadb", tag: "10.11", dialect: DialectMariaDB,
-			env: []string{"MARIADB_ROOT_PASSWORD=root", "MARIADB_DATABASE=enode"},
-			// Only names with a word beginning "star".
-			want: []string{"star.mkv", "stars.txt", "starcraft.iso", "stardust.flac"},
-		})
-	})
+var (
+	ftMariaDB = ftDialectParams{repo: "mariadb", tag: "10.11", dialect: DialectMariaDB,
+		env: []string{"MARIADB_ROOT_PASSWORD=root", "MARIADB_DATABASE=enode"}}
+	ftMySQL = ftDialectParams{repo: "mysql", tag: "8.0", dialect: DialectMySQL,
+		env: []string{"MYSQL_ROOT_PASSWORD=root", "MYSQL_DATABASE=enode"}}
+)
 
-	t.Run("mysql ngram substring", func(t *testing.T) {
-		runFTDialectTest(t, ftDialectParams{
-			repo: "mysql", tag: "8.0", dialect: DialectMySQL,
-			env: []string{"MYSQL_ROOT_PASSWORD=root", "MYSQL_DATABASE=enode"},
-			// Every name containing "star", including the infixes.
-			want: ftSeedNames,
+// ftWordNames and ftWordQueries hold the database engines to the memory engine's
+// matching: whole words, but any part of text in a script without spaces.
+var ftWordNames = []string{
+	"Quad.NICs.pdf", "Electronics.pdf", "Quad_NICs_2024.pdf", "nics電影.avi", "X-Men.2000.avi", "Max.Men.avi",
+	"最新電影天堂2024.mkv", "電影天堂.mkv", "電影 天堂 star.mkv", "電影院 stars.mkv",
+	"ดูหนังออนไลน์ star.mkv", "หนัง.mkv", "ភាពយន្តខ្មែរ star.avi", "ភាពយន្ត.avi",
+	"ໜັງລາວ star.avi", "бука азбука.txt", "азбука.txt", "The Dark Knight.avi", "Dark.the.Knight.avi",
+	"हिन्दी star.mkv", "हिन्द star.mkv", "Straße 1½ star.txt", "カラーテレビ star.avi", "한국영화를 star.avi",
+}
+
+var ftWordQueries = []string{
+	"nics", "NICs 2024", "quad", "men", "x-men", "2000", "star", "stars",
+	"電影天堂", "天堂 star", "電影 star", "電影天堂2024", "หนัง star", "ខ្មែរ star", "ភាពយន្ត", "ລາວ star",
+	"бука", "азбука", `"dark knight"`, `"knight dark"`, "हिन्दी star", "हिन्द star", "हिन्दी", "straße star", "ラー star", "영화 star",
+}
+
+// TestDatabaseEnginesMatchWholeWords runs ftWordQueries on each database. No engine may
+// find a name the memory engine does not. What the index of one cannot find is listed
+// in misses, so that a change there shows up.
+func TestDatabaseEnginesMatchWholeWords(t *testing.T) {
+	requireIntegration(t)
+	for _, tc := range []struct {
+		name   string
+		start  func(t *testing.T) Engine
+		misses map[string][]string
+	}{
+		{"mariadb", func(t *testing.T) Engine { e, _ := startFTEngine(t, ftMariaDB); return e }, map[string][]string{
+			// The word index keeps `_` inside a word and finds text in a continuous
+			// script only at the start of a stretch.
+			"nics": {"Quad_NICs_2024.pdf"}, "NICs 2024": {"Quad_NICs_2024.pdf"},
+			"電影天堂": {"最新電影天堂2024.mkv"}, "電影天堂2024": {"最新電影天堂2024.mkv"},
+		}},
+		{"mysql", func(t *testing.T) Engine { e, _ := startFTEngine(t, ftMySQL); return e }, map[string][]string{}},
+		{"mongodb", func(t *testing.T) Engine { return startMongoEngine(t, "enode_words_test") }, map[string][]string{
+			// The text index keeps `_` and a following continuous script inside a word.
+			"nics": {"Quad_NICs_2024.pdf", "nics電影.avi"}, "NICs 2024": {"Quad_NICs_2024.pdf"},
+			"quad": {"Quad_NICs_2024.pdf"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, mem := tc.start(t), Engine(NewMemoryEngine())
+			for _, e := range []Engine{engine, mem} {
+				client := ClientInfo{ID: 720, IPv4: 0x0100007f, Port: 4662, Hash: []byte("0123456789abcdef")}
+				client.StoreID, _ = e.Connect(client)
+				// Accents are ignored by the databases only.
+				for i, name := range append(slices.Clone(ftWordNames), "Café.Olé.txt", "Cafeteria.txt") {
+					e.AddFile(File{Hash: ftSeedHash(300 + i), Name: name, Size: uint64(4000 + i), Completed: 1,
+						SourceID: client.ID, SourcePort: client.Port, Artist: name}, client)
+				}
+			}
+			check := func(label string, expr *SearchExpr, misses []string) {
+				got, want := fileNames(engine.FindBySearch(expr)), fileNames(mem.FindBySearch(expr))
+				t.Logf("input: %s output: %q", label, got)
+				want = slices.DeleteFunc(want, func(n string) bool { return slices.Contains(misses, n) })
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: got %q, want %q", label, got, want)
+				}
+			}
+			for _, q := range ftWordQueries {
+				check(q, textExpr(q), tc.misses[q])
+			}
+			star := textExpr("star")
+			check("star NOT 電影", &SearchExpr{Kind: SearchAndNot, Left: star, Right: textExpr("電影")}, nil)
+			check("star NOT stars", &SearchExpr{Kind: SearchAndNot, Left: star, Right: textExpr("stars")}, nil)
+			for _, artist := range []string{"天堂", "ska", "dark"} {
+				check("star/dark artist "+artist, &SearchExpr{Kind: SearchAnd,
+					Left:  &SearchExpr{Kind: SearchOr, Left: star, Right: textExpr("dark")},
+					Right: &SearchExpr{Kind: SearchString, TagType: searchTypeArtist, ValueString: artist}}, nil)
+			}
+			for _, q := range []string{"cafe", "café"} {
+				got := fileNames(engine.FindBySearch(textExpr(q)))
+				t.Logf("input: %s output: %q", q, got)
+				if !slices.Equal(got, []string{"Café.Olé.txt"}) {
+					t.Errorf("%s: got %q", q, got)
+				}
+			}
 		})
-	})
+	}
 }
 
 // ftStopwordNames are file names built around words on InnoDB's default stopword
@@ -185,21 +251,7 @@ func runFTDialectTest(t *testing.T, p ftDialectParams) {
 	expr := &SearchExpr{Kind: SearchText, Text: "star"}
 	got := fileNames(engine.FindBySearch(expr))
 	t.Logf("output: dialect=%s search=%q -> %v", p.dialect, "star", got)
-	assertSameSet(t, "sql result", got, p.want)
-
-	// Parity: the mysql/ngram dialect reproduces the substring reference (memory).
-	if p.dialect == DialectMySQL {
-		mem := NewMemoryEngine()
-		mc := ClientInfo{ID: 700, IPv4: 0x0100007f, Port: 4662, Hash: []byte("0123456789abcdef")}
-		sid, _ := mem.Connect(mc)
-		mc.StoreID = sid
-		for i, name := range ftSeedNames {
-			mem.AddFile(File{Hash: ftSeedHash(i), Name: name, Size: uint64(1000 + i), Completed: 1}, mc)
-		}
-		memNames := fileNames(mem.FindBySearch(expr))
-		t.Logf("output: memory search=%q -> %v", "star", memNames)
-		assertSameSet(t, "mysql vs memory parity", got, memNames)
-	}
+	assertSameSet(t, "sql result", got, []string{"star.mkv"})
 
 	// No-scan proof: the generated search rides the fulltext index, not a scan.
 	where, args := BuildSearchWhere(expr, p.dialect)
@@ -216,7 +268,7 @@ func runFTDialectTest(t *testing.T, p ftDialectParams) {
 	}
 
 	// The `x` of `x-men` is too short to index, so it rides on the `men` MATCH
-	// as a residual LIKE: still indexed, and it still excludes Men.in.Black.
+	// as a check of its own: still indexed, and it still excludes Men.in.Black.
 	xmen := &SearchExpr{Kind: SearchText, Text: "x-men"}
 	got = fileNames(engine.FindBySearch(xmen))
 	t.Logf("output: dialect=%s search=%q -> %v", p.dialect, "x-men", got)

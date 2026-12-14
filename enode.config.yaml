@@ -799,6 +799,13 @@ storage:
   # served from one reading before the database is asked again. The file total is
   # the engine's estimate on mysql and mongodb, not an exact count.
   countCacheSeconds: 60
+  # A search matches whole words: `nics` finds Quad.NICs.pdf, not Electronics.pdf. Text
+  # in these scripts matches anywhere in a name instead, because they are written without
+  # spaces between words. Unicode script names; leave the key out for this list, [] = none.
+  # Used by every engine, Manticore and the meta and peer results. Read at startup; a
+  # change rebuilds the Manticore index.
+  continuousScripts: [Han, Hiragana, Katakana, Bopomofo, Hangul, Yi, Thai, Lao, Khmer, Myanmar,
+    Tibetan, Tai_Le, New_Tai_Lue, Tai_Tham, Tai_Viet, Javanese, Balinese]
   cleanup:
     # Expires offline clients and their sources. Without it, rows accumulate for
     # the lifetime of the deployment and the online-count index only defers the
@@ -857,7 +864,7 @@ storage:
     deadlockDelay: 100
     # DDL applied on first connect when the tables are missing; relative to the working directory.
     schemaFile: misc/enode.sql
-    # Full-text search strategy: mariadb (word-prefix, portable) | mysql (ngram substring, MySQL 5.7.6+).
+    # Full-text search strategy: mariadb (word index) | mysql (ngram index, MySQL 8.0.4+).
     dialect: mariadb
   mongodb:
     host: 127.0.0.1
@@ -872,7 +879,7 @@ storage:
     skipFullTextIndex: false
   # Manticore Search as the full-text index of the mysql or mongodb engine. The
   # database stays the store of record; Manticore mirrors its source rows and answers
-  # searches in its place: substring matching on every engine, CJK by character,
+  # searches in its place: whole words, scripts without spaces by character,
   # results ranked by relevance and source count. Ignored by the memory engine.
   #
   # Off by default. Offers and disconnects are mirrored through a queue that never
@@ -886,10 +893,10 @@ storage:
     # go-sql-driver DSN of Manticore's MySQL-protocol port (9306 by default).
     dsn: "tcp(127.0.0.1:9306)/"
     table: enode_sources
-    # Appended to CREATE TABLE. min_infix_len='2' with infix_fields='name' gives
-    # substring matching on filenames without inflating infixes on media tags;
-    # ngram_* index CJK/Thai text one character at a time.
-    tableOptions: "min_infix_len='2' infix_fields='name' charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
+    # Appended to CREATE TABLE. 'non_cont' and 'cont' stand for the characters of the
+    # scripts with and without spaces as storage.continuousScripts has them; the latter
+    # are indexed one character at a time. No min_infix_len: searches match whole words.
+    tableOptions: "charset_table='non_cont' ngram_len='1' ngram_chars='cont'"
     # Bound on one search (Manticore's max_query_time).
     timeoutMs: 2000
     # Documents per REPLACE statement.
@@ -911,10 +918,10 @@ storage:
     # restarts). 0 turns the periodic pass off (the first fill of an empty table
     # and the pass after a lost write still run).
     reconcileIntervalMinutes: 1440
-    # true: a search runs on the database when Manticore fails it, cannot express it,
-    # or before the index is filled. false: no search ever reaches the database's
-    # full-text index; such a search returns no results.
-    fallbackToEngine: true
+    # false (default): a search Manticore fails, cannot express, or gets before its index
+    # is filled returns no results, and no search reaches the database. true: the
+    # database answers it, also by whole words but slower.
+    fallbackToEngine: false
 
 # Debug-only development aid. When seedFixtures is true, the dummy peers and files in
 # fixturesFile are injected into the chosen storage engine at startup (via the same

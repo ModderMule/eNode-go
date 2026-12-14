@@ -43,10 +43,14 @@ type Query struct {
 func BuildQuery(expr *storage.SearchExpr) (Query, bool) {
 	var q Query
 	q.walk(expr)
-	// A short word (`1x`) would ask the daemon's word index for whole words only
-	// and drop `1x05`; the re-check against the full tree applies it as a
-	// substring. See storage.WordIndexable.
-	q.Terms = slices.DeleteFunc(q.Terms, func(t string) bool { return !storage.WordIndexable(t) })
+	// A short word (`1x`) narrows a search but does not make one: on its own it would
+	// fetch the daemon's best-ranked releases for next to nothing. See
+	// storage.WordIndexable.
+	if !slices.ContainsFunc(q.Terms, storage.WordIndexable) {
+		q.Terms = nil
+	}
+	// Punctuation is in no word index.
+	q.Terms = slices.DeleteFunc(q.Terms, func(t string) bool { return len(storage.NameWords(strings.ToLower(t))) == 0 })
 	q.Terms = dedupeFold(q.Terms)
 	q.Exclude = dedupeFold(q.Exclude)
 	q.ExcludeNetworks = dedupeFold(q.ExcludeNetworks)

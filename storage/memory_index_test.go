@@ -13,12 +13,13 @@ import (
 )
 
 // indexWords is the name vocabulary of the random tests: substrings of one another,
-// mixed case, non-ASCII (İ lowercases to two runes), and short words the trigram
-// lookup cannot use.
+// mixed case, non-ASCII (İ lowercases to two runes), short words, and scripts without
+// spaces.
 var indexWords = []string{
 	"cabinet", "bin", "Cabin", "binary", "robin", "Straße", "STRASSE", "İstanbul", "istanbul",
 	"Ägypten", "x264", "x265", "mp3", "MP4", "a", "ab", "abc", "e", "m", "2024", "1080p", "720p",
-	"the", "then", "other", "theme", "日本語", "本語",
+	"the", "then", "other", "theme", "日本語", "本語", "日本語2024", "カード",
+	"ភាពយន្តខ្មែរ", "ຮູບເງົາລາວ", "ภาพยนตร์", "ရုပ်ရှင်", "གློག་བརྙན", "हिन्दी", "हिन्दीफ", "திரைப்படம்",
 }
 
 var indexSeparators = []string{" ", ".", "-", "_", " - ", "(", ")", "  "}
@@ -29,6 +30,7 @@ var indexTerms = []string{
 	"bin", "abin", "cab", "CAB", "binet", "robin", "straße", "strasse", "İstanbul", "istanbul",
 	"stan", "gypt", "x26", "x264", "mp", "mp3", "p4", "a", "ab", "e.m", "m.x", "e m", "1080p",
 	"080", "20", "the", "hem", "ther", "日本", "本語", "zzz", ".", "-", "bin.mp3", "cabinet-2024",
+	"語2024", "日本2024", "ード", "ខ្មែរ", "ເງົາ", "ยนตร์", "ရှင်", "བརྙན", "हिन्दी", "हिन", "படம்", "திரைப்படம்",
 }
 
 // TestMemoryIndexMatchesScan is the index's contract: whatever files are stored,
@@ -106,7 +108,8 @@ func TestMemoryIndexMatchesScan(t *testing.T) {
 	t.Logf("output: %d random queries matched the full scan", queries)
 }
 
-func TestMemoryIndexSubstringInsideWord(t *testing.T) {
+// Whole words only: "bin" is not in Cabinet.
+func TestMemoryIndexWholeWords(t *testing.T) {
 	m := NewMemoryEngine()
 	c := connectOne(m)
 	m.AddFile(File{Hash: fileHash(1), Size: 1, Name: "Old Oak Cabinet.jpg"}, c)
@@ -115,11 +118,10 @@ func TestMemoryIndexSubstringInsideWord(t *testing.T) {
 		term string
 		want int
 	}{
-		{"bin", 2}, {"CABINET", 1}, {"e.m", 1},
-		// A separator inside a query word matches any separator, so "d.e" is the runs
-		// "d" and "e": both names have them ("Old … Cabinet", "robin_hood.e").
-		{"d.e", 2},
-		{"oak cab", 1}, {"oak cab zzz", 0}, {"in", 2},
+		{"bin", 0}, {"CABINET", 1}, {"cabinets", 0}, {"robin", 1}, {"hood", 1},
+		// A separator inside a query word matches any separator.
+		{"e.robin", 1}, {"d.e", 0},
+		{"oak cabinet", 1}, {"oak cab", 0}, {"e", 1}, {"mp4", 1}, {"mp", 0},
 	} {
 		got := m.FindBySearch(&SearchExpr{Kind: SearchText, Text: tc.term})
 		t.Logf("input: %q output: %d file(s)", tc.term, len(got))
@@ -201,9 +203,9 @@ func TestMemoryIndexAfterSnapshotLoad(t *testing.T) {
 	if _, err := dst.LoadSnapshot(path); err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	got := dst.FindBySearch(&SearchExpr{Kind: SearchText, Text: "abin"})
+	got := dst.FindBySearch(&SearchExpr{Kind: SearchText, Text: "cabinet"})
 	one := dst.FindBySearch(&SearchExpr{Kind: SearchText, Text: "cabinet 17"})
-	t.Logf("input: 20 files through a snapshot output: abin=%d \"cabinet 17\"=%d", len(got), len(one))
+	t.Logf("input: 20 files through a snapshot output: cabinet=%d \"cabinet 17\"=%d", len(got), len(one))
 	if len(got) != 20 || len(one) != 1 {
 		t.Fatalf("got %d and %d, want 20 and 1", len(got), len(one))
 	}
@@ -345,24 +347,4 @@ func userHash(u int) []byte {
 	h := make([]byte, hashLen)
 	binary.BigEndian.PutUint64(h[8:], uint64(u)+1)
 	return h
-}
-
-// TestNameWordsMatchesAlnumRuns pins nameWords to the query side's splitter: a name
-// word and a query run must come from the same rule, or the index misses files.
-func TestNameWordsMatchesAlnumRuns(t *testing.T) {
-	rng := rand.New(rand.NewPCG(3, 4))
-	names := []string{"", "...", "İstanbul-2024", "a\xffb", "日本語 本語", "Straße_x264.MKV", "e.m"}
-	for range 500 {
-		names = append(names, randomName(rng))
-	}
-	for _, name := range names {
-		want := alnumRuns(strings.ToLower(name))
-		slices.Sort(want)
-		want = slices.Compact(want)
-		got := nameWords(name)
-		if !slices.Equal(got, want) && !(len(got) == 0 && len(want) == 0) {
-			t.Fatalf("input: %q output: %q, alnumRuns gives %q", name, got, want)
-		}
-	}
-	t.Logf("input: %d names output: nameWords agrees with alnumRuns on all", len(names))
 }

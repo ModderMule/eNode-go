@@ -5,17 +5,20 @@ import (
 	"testing"
 )
 
-// TestFtLeafDialects pins the SQL each dialect emits for name search. It is the
-// discriminating test for the full-text change: against the pre-fix build (plain
-// `s.name LIKE '%term%'` for every term) none of the MATCH expectations hold.
-//
-//	mariadb — word-prefix `+run*`, indexed, no residual LIKE for indexable terms.
-//	mysql   — ngram phrase `+"run"`, indexed, plus a residual LIKE per term that
-//	          pins the exact substring.
-//
-// A term below the dialect's token size (mariadb 3, mysql 2) has no indexable
-// run and falls back to a lone `LIKE` — the only sanctioned leading-`%`.
-func TestFtLeafDialects(t *testing.T) {
+// nameRe is the check a name has to pass for words.
+func nameRe(words string) string { return wordsRegexp(NameWords(words)) }
+
+const (
+	sqlMatch = "MATCH(s.name) AGAINST (? IN BOOLEAN MODE)"
+	sqlLike  = " AND s.name LIKE ?"
+	sqlRe    = " AND s.name REGEXP ?"
+)
+
+// TestNameLeafDialects pins the SQL each dialect emits for name search: a MATCH that
+// narrows the rows through the index, then a whole-word REGEXP per word, or a LIKE
+// for text in a script without spaces. A word below the dialect's token size
+// (mariadb 3, mysql 2) has only its check, behind a LIKE.
+func TestNameLeafDialects(t *testing.T) {
 	cases := []struct {
 		name     string
 		dialect  string
@@ -23,66 +26,25 @@ func TestFtLeafDialects(t *testing.T) {
 		wantSQL  string
 		wantArgs []any
 	}{
-		{
-			"mariadb single word is a prefix MATCH, no LIKE",
-			DialectMariaDB, "star",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE))",
-			[]any{"+star*"},
-		},
-		{
-			"mariadb splits punctuation into required prefixes",
-			DialectMariaDB, "star-wars",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE))",
-			[]any{"+star* +wars*"},
-		},
-		{
-			"mariadb sub-token term falls back to a LIKE scan",
-			DialectMariaDB, "hi",
-			"(s.name LIKE ?)",
-			[]any{"%hi%"},
-		},
-		{
-			"mariadb mixes an indexed prefix with a short-term LIKE",
-			DialectMariaDB, "hi star",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ?)",
-			[]any{"+star*", "%hi%"},
-		},
-		{
-			"mysql single word is an ngram phrase plus exact LIKE",
-			DialectMySQL, "star",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ?)",
-			[]any{`+"star"`, "%star%"},
-		},
-		{
-			"mysql two words share one MATCH and get one LIKE each",
-			DialectMySQL, "star wars",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ? AND s.name LIKE ?)",
-			[]any{`+"star" +"wars"`, "%star%", "%wars%"},
-		},
-		{
-			"mariadb short run is filtered by the indexed run",
-			DialectMariaDB, "x-men",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ?)",
-			[]any{"+men*", "%x%"},
-		},
-		{
-			"mysql short run keeps its LIKE beside the indexed run",
-			DialectMySQL, "x-men",
-			"(MATCH(s.name) AGAINST (? IN BOOLEAN MODE) AND s.name LIKE ? AND s.name LIKE ?)",
-			[]any{`+"men"`, "%x%", "%men%"},
-		},
-		{
-			"mariadb long punctuation-only term keeps its literal LIKE",
-			DialectMariaDB, "%%%",
-			"(s.name LIKE ?)",
-			[]any{`%\%\%\%%`},
-		},
-		{
-			"mysql single char is below ngram size, LIKE only",
-			DialectMySQL, "a",
-			"(s.name LIKE ?)",
-			[]any{"%a%"},
-		},
+		{"mariadb word", DialectMariaDB, "star", "(" + sqlMatch + sqlRe + ")", []any{"+star*", nameRe("star")}},
+		{"mariadb splits punctuation", DialectMariaDB, "star-wars", "(" + sqlMatch + sqlRe + sqlRe + ")",
+			[]any{"+star* +wars*", nameRe("star"), nameRe("wars")}},
+		{"mariadb short word", DialectMariaDB, "hi", "(s.name LIKE ?" + sqlRe + ")", []any{"%hi%", nameRe("hi")}},
+		{"mariadb short word beside an indexed one", DialectMariaDB, "x-men", "(" + sqlMatch + sqlLike + sqlRe + sqlRe + ")",
+			[]any{"+men*", "%x%", nameRe("x"), nameRe("men")}},
+		{"mariadb punctuation only", DialectMariaDB, "%%%", "(s.name LIKE ?)", []any{`%\%\%\%%`}},
+		{"mariadb continuous text alone is looked up", DialectMariaDB, "電影天堂", "(" + sqlMatch + sqlLike + ")",
+			[]any{"+電影天堂*", "%電影天堂%"}},
+		{"mariadb continuous text beside a word is only checked", DialectMariaDB, "電影天堂 star",
+			"(" + sqlMatch + sqlLike + sqlRe + ")", []any{"+star*", "%電影天堂%", nameRe("star")}},
+		{"mysql word", DialectMySQL, "star", "(" + sqlMatch + sqlRe + ")", []any{`+"star"`, nameRe("star")}},
+		{"mysql short word beside an indexed one", DialectMySQL, "x-men", "(" + sqlMatch + sqlLike + sqlRe + sqlRe + ")",
+			[]any{`+"men"`, "%x%", nameRe("x"), nameRe("men")}},
+		{"mysql continuous text", DialectMySQL, "電影 star", "(" + sqlMatch + sqlLike + sqlRe + ")",
+			[]any{`+"電影" +"star"`, "%電影%", nameRe("star")}},
+		{"mysql script change inside a term", DialectMySQL, "電影2024", "(" + sqlMatch + sqlRe + ")",
+			[]any{`+"電影" +"2024"`, nameRe("電影2024")}},
+		{"mysql single char", DialectMySQL, "a", "(s.name LIKE ?" + sqlRe + ")", []any{"%a%", nameRe("a")}},
 	}
 
 	for _, tc := range cases {
@@ -112,15 +74,40 @@ func TestFtLeafDialects(t *testing.T) {
 	}
 }
 
-// TestFtLeafEmptyDialectIsMariaDB confirms the zero value routes to the portable
+// TestNameLeafEmptyDialectIsMariaDB confirms the zero value routes to the portable
 // word-based path rather than emitting no MATCH at all.
-func TestFtLeafEmptyDialectIsMariaDB(t *testing.T) {
+func TestNameLeafEmptyDialectIsMariaDB(t *testing.T) {
 	expr := &SearchExpr{Kind: SearchText, Text: "star"}
 	sql, args := BuildSearchWhere(expr, "")
+	want, wantArgs := BuildSearchWhere(expr, DialectMariaDB)
 	t.Logf("input: dialect=\"\" text=%q", "star")
 	t.Logf("output: sql=%q args=%v", sql, args)
-	if sql != "(MATCH(s.name) AGAINST (? IN BOOLEAN MODE))" || !reflect.DeepEqual(args, []any{"+star*"}) {
+	if sql != want || !reflect.DeepEqual(args, wantArgs) {
 		t.Fatalf("empty dialect did not behave as mariadb: sql=%q args=%v", sql, args)
+	}
+}
+
+// TestContinuousLookupOnlyAsLastResort: the mariadb word index finds continuous text
+// only where a stretch of it starts, so it is asked only when no word in the tree
+// narrows the rows, and never below a NOT.
+func TestContinuousLookupOnlyAsLastResort(t *testing.T) {
+	han, word := textExpr("電影天堂"), textExpr("star")
+	for _, tc := range []struct {
+		kind        SearchKind
+		left, right *SearchExpr
+		want        []any
+	}{
+		{SearchAnd, han, word, []any{"%電影天堂%", "+star*", nameRe("star")}},
+		{SearchAnd, typeExpr("Video"), han, []any{"Video", "+電影天堂*", "%電影天堂%"}},
+		{SearchOr, han, word, []any{"+電影天堂*", "%電影天堂%", "+star*", nameRe("star")}},
+		{SearchAndNot, textExpr("天堂電影"), han, []any{"+天堂電影*", "%天堂電影%", "%電影天堂%"}},
+	} {
+		expr := &SearchExpr{Kind: tc.kind, Left: tc.left, Right: tc.right}
+		sql, args := BuildSearchWhere(expr, DialectMariaDB)
+		t.Logf("input: %s output: sql=%q args=%v", describeExpr(expr), sql, args)
+		if !reflect.DeepEqual(args, tc.want) {
+			t.Fatalf("args = %v, want %v", args, tc.want)
+		}
 	}
 }
 

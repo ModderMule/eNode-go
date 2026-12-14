@@ -683,7 +683,7 @@ func storageAlerts(mc config.ManticoreConfig, engine storage.Engine) []admin.Sto
 
 // manticoreDownSearches says where searches go while Manticore cannot take them.
 func manticoreDownSearches(mc config.ManticoreConfig) string {
-	if mc.FallbackToEngineOrDefault() {
+	if mc.FallbackToEngine {
 		return "searches run on the database"
 	}
 	return "searches return no results (fallbackToEngine: false)"

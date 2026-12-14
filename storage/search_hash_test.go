@@ -154,9 +154,9 @@ func TestBuildSearchWhereHash(t *testing.T) {
 	// A hash narrows like an indexed keyword: never dropped as a scan, even
 	// with a short keyword beside it.
 	expr := &SearchExpr{Kind: SearchAnd, Left: hashLeaf(h, 0), Right: &SearchExpr{Kind: SearchText, Text: "x"}}
-	scan := SearchNeedsScan(expr, 3)
+	scan := SearchNeedsScan(expr, DialectMariaDB)
 	t.Logf("input: hash AND x -> output: needsScan=%v", scan)
-	if scan || SearchNeedsScan(hashLeaf(h, 0), 3) {
+	if scan || SearchNeedsScan(hashLeaf(h, 0), DialectMariaDB) {
 		t.Fatal("a hash search must not count as a scan")
 	}
 }
