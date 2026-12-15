@@ -29,19 +29,19 @@ func TestMariaDBAccountStore(t *testing.T) {
 	if err != nil {
 		t.Skipf("docker not available: %v", err)
 	}
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mariadb",
 		Tag:        "11",
 		Env:        []string{"MARIADB_ROOT_PASSWORD=root", "MARIADB_DATABASE=enode"},
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "3306/tcp", tests.ServerGreets)
 	if err != nil {
 		t.Fatalf("start mariadb container: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Purge(resource) })
-	port := resource.GetPort("3306/tcp")
+	port := tests.PublishedPort(t, pool, resource, "3306/tcp")
 	pool.MaxWait = 2 * time.Minute
 	if err := pool.Retry(func() error {
 		db, err := sql.Open("mysql", fmt.Sprintf("root:root@tcp(localhost:%s)/enode", port))

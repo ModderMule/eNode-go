@@ -10,6 +10,8 @@
 # libc beyond busybox.
 
 FROM golang:1.27-alpine AS build
+# A cached base image can be older than go.mod asks for; fetch that toolchain then.
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 
 # Modules first, so an edit to a .go file does not re-download the dependency graph.

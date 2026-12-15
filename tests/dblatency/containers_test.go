@@ -24,20 +24,20 @@ import (
 func startMariaDB(t *testing.T) (*storage.MySQLEngine, *rttProxy, *sql.DB) {
 	t.Helper()
 	pool := requireIntegration(t)
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mariadb",
 		Tag:        "10.11",
 		Env:        []string{"MARIADB_ROOT_PASSWORD=root", "MARIADB_DATABASE=enode"},
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "3306/tcp", tests.ServerGreets)
 	if err != nil {
 		t.Fatalf("start mariadb: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Purge(resource) })
 
-	backend := "127.0.0.1:" + resource.GetPort("3306/tcp")
+	backend := "127.0.0.1:" + tests.PublishedPort(t, pool, resource, "3306/tcp")
 	proxy := startProxy(t, backend, mysqlFrames{})
 	host, port, _ := net.SplitHostPort(proxy.addr())
 	engine, err := storage.NewMySQLEngine(storage.MySQLConfig{
@@ -67,19 +67,19 @@ func startMariaDB(t *testing.T) (*storage.MySQLEngine, *rttProxy, *sql.DB) {
 func startMongo(t *testing.T, database string) (*storage.MongoDBEngine, *rttProxy, *mongo.Database) {
 	t.Helper()
 	pool := requireIntegration(t)
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mongo",
 		Tag:        "7",
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "27017/tcp", tests.MongoAnswers)
 	if err != nil {
 		t.Fatalf("start mongo: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Purge(resource) })
 
-	backend := "127.0.0.1:" + resource.GetPort("27017/tcp")
+	backend := "127.0.0.1:" + tests.PublishedPort(t, pool, resource, "27017/tcp")
 	proxy := startProxy(t, backend, mongoFrames{})
 	engine, err := storage.NewMongoDBEngine(storage.MongoConfig{
 		// directConnection keeps the driver on the proxy's address rather than

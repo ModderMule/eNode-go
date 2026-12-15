@@ -344,15 +344,29 @@ func startEnode(t *testing.T, pool *dockertest.Pool, network *dockertest.Network
 		env = append(env, "IPFILTER="+opts.IPFilter)
 	}
 
-	n := runContainer(t, pool, network, label, enodeImage, env, []string{
-		"5555/tcp", "5565/tcp", "4560/tcp", "5559/udp", "5567/udp", "5569/udp",
-	})
-
-	if err := pool.Retry(func() error {
-		_, err := n.stats()
-		return err
-	}); err != nil {
-		t.Fatalf("%s never served /stats.json: %v\nlogs:\n%s", label, err, n.logs())
+	// eNode serves within a second of its start. A container whose port forward Docker
+	// Desktop never connects stays silent for its whole life, so it is replaced.
+	const attempts = 3
+	quick := *pool
+	quick.MaxWait = time.Minute
+	var n *node
+	for attempt := 1; ; attempt++ {
+		n = runContainer(t, pool, network, label, enodeImage, env, []string{
+			"5555/tcp", "5565/tcp", "4560/tcp", "5559/udp", "5567/udp", "5569/udp",
+		})
+		err := quick.Retry(func() error {
+			_, err := n.stats()
+			return err
+		})
+		if err == nil {
+			break
+		}
+		if attempt == attempts {
+			t.Fatalf("%s never served /stats.json in %d containers: %v\nlogs:\n%s", label, attempts, err, n.logs())
+		}
+		t.Logf("output: %s container %d of %d never served /stats.json (%v), starting another\nlogs:\n%s",
+			label, attempt, attempts, err, n.logs())
+		_ = pool.Purge(n.resource)
 	}
 	t.Logf("output: %s up at %s:%d (admin http %s:%s)", label, n.ip, enodeTCPPort, n.hostIP(), n.hostPort("4560/tcp"))
 	return n
@@ -509,11 +523,8 @@ func (n *node) hostIP() string {
 }
 
 func (n *node) hostPort(id string) string {
-	port := n.resource.GetPort(id)
-	if port == "" {
-		n.t.Fatalf("%s: container port %s is not published", n.label, id)
-	}
-	return port
+	n.t.Helper()
+	return tests.PublishedPort(n.t, n.pool, n.resource, id)
 }
 
 // waitForStats polls until cond is satisfied, then returns the satisfying snapshot. On

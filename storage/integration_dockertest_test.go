@@ -32,7 +32,7 @@ func TestMySQLEngineWithDockertest(t *testing.T) {
 		t.Skipf("docker not available: %v", err)
 	}
 
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mysql",
 		Tag:        "8.0",
 		Env: []string{
@@ -42,13 +42,13 @@ func TestMySQLEngineWithDockertest(t *testing.T) {
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "3306/tcp", tests.ServerGreets)
 	if err != nil {
 		t.Fatalf("start mysql container: %v", err)
 	}
 	defer func() { _ = pool.Purge(resource) }()
 
-	port := resource.GetPort("3306/tcp")
+	port := tests.PublishedPort(t, pool, resource, "3306/tcp")
 
 	// Init creates the schema on first connect from the resolved relative path
 	// (tests run from storage/, so FixRelativeTestingPath walks up to the module
@@ -126,19 +126,19 @@ func TestMongoEngineWithDockertest(t *testing.T) {
 	if err != nil {
 		t.Skipf("docker not available: %v", err)
 	}
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mongo",
 		Tag:        "7",
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "27017/tcp", tests.MongoAnswers)
 	if err != nil {
 		t.Fatalf("start mongo container: %v", err)
 	}
 	defer func() { _ = pool.Purge(resource) }()
 
-	uri := fmt.Sprintf("mongodb://localhost:%s", resource.GetPort("27017/tcp"))
+	uri := fmt.Sprintf("mongodb://localhost:%s", tests.PublishedPort(t, pool, resource, "27017/tcp"))
 	engine, err := NewMongoDBEngine(MongoConfig{
 		URI: uri, Database: "enode_test", Timeout: 10 * time.Second,
 	})
@@ -223,19 +223,19 @@ func TestMongoFindBySearch(t *testing.T) {
 	if err != nil {
 		t.Skipf("docker not available: %v", err)
 	}
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mongo",
 		Tag:        "7",
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "27017/tcp", tests.MongoAnswers)
 	if err != nil {
 		t.Fatalf("start mongo container: %v", err)
 	}
 	defer func() { _ = pool.Purge(resource) }()
 
-	uri := fmt.Sprintf("mongodb://localhost:%s", resource.GetPort("27017/tcp"))
+	uri := fmt.Sprintf("mongodb://localhost:%s", tests.PublishedPort(t, pool, resource, "27017/tcp"))
 	engine, err := NewMongoDBEngine(MongoConfig{
 		URI: uri, Database: "enode_search_test", Timeout: 10 * time.Second,
 	})

@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -10,6 +9,8 @@ import (
 	"testing"
 	"time"
 	"unicode"
+
+	"enode/tests"
 
 	"github.com/ory/dockertest/v3"
 	"github.com/ory/dockertest/v3/docker"
@@ -22,30 +23,18 @@ func startManticore(t *testing.T) string {
 	if err != nil {
 		t.Skipf("docker not available: %v", err)
 	}
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "manticoresearch/manticore",
 		Tag:        "latest",
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "9306/tcp", tests.ServerGreets)
 	if err != nil {
 		t.Fatalf("start manticore container: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Purge(resource) })
-	dsn := fmt.Sprintf("tcp(localhost:%s)/", resource.GetPort("9306/tcp"))
-	pool.MaxWait = 2 * time.Minute
-	if err := pool.Retry(func() error {
-		db, err := sql.Open("mysql", dsn)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		return db.Ping()
-	}); err != nil {
-		t.Fatalf("manticore not ready: %v", err)
-	}
-	return dsn
+	return fmt.Sprintf("tcp(localhost:%s)/", tests.PublishedPort(t, pool, resource, "9306/tcp"))
 }
 
 // wrapManticore puts Manticore in front of inner and initialises both.

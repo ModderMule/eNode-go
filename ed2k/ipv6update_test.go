@@ -68,9 +68,10 @@ func ipv6Update(t *testing.T, c *tcpClient, addr net.IP) {
 	waitFor(t, "the ipv6 dial-back to finish", func() bool {
 		c.infoMu.RLock()
 		defer c.infoMu.RUnlock()
-		return !c.v6Probing
+		return !c.v6Probing && !c.identNoticePending
 	})
-	// runIPv6Probe clears v6Probing and writes the verdict under one hold of writeMu.
+	// runIPv6Probe sets identNoticePending with the verdict; sendIdentNotice clears it
+	// under writeMu and writes the ident before letting go.
 	c.writeMu.Lock()
 	c.writeMu.Unlock() //nolint:staticcheck // waits out the verdict's write
 }

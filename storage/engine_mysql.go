@@ -1943,7 +1943,7 @@ func (m *MySQLEngine) addFilesChunk(files []File, clientInfo ClientInfo) error {
 	for _, f := range files {
 		id, ok := ids[offerKey{hash: string(f.Hash), size: f.Size}]
 		if !ok {
-			return fmt.Errorf("lookup file ids: hash=%x size=%d missing right after its upsert", f.Hash, f.Size)
+			return fmt.Errorf("lookup file ids: hash=%x size=%d: %w", f.Hash, f.Size, errFileRowMissing)
 		}
 		resolved = append(resolved, fileRow{id: id, file: f})
 	}
@@ -2174,6 +2174,10 @@ func (r *guardedRows) Close() error {
 	return err
 }
 
+// errFileRowMissing is an offered file with no row although it was just inserted. The
+// server answered, so it is no outage: the batch is retried file by file.
+var errFileRowMissing = errors.New("missing right after its upsert")
+
 // isDataFallbackError reports whether a batch failure looks like a single-record
 // data/constraint error (where per-file fallback helps isolate the bad record)
 // rather than an outage, timeout, cancellation, or guard refusal (where per-file
@@ -2185,6 +2189,9 @@ func isDataFallbackError(err error, isOutage func(error) bool) bool {
 	if errors.Is(err, ErrStorageUnavailable) || errors.Is(err, ErrStorageBusy) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, errFileRowMissing) {
+		return true
 	}
 	if isOutage != nil && isOutage(err) {
 		return false
@@ -2217,6 +2224,11 @@ func (r guardedRow) Scan(dest ...any) error {
 // Rows are sorted by (hash, size) to avoid gap-lock deadlocks under concurrent
 // inserts. On MariaDB 10.5+ RETURNING recovers all ids in the same round-trip;
 // on MySQL or older MariaDB it falls back to LastInsertId (1 row) or SELECT.
+//
+// The no-op of a multi-row insert must not assign the auto-increment column: after
+// `id = id` MariaDB numbers the rows behind a duplicate from that duplicate's id on.
+// Those ids belong to a concurrent offer's files, so the new files count as
+// duplicates of them and are never stored.
 func (m *MySQLEngine) insertMissingFiles(missing []File, ids map[offerKey]uint64) error {
 	if len(missing) > 1 {
 		slices.SortFunc(missing, func(a, b File) int {
@@ -2242,7 +2254,7 @@ func (m *MySQLEngine) insertMissingFiles(missing []File, ids map[offerKey]uint64
 		err := m.execRetry("add missing files returning", func() error {
 			rows, qerr := m.query(
 				`INSERT INTO files(hash,size,time_offer) VALUES `+sqlRows("(?,?,NOW())", len(missing))+`
-				 ON DUPLICATE KEY UPDATE id = id
+				 ON DUPLICATE KEY UPDATE hash = hash
 				 RETURNING id, hash, size`,
 				fileArgs...,
 			)
@@ -2275,10 +2287,15 @@ func (m *MySQLEngine) insertMissingFiles(missing []File, ids map[offerKey]uint64
 		}
 	}
 	if !usedReturning {
+		// A single row has none behind it to misnumber, and needs its id reported.
+		onDuplicate := "hash = hash"
+		if len(missing) == 1 {
+			onDuplicate = "id = LAST_INSERT_ID(id)"
+		}
 		if err := m.execRetry("add missing files", func() error {
 			res, eerr := m.exec(
 				`INSERT INTO files(hash,size,time_offer) VALUES `+sqlRows("(?,?,NOW())", len(missing))+`
-				 ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`,
+				 ON DUPLICATE KEY UPDATE `+onDuplicate,
 				fileArgs...,
 			)
 			if eerr != nil {

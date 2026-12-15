@@ -382,18 +382,18 @@ func startFTEngine(t *testing.T, p ftDialectParams) (*MySQLEngine, int) {
 	if err != nil {
 		t.Skipf("docker not available: %v", err)
 	}
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: p.repo, Tag: p.tag, Env: p.env,
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "3306/tcp", tests.ServerGreets)
 	if err != nil {
 		t.Fatalf("start %s:%s container: %v", p.repo, p.tag, err)
 	}
 	t.Cleanup(func() { _ = pool.Purge(resource) })
 
-	port := mustAtoi(resource.GetPort("3306/tcp"))
+	port := mustAtoi(tests.PublishedPort(t, pool, resource, "3306/tcp"))
 	engine, err := NewMySQLEngine(MySQLConfig{
 		Host: "localhost", Port: port, User: "root", Pass: "root", Database: "enode",
 		MaxOpenConns: 4, MaxIdleConns: 2, Dialect: p.dialect,

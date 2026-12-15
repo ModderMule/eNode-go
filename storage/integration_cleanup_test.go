@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"enode/tests"
+
 	"github.com/ory/dockertest/v3"
 	"github.com/ory/dockertest/v3/docker"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -23,19 +25,19 @@ func startMongoEngine(t *testing.T, database string) *MongoDBEngine {
 	if err != nil {
 		t.Skipf("docker not available: %v", err)
 	}
-	resource, err := pool.RunWithOptions(&dockertest.RunOptions{
+	resource, err := tests.RunReachable(t, pool, &dockertest.RunOptions{
 		Repository: "mongo",
 		Tag:        "7",
 	}, func(hc *docker.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = docker.RestartPolicy{Name: "no"}
-	})
+	}, "27017/tcp", tests.MongoAnswers)
 	if err != nil {
 		t.Fatalf("start mongo container: %v", err)
 	}
 	t.Cleanup(func() { _ = pool.Purge(resource) })
 
-	uri := fmt.Sprintf("mongodb://localhost:%s", resource.GetPort("27017/tcp"))
+	uri := fmt.Sprintf("mongodb://localhost:%s", tests.PublishedPort(t, pool, resource, "27017/tcp"))
 	engine, err := NewMongoDBEngine(MongoConfig{
 		URI: uri, Database: database, Timeout: 10 * time.Second,
 	})
