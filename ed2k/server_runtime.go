@@ -2079,7 +2079,7 @@ func (c *tcpClient) handleGetSources(data *Buffer, obfuscated bool) {
 	}
 	var sources []storage.Source
 	if !c.server.withheldHash(hash) {
-		sources = c.server.readCache.getSources(c.server.Storage, hash, fileSize)
+		sources = c.lookupGetSources(hash, fileSize)
 	}
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=%s sourcesFound=%d", c.remoteHost(), opNameGetSources(obfuscated), len(sources))
 	// A v6-capable session (connected over IPv6, or having sent CT_MOD_IP_V6) can
@@ -2103,7 +2103,7 @@ func (c *tcpClient) handleGetSourcesIPv6(data *Buffer) {
 	}
 	var sources []storage.Source
 	if !c.server.withheldHash(hash) {
-		sources = c.server.v6PublishableSources(c.server.readCache.getSources(c.server.Storage, hash, fileSize))
+		sources = c.server.v6PublishableSources(c.lookupGetSources(hash, fileSize))
 	}
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_GETSOURCES_IPV6 sourcesFound=%d", c.remoteHost(), len(sources))
 	packet, err := BuildFoundSourcesIPv6Packet(hash, sources)
@@ -2115,11 +2115,18 @@ func (c *tcpClient) handleGetSourcesIPv6(data *Buffer) {
 
 // parseGetSources reads the shared OP_GETSOURCES* payload: a 16-byte file hash
 // and the file size (a zero uint32 signals a following uint64 for large files).
+// The size is optional: clients older than eMule 0.47 and Shareaza send the hash
+// alone, which the original server answers by hash. That form returns fileSize 0,
+// which lookupGetSources reads as "any size".
 func (c *tcpClient) parseGetSources(data *Buffer, opName string) (hash []byte, fileSize uint64, ok bool) {
 	hash = append([]byte(nil), data.Get(16)...)
 	if len(hash) != 16 {
 		logging.Warnf("get sources parse failed remote=%s opcode=%s err=invalid-hash-len", c.remoteHost(), opName)
 		return nil, 0, false
+	}
+	if data.Remaining() == 0 {
+		c.debugPayloadf("tcp payload parsed remote=%s opcode=%s hash=%x fileSize=unknown", c.remoteHost(), opName, hash)
+		return hash, 0, true
 	}
 	size, err := data.GetUInt32LE()
 	if err != nil {
@@ -2137,6 +2144,15 @@ func (c *tcpClient) parseGetSources(data *Buffer, opName string) (hash []byte, f
 	}
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=%s hash=%x fileSize=%d", c.remoteHost(), opName, hash, fileSize)
 	return hash, fileSize, true
+}
+
+// lookupGetSources answers a parsed OP_GETSOURCES*: by hash and size, or by hash
+// alone when the request carried no size (fileSize 0, see parseGetSources).
+func (c *tcpClient) lookupGetSources(hash []byte, fileSize uint64) []storage.Source {
+	if fileSize == 0 {
+		return c.server.readCache.getSourcesByHash(c.server.Storage, hash)
+	}
+	return c.server.readCache.getSources(c.server.Storage, hash, fileSize)
 }
 
 func (c *tcpClient) handleSearchRequest(data *Buffer) {

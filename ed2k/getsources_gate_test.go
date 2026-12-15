@@ -64,3 +64,63 @@ func TestGetSourcesSentinelGatedByServerIPv6(t *testing.T) {
 		t.Logf("serverV6=%v -> id=0x%08x sentinel=%v len=%d", serverV6, id, hasSentinel, len(raw))
 	}
 }
+
+// TestGetSourcesHashOnlyPayload covers the legacy OP_GETSOURCES that carries the
+// 16-byte hash and no size, as clients older than eMule 0.47 and Shareaza send it.
+// It must be answered by hash, not dropped as a parse error. A payload cut off inside
+// the size is still rejected.
+func TestGetSourcesHashOnlyPayload(t *testing.T) {
+	// A hash captured from a production client sending the 16-byte form.
+	hash := []byte{0x06, 0xc4, 0x3c, 0x04, 0x05, 0x9d, 0x56, 0x6b, 0xa4, 0x3a, 0x9f, 0x77, 0x37, 0x7b, 0x13, 0x65}
+	const fileSize = 734003200
+
+	cases := []struct {
+		name      string
+		payload   []byte
+		wantReply bool
+		wantCount int
+	}{
+		{"hash-only", append([]byte(nil), hash...), true, 1},
+		{"hash+size", binary.LittleEndian.AppendUint32(append([]byte(nil), hash...), fileSize), true, 1},
+		{"truncated-size", append(append([]byte(nil), hash...), 0x01, 0x02), false, 0},
+		{"large-marker-without-uint64", binary.LittleEndian.AppendUint32(append([]byte(nil), hash...), 0), false, 0},
+	}
+	for _, tc := range cases {
+		engine := storage.NewMemoryEngine()
+		engine.AddFile(
+			storage.File{Hash: hash, Name: "x.avi", Size: fileSize},
+			storage.ClientInfo{ID: 0x0100007f, Port: 4662, Hash: bytes.Repeat([]byte{0x11}, 16)},
+		)
+		rt := NewServerRuntime(TCPRuntimeConfig{}, UDPRuntimeConfig{}, engine)
+		srvConn, cliConn := net.Pipe()
+		c := newTCPClient(rt, srvConn, false)
+
+		t.Logf("%s: payload=% x", tc.name, tc.payload)
+		go func(p []byte) {
+			c.handleGetSources(NewBufferFromBytes(p), false)
+			_ = srvConn.Close()
+		}(tc.payload)
+
+		_ = cliConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		raw, _ := io.ReadAll(cliConn)
+		_ = cliConn.Close()
+		t.Logf("%s: reply=% x", tc.name, raw)
+
+		if !tc.wantReply {
+			if len(raw) != 0 {
+				t.Fatalf("%s: expected no reply, got % x", tc.name, raw)
+			}
+			continue
+		}
+		if len(raw) < 6+17 || raw[0] != PrED2K || raw[5] != OpFoundSources {
+			t.Fatalf("%s: unexpected reply framing: % x", tc.name, raw)
+		}
+		body := raw[6:]
+		if !bytes.Equal(body[:16], hash) {
+			t.Fatalf("%s: reply hash % x, want % x", tc.name, body[:16], hash)
+		}
+		if got := int(body[16]); got != tc.wantCount {
+			t.Fatalf("%s: %d source(s), want %d", tc.name, got, tc.wantCount)
+		}
+	}
+}
