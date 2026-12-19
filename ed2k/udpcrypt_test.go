@@ -105,6 +105,14 @@ func TestDeriveUDPKey(t *testing.T) {
 		t.Fatalf("v6 key must be nonzero")
 	}
 
+	// Over IPv6 the key is bound to the /64.
+	same := deriveUDPKey(LegacyUDPSecret(secret), net.ParseIP("2001:db8::ffff:2"))
+	next := deriveUDPKey(LegacyUDPSecret(secret), net.ParseIP("2001:db8:0:1::1"))
+	t.Logf("input: 2001:db8::ffff:2 / 2001:db8:0:1::1 -> key=0x%08x / 0x%08x", same, next)
+	if same != kV6 || next == kV6 {
+		t.Fatalf("v6 key not per /64: 0x%08x 0x%08x 0x%08x", kV6, same, next)
+	}
+
 	// Never returns 0 across a sweep of IPs — a zero key means "no key" to the client.
 	for i := 0; i < 256; i++ {
 		if k := deriveUDPKey(LegacyUDPSecret(secret), net.IPv4(10, 0, 0, byte(i))); k == 0 {

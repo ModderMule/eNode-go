@@ -137,6 +137,32 @@ const (
 // (0x9e OP_INVALID_LOWID, 0xa0 OP_SERVER_LIST_REQ).
 const OpNatKeepalive uint8 = 0x9f
 
+// ed2k-server's LowID hole punch over the eD2K session (holepunch.go), offered by
+// FlagHolePunch. All integers are little-endian.
+//
+//	OpHolePunchRequest client→server: <target ID 4><requester UDP port 2>
+//	OpHolePunchInfo    server→both:   <peer IP 4><peer TCP 2><peer UDP 2><peer hash 16><role 1>
+//	                   <peer ID 4><peer crypt 1>[<own IP 4><own UDP 2>[<peer IPv6 16><peer UDP6 2>]]
+//	OpHolePunchFail    server→client: <target ID 4><reason 1> (HolePunchFail*)
+const (
+	OpHolePunchRequest uint8 = 0x60
+	OpHolePunchInfo    uint8 = 0x61
+	OpHolePunchFail    uint8 = 0x62
+)
+
+// HolePunchFail* are the OpHolePunchFail reasons, ed2k-server's values.
+const (
+	HolePunchFailNotConnected uint8 = 1
+	// HolePunchFailHighID: the target needs no punch, the requester can connect.
+	HolePunchFailHighID uint8 = 2
+	// HolePunchFailBadRequest: the request names the requester itself.
+	HolePunchFailBadRequest uint8 = 3
+	// HolePunchFailNoUDP: no UDP port is known for the target.
+	HolePunchFailNoUDP uint8 = 4
+	// HolePunchFailNoIPv4: one side has no IPv4 endpoint, and the two share no IPv6.
+	HolePunchFailNoIPv4 uint8 = 5
+)
+
 // OpNatWake is the PR_NAT TCP wake-up (docs/pr-nat-rendezvous-spec.md): server→client
 // on the eD2K session, payload <families 1> (NatWakeIPv4 | NatWakeIPv6). The client
 // answers with one PR_NAT REGISTER per family. Sent only to a session that set
@@ -346,6 +372,9 @@ const (
 	// TagNatProof is ed2k-server's ST_NATT_PROOF, uint32 natProofVersion: the session
 	// may send the 36-byte proof form of OpNatKeepalive.
 	TagNatProof uint8 = 0xa9
+	// TagNattIPv6 is ed2k-server's ST_NATT_IPV6 (andrey23127/ed2k-server#69), a uint8 of
+	// NattIPv6* bits, sent with TagNatToken by a server that announces its own IPv6.
+	TagNattIPv6 uint8 = 0xa7
 	// TagMetaAPI* are the enode.meta.v1 OP_SERVERIDENT discovery tags: where the
 	// client-facing Meta API (docs/meta-api.md) listens, which contract version it
 	// serves, and optionally the SPKI pin of its certificate. Values are the
@@ -416,6 +445,16 @@ const (
 	MetaNetworkKad uint8 = 3
 	// MetaNetworkWeb is its value for an eD2K file a web page offered.
 	MetaNetworkWeb uint8 = 5
+)
+
+// NattIPv6* are the bits of TagNattIPv6.
+const (
+	// NattIPv6Keepalive: a proof OpNatKeepalive is taken over IPv6 and OpHolePunchInfo
+	// carries the peer's IPv6 endpoint when both sides sent one.
+	NattIPv6Keepalive uint8 = 0x01
+	// NattIPv6Obfuscated: obfuscated UDP works over IPv6, with the key in the status
+	// reply bound to the client's /64 (deriveUDPKey).
+	NattIPv6Obfuscated uint8 = 0x02
 )
 
 // IPv6CallbackBit is IPV6CB_CALLBACK, bit 0 of the TagIPv6Callback feature byte and
@@ -509,9 +548,8 @@ const (
 	// LowID callback uses FlagForeignCallback. Was 0x8000 until 2026-10-20; moved off
 	// ed2k-server's OP_IPV6_UPDATE bit. Taken on the public network: 0x05DD, 0x1000
 	// (Lugdunum NAT callback), 0x4000 (IPv6), 0x8000 (ed2k-server IPv6 update), 0x10000
-	// (meta search), 0x20000 (ed2k-server LowID hole punch), 0x80000 (FlagServerSearch),
-	// 0x100000 (ed2k-server 0.9.85 two-sided hole punch, andrey23127/ed2k-server#39;
-	// in the UDP word also FlagForeignCallback), 0x400000 (ed2k-server IPV6_PROBE).
+	// (meta search), 0x20000 (FlagHolePunch), 0x80000 (FlagServerSearch),
+	// 0x100000 (FlagHolePunchExt; in the UDP word FlagForeignCallback), 0x400000 (ed2k-server IPV6_PROBE).
 	// New eNode-go bits go above 0x200000 (FlagNatWake, FlagFirewallRecheck below).
 	FlagNatRendezvous uint32 = 0x40000
 	// FlagIPv6Update (TCP word) is ed2k-server's bit for "OP_IPV6_UPDATE accepted"
@@ -539,6 +577,13 @@ const (
 	// the login bit SrvCapHolePunchExt. Sent in every status reply, probes included.
 	// Was 0x400000 until 2026-10-26. See docs/lugdunum-nat-callback.local.md.
 	FlagForeignCallback uint32 = 0x100000
+	// FlagHolePunch (TCP word only) is ed2k-server's LOWID_HOLEPUNCH: OpHolePunchRequest
+	// is answered (holepunch.go). Set with natTraversal.holePunch.
+	FlagHolePunch uint32 = 0x20000
+	// FlagHolePunchExt (TCP word only) is ed2k-server's hole-punch extension
+	// (andrey23127/ed2k-server#39): the target is woken with TCP 0x37 first, so both
+	// sides get its fresh port. Same number as FlagForeignCallback in the UDP word.
+	FlagHolePunchExt uint32 = 0x100000
 	// FlagMetaSearch advertises that search answers may carry torrent/Usenet/web rows
 	// (FT_META_* tags, docs/meta-search.md). 0x10000 is the next clean bit above
 	// 0x8000; clients ignore unknown bits. Set on both the TCP and UDP word

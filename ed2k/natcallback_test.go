@@ -1162,31 +1162,36 @@ func TestForeignCallbackResends(t *testing.T) {
 	}
 }
 
-// A 0x9F over IPv6 counts from the session's own IPv6: it marks the session as one
-// that obfuscates, but hands out no endpoint, since 0xa7 carries IPv4.
+// Over IPv6 only the proof form counts, from any address, and only on a server that
+// advertises its own IPv6. It fills the hole punch's IPv6 slot; a foreign requester gets
+// nothing from it, since 0xa7 carries IPv4.
 func TestNatKeepaliveIPv6(t *testing.T) {
-	f := newForeignRig(t, FlagNatCallback, FlagForeignCallback)
+	f := newForeignRig(t, FlagNatCallback|FlagHolePunch, FlagForeignCallback)
 	f.b.peerIP = net.ParseIP("2001:db8::1")
-	send := func(ip string) {
-		remote := &net.UDPAddr{IP: net.ParseIP(ip), Port: 4672}
-		payload := append([]byte{PrED2K, OpNatKeepalive}, f.b.info.Hash...)
-		f.handler(encryptClientToServer(payload, natCallbackKey(remote.IP)), remote, f.server)
-	}
-	obfuscated := func() bool {
-		f.rt.natCallback.mu.Lock()
-		defer f.rt.natCallback.mu.Unlock()
-		st, ok := f.rt.natCallback.sessions[f.b]
-		return ok && st.obfuscated
+	f.rt.natCallback.setToken(f.b, [16]byte{1, 2, 3})
+	remote := &net.UDPAddr{IP: net.ParseIP("2001:db8::2"), Port: 4672}
+	slot := func() string {
+		if a := f.rt.natCallback.udp6For(f.b, time.Now()); a.IsValid() {
+			return a.String()
+		}
+		return ""
 	}
 	f.foreign(f.rAddr(), 5, false)
-	send("2001:db8::2")
-	other := obfuscated()
-	send("2001:db8::1")
-	own := obfuscated()
+	f.proof(remote, 1, true)
+	off := slot()
+	editTCPConfig(f.rt, func(c *TCPRuntimeConfig) { c.IPv6, c.ServerIPv6 = true, net.ParseIP("2001:db8::53") })
+	own := &net.UDPAddr{IP: f.b.peerIP, Port: 4672}
+	payload := append([]byte{PrED2K, OpNatKeepalive}, f.b.info.Hash...)
+	f.handler(encryptClientToServer(payload, natCallbackKey(own.IP)), own, f.server)
+	hashOnly := slot()
+	f.proof(remote, 2, false)
+	bad := slot()
+	f.proof(remote, 3, true)
+	good := slot()
 	udp := readUDP(f.r)
-	t.Logf("input: v6 0x9F from another v6 / the session's v6, output: accepted %t / %t, R got %d bytes", other, own, len(udp))
-	if other || !own {
-		t.Fatalf("accepted from other=%t own=%t, want false/true", other, own)
+	t.Logf("input: proof with IPv6 off / hash only / bad proof / proof, output: %q %q %q %q, R got %d bytes", off, hashOnly, bad, good, len(udp))
+	if off != "" || hashOnly != "" || bad != "" || good != "[2001:db8::2]:4672" {
+		t.Fatalf("slot %q %q %q %q", off, hashOnly, bad, good)
 	}
 	if udp != nil {
 		t.Fatalf("R got % x from a v6 keepalive", udp)

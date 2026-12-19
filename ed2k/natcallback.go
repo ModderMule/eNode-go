@@ -115,6 +115,8 @@ type natCallbackState struct {
 	// at login, or that sent an obfuscated 0x9F. Stored by value (no per-session
 	// heap allocation) and dropped when the session is released.
 	sessions map[*tcpClient]natSessionState
+	// udp6 is the IPv6 UDP endpoint of the sessions that proved one (holepunch.go).
+	udp6 map[*tcpClient]natUDP6
 	// afterFunc arms the fallback timer and resendFunc the 0xa7 resends; nil is
 	// time.AfterFunc. Tests replace them.
 	afterFunc  func(time.Duration, func())
@@ -152,13 +154,17 @@ type natCallbackRecent struct {
 }
 
 // natSessionState is a session's 0x9F state: its NAT-T token (hasToken), the last
-// proof counter accepted, and whether an obfuscated 0x9F was read this login.
+// proof counter accepted, and whether an obfuscated 0x9F was read this login. For the
+// hole punch (holepunch.go) also the UDP port the client named itself, and whether an
+// IPv4 0x9F was accepted.
 type natSessionState struct {
 	token      [16]byte
 	hasToken   bool
 	counter    uint32
 	hasCounter bool
 	obfuscated bool
+	keepalive  bool
+	announced  uint16
 }
 
 // BuildNatCallbackNotice builds the notice body shared by UDP 0xa7 and TCP 0x37:
@@ -423,11 +429,11 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 // udpNatKeepalive handles OpNatKeepalive <user hash 16>[<counter 4><mac 16>] from the
 // session logged in under that hash (see checkKeepalive for what is believed). An
 // IPv4 source is the target's UDP endpoint: every foreign requester waiting for that
-// LowID gets UDP 0xa7 with it, and it is kept for the 3 s fallback of later requests.
-// An IPv6 one from the session's own IPv6 is accepted but has no endpoint to hand
-// out, since 0xa7 carries IPv4; such a session proves its IPv4 with a token 0x9F.
+// LowID gets UDP 0xa7 with it, and it is kept for the 3 s fallback of later requests and
+// for the hole punch, whose waiting requests it releases. Over IPv6 only the proof form
+// counts, and only for the hole punch's IPv6 endpoint: 0xa7 carries IPv4.
 func (s *ServerRuntime) udpNatKeepalive(b *Buffer, remote *net.UDPAddr, obfuscated bool, module string) {
-	if !s.foreignCallbackEnabled() || remote.Port <= 0 || remote.Port > 0xffff {
+	if !s.foreignCallbackEnabled() && !s.holePunchEnabled() || remote.Port <= 0 || remote.Port > 0xffff {
 		return
 	}
 	hash := b.Get(16)
@@ -448,20 +454,26 @@ func (s *ServerRuntime) udpNatKeepalive(b *Buffer, remote *net.UDPAddr, obfuscat
 	}
 	ip := NormalizeIP(remote.IP)
 	srcIPv4, isV4 := IPv4ToUint32LE(ip)
-	sameIP := isV4 && srcIPv4 == target.ipv4 || !isV4 && target.sessionIP.Equal(ip)
+	if !isV4 && (s.holePunchIPv6Features() == 0 || 16+len(rest) != natProofLen) {
+		logging.Debugf("nat keepalive ignored remote=%s target=%d reason=ipv6-without-proof", remote, id)
+		return
+	}
+	sameIP := isV4 && srcIPv4 == target.ipv4
 	accepted, proven, why := s.natCallback.checkKeepalive(c, hash, rest, obfuscated, sameIP)
 	if !accepted {
 		logging.Debugf("nat keepalive ignored remote=%s target=%d reason=%s", remote, id, why)
 		return
 	}
+	now := time.Now()
 	if !isV4 {
+		s.natCallback.rememberUDP6(c, remote, now)
 		logging.Debugf("nat keepalive over IPv6 remote=%s target=%d", remote, id)
 		return
 	}
-	now := time.Now()
 	endpoint := natCallbackRecent{ipv4: srcIPv4, port: uint16(remote.Port), at: now, owner: c, proven: proven}
 	s.natCallback.rememberKeepalive(id, endpoint)
 	s.sendForeignNotices(target, id, endpoint, s.natCallback.takeForeign(id, now), "keepalive", module)
+	s.holePunch.keepaliveArrived(c)
 }
 
 // foreignFallback runs natForeignFallback after a target's first pending request.
@@ -577,6 +589,11 @@ func (s *ServerRuntime) natCallbackPeer(id uint32) (natCallbackPeerView, bool) {
 	if !c.logged || !c.hasLowID || c.info.ID != id {
 		return natCallbackPeerView{}, false
 	}
+	return c.natCallbackViewLocked(), true
+}
+
+// natCallbackViewLocked is this session's natCallbackPeerView. Callers hold infoMu.
+func (c *tcpClient) natCallbackViewLocked() natCallbackPeerView {
 	ipv4 := c.info.IPv4
 	if p, ok := IPv4ToUint32LE(c.peerIP); ok {
 		ipv4 = p
@@ -589,7 +606,7 @@ func (s *ServerRuntime) natCallbackPeer(id uint32) (natCallbackPeerView, bool) {
 		natt:      c.nattCapable,
 		holePunch: c.holePunchExt,
 		hash:      append([]byte(nil), c.info.Hash...),
-	}, true
+	}
 }
 
 // sendNatCallbackUDP sends UDP 0xa7 to the address the target's own 0xa6 came from,
@@ -742,7 +759,8 @@ func (n *natCallbackState) allowForeignNamed(key string, target uint32, now time
 	return true
 }
 
-// rememberKeepalive keeps a session's last obfuscated keepalive source.
+// rememberKeepalive keeps a session's last accepted IPv4 keepalive source. Its port also
+// stands in for an announced one when the client named none.
 func (n *natCallbackState) rememberKeepalive(id uint32, r natCallbackRecent) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -751,6 +769,13 @@ func (n *natCallbackState) rememberKeepalive(id uint32, r natCallbackRecent) {
 		n.keepalives = map[uint32]natCallbackRecent{}
 	}
 	n.keepalives[id] = r
+	if st, ok := n.sessions[r.owner]; ok {
+		st.keepalive = true
+		if st.announced == 0 {
+			st.announced = r.port
+		}
+		n.sessions[r.owner] = st
+	}
 }
 
 func (n *natCallbackState) keepaliveFor(id uint32, now time.Time) (natCallbackRecent, bool) {
@@ -929,6 +954,33 @@ func (n *natCallbackState) dropSession(c *tcpClient) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	delete(n.sessions, c)
+	delete(n.udp6, c)
+}
+
+// exportSession and importSession carry a session's 0x9F state to a successor process:
+// a client told of the proof form sends nothing else until its next login.
+func (n *natCallbackState) exportSession(c *tcpClient) *NatSessionState {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	st, ok := n.sessions[c]
+	if !ok || !st.hasToken {
+		return nil
+	}
+	return &NatSessionState{Token: st.token, Counter: st.counter, HasCounter: st.hasCounter,
+		Obfuscated: st.obfuscated, Keepalive: st.keepalive, Announced: st.announced}
+}
+
+func (n *natCallbackState) importSession(c *tcpClient, st *NatSessionState) {
+	if st == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.sessions == nil {
+		n.sessions = map[*tcpClient]natSessionState{}
+	}
+	n.sessions[c] = natSessionState{token: st.Token, hasToken: true, counter: st.Counter, hasCounter: st.HasCounter,
+		obfuscated: st.Obfuscated, keepalive: st.Keepalive, announced: st.Announced}
 }
 
 // checkKeepalive decides whether a 0x9F of session c is believed, as ed2k-server

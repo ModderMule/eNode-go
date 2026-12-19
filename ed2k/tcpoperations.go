@@ -44,6 +44,9 @@ type ServerConfig struct {
 	// NatToken is this session's token (NAT-T proof and takeover), sent as TagNatToken
 	// with TagNatProof. Empty omits both.
 	NatToken []byte
+	// NattIPv6 is the NattIPv6* feature byte, sent as TagNattIPv6 next to NatToken.
+	// Zero omits it.
+	NattIPv6 uint8
 	// offerV1 is the OFFERFILES v1 advertisement, only for the post-login packet of
 	// a session that asked for it.
 	offerV1 *offerV1Policy
@@ -441,7 +444,10 @@ func BuildServerIdentPacket(conf ServerConfig) (*Buffer, error) {
 	// loop consumes unknown name-IDs and unknown trailing tags without
 	// disconnecting, so this is backward-compatible; a v6-aware client reads it.
 	if len(conf.IPv6) == 16 {
-		tags = append(tags, Tag{Type: TypeHash, Code: TagModSvrIPv6, Data: conf.IPv6})
+		// Twice: ed2k-server sends it as ST_IPV6 0xae, the only one aMule reads.
+		tags = append(tags,
+			Tag{Type: TypeHash, Code: TagModSvrIPv6, Data: conf.IPv6},
+			Tag{Type: TypeHash, Code: TagModIPv6, Data: conf.IPv6})
 	}
 	// Advertise the NAT-rendezvous UDP port so a client can REGISTER/SYNC2 without
 	// assuming the default port. Same
@@ -471,6 +477,9 @@ func BuildServerIdentPacket(conf ServerConfig) (*Buffer, error) {
 		tags = append(tags,
 			Tag{Type: TypeHash, Code: TagNatToken, Data: conf.NatToken},
 			Tag{Type: TypeUint32, Code: TagNatProof, Data: natProofVersion})
+		if conf.NattIPv6 != 0 {
+			tags = append(tags, Tag{Type: TypeUint8, Code: TagNattIPv6, Data: conf.NattIPv6})
+		}
 	}
 	// Per-session reflection tags, appended last so the packet a legacy session
 	// receives stays byte-identical to the pre-reflection server. Both ride the same

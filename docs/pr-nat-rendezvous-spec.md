@@ -229,13 +229,13 @@ other clients do not speak `PR_NAT`.
 | | `PR_NAT` (eNode-go) | Lugdunum NAT callback | ed2k-server hole punch |
 | --- | --- | --- | --- |
 | Announced by | `0x40000`, `ST_NAT_PORT`; wake-up `0x200000` (server flags and login bit) | `0x1000` (server flags and login bit) | `0x20000`; extension `0x100000` |
-| Servers | eNode-go | Lugdunum eserver 17.14/17.15, ed2k-server ≥ 0.9.85, eNode-go (after v0.5.1) | ed2k-server |
+| Servers | eNode-go | Lugdunum eserver 17.14/17.15, ed2k-server ≥ 0.9.85, eNode-go (after v0.5.1) | ed2k-server, eNode-go (after v0.5.40, [`lowid-hole-punch.md`](lowid-hole-punch.md)) |
 | Request | UDP `SYNC2` to the rendezvous port | UDP `0xA6`, server-key obfuscated | TCP `0x60` on the login session |
 | Peer key | user hash | LowID | LowID |
 | Who learns the other's endpoint | both, in one step | the target only; the requester learns it only if the target sends its own `0xA6` | both, with user hash and role |
 | Address- or port-restricted NAT (most home routers) | works | usually fails until the reverse request | works |
 | Symmetric NAT | fails | fails | fails |
-| IPv6 | yes, preferred when both registered one | no | no |
+| IPv6 | yes, preferred when both registered one | no | yes, next to IPv4 when both sent a proof `0x9F` over IPv6 (`ST_NATT_IPV6`) |
 | Cross-server | no (retired) | foreign callback, UDP `0x100000` (eNode-go, ed2k-server) | no |
 | Freshness of the endpoint | the last keepalive, at most a TTL old | the request itself, always fresh | the last `0x9F`, up to 600 s old; fresh with the extension |
 | Waking the target | TCP `OP_NAT_WAKE`, then its `REGISTER`; else its standing UDP mapping | TCP `0x37`, or UDP `0xA7` within 19 s (eNode-go) of its own request; foreign: `0x37`, then the target's `0x9F` (after 3 s its last known port) | `0x61` over TCP; with the extension `0x37`, then the target's `0x9F` |

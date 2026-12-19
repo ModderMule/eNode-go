@@ -70,3 +70,18 @@ func TestNATForeignLimitDefaults(t *testing.T) {
 		t.Fatal("explicit foreign limits not honoured")
 	}
 }
+
+func TestNATHolePunchDefault(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, "name: t\nnatTraversal:\n  enabled: true\n  port: 2004\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	off, err := Load(writeTempConfig(t, "name: t\nnatTraversal:\n  holePunch: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("input: omitted / false, output: %t / %t", cfg.NAT.HolePunchOrDefault(), off.NAT.HolePunchOrDefault())
+	if !cfg.NAT.HolePunchOrDefault() || off.NAT.HolePunchOrDefault() {
+		t.Fatal("natTraversal.holePunch must default on and honour false")
+	}
+}

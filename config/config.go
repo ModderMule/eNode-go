@@ -443,6 +443,11 @@ type NATConfig struct {
 	// supportCrypt, since the request is only accepted obfuscated. *bool so an absent
 	// key defaults on. See docs/lugdunum-nat-callback.local.md.
 	LugdunumCallback *bool `yaml:"lugdunumCallback"`
+	// HolePunch enables ed2k-server's LowID hole punch: TCP flag 0x20000, and TCP 0x60
+	// answered with 0x61 to both clients or 0x62. With LugdunumCallback effective also
+	// the extension (TCP flag 0x100000), which wakes the target first. Independent of
+	// Enabled. *bool so an absent key defaults on. See docs/lowid-hole-punch.md.
+	HolePunch *bool `yaml:"holePunch"`
 	// ForeignCallback lets a client not logged in here ask for a LowID callback to one
 	// of our LowIDs: obfuscated UDP 0xA6 with requester ID 0, UDP flag 0x100000.
 	// Effective only with the Lugdunum callback. *bool so an absent key defaults on.
@@ -465,6 +470,9 @@ type NATConfig struct {
 // IPv6OrDefault reports whether IPv6 hole-punching is enabled, defaulting to true
 // (subject to the top-level ipv6.enabled and natTraversal.enabled gates).
 func (c NATConfig) IPv6OrDefault() bool { return boolOrDefault(c.IPv6, true) }
+
+// HolePunchOrDefault reports whether the LowID hole punch is enabled, defaulting to true.
+func (c NATConfig) HolePunchOrDefault() bool { return boolOrDefault(c.HolePunch, true) }
 
 // ForeignCallbackOrDefault reports whether the foreign callback is enabled,
 // defaulting to true (effective only with the Lugdunum callback).

@@ -145,8 +145,8 @@ func TestAdminViewsBansAndBlocks(t *testing.T) {
 
 	blocks := v.Blocks()
 	t.Logf("output: %d block rows, first=%+v", len(blocks), blocks[0])
-	if len(blocks) != 17 {
-		t.Fatalf("block rows = %d, want 17", len(blocks))
+	if len(blocks) != 19 {
+		t.Fatalf("block rows = %d, want 19", len(blocks))
 	}
 	for _, b := range blocks {
 		if b.Reason == "" || b.What == "" || b.Count != 0 {

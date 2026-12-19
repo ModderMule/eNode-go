@@ -269,6 +269,8 @@ func serverListenConfigs(cfg config.Config) (ed2k.TCPServerConfig, ed2k.UDPServe
 	natCallback := cfg.NAT.LugdunumCallbackOrDefault() && cfg.SupportCrypt && cfg.TCP.AllowLowIDsOrDefault()
 	// A client not logged in here may ask for a callback to one of our LowIDs.
 	foreignCallback := natCallback && cfg.NAT.ForeignCallbackOrDefault()
+	// ed2k-server's hole punch pairs two LowIDs logged in here.
+	holePunch := cfg.NAT.HolePunchOrDefault() && cfg.TCP.AllowLowIDsOrDefault()
 	// TCP flag 0x40000: PR_NAT rendezvous for clients logged in here. With the wake,
 	// it also drives the OP_SERVERIDENT NAT-port tag.
 	natRendezvous := cfg.NAT.Enabled
@@ -286,6 +288,7 @@ func serverListenConfigs(cfg config.Config) (ed2k.TCPServerConfig, ed2k.UDPServe
 		DualStack:       dualStack,
 		NatRendezvous:   natRendezvous,
 		NatCallback:     natCallback,
+		HolePunch:       holePunch,
 		NatWake:         natWake,
 		RelatedSearch:   cfg.TCP.RelatedSearch.EnabledOrDefault(),
 		FirewallRecheck: cfg.TCP.FirewallRecheckOrDefault(),

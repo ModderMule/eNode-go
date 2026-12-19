@@ -102,8 +102,7 @@ func (c *tcpClient) issuedSessionToken() []byte {
 
 // sessionTokenState maps a logging-in session to the token its login claimed, until
 // handShake issues its own. Dropped with the session. Issued tokens live in
-// natCallbackState, so a process handoff does not carry them: a takeover after one is
-// refused as before.
+// natCallbackState, which a process handoff carries (NatSessionState).
 type sessionTokenState struct {
 	mu sync.Mutex
 	m  map[*tcpClient][16]byte

@@ -174,6 +174,12 @@ func opcodeName(op uint8, dir string) string {
 		return "OP_SERVERDESCREQ(0xa2)"
 	case OpServerDescRes:
 		return "OP_SERVERDESCRES(0xa3)"
+	case OpHolePunchRequest:
+		return "OP_LOWID_HOLEPUNCH_REQUEST(0x60)"
+	case OpHolePunchInfo:
+		return "OP_LOWID_HOLEPUNCH_INFO(0x61)"
+	case OpHolePunchFail:
+		return "OP_LOWID_HOLEPUNCH_FAIL(0x62)"
 	case OpNatSync:
 		return "OP_NATSYNC(0xe1)"
 	case OpNatPing:

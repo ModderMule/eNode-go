@@ -67,8 +67,11 @@ type SessionState struct {
 	// build: such a client keeps its standing PR_NAT registration anyway, because
 	// it only drops it on a server that advertised FlagNatWake at its login.
 	NatWakeCapable bool
-	// HolePunchExt is tcpClient.holePunchExt (SrvCapHolePunchExt 0x2000).
+	// HolePunchExt is tcpClient.holePunchExt (SrvCapHolePunchExt 0x100000).
 	HolePunchExt bool
+	// Nat is the session's token and 0x9F state, nil in a state from an older build:
+	// its proofs are refused until it logs in again.
+	Nat *NatSessionState
 	// Ed3kID is the CT_ED3K node ID of the login, nil when the client sent none.
 	Ed3kID []byte
 	// PendingResults is the rest of the last search, for OP_QUERY_MORE_RESULT.
@@ -90,6 +93,14 @@ type SessionState struct {
 	// for a legacy session and in a state from an older build. Its pacing bucket is
 	// not handed over: the successor starts it full.
 	OfferV1 *OfferV1State
+}
+
+// NatSessionState is natSessionState for a handover.
+type NatSessionState struct {
+	Token                             [16]byte
+	Counter                           uint32
+	HasCounter, Obfuscated, Keepalive bool
+	Announced                         uint16
 }
 
 // OfferV1State is tcpClient.offerV1 for a handover.
@@ -469,6 +480,7 @@ func (c *tcpClient) exportState() SessionState {
 	st.HolePunchExt = c.holePunchExt
 	st.Ed3kID = append([]byte(nil), c.ed3kID...)
 	c.infoMu.Unlock()
+	st.Nat = c.server.natCallback.exportSession(c)
 	st.PendingResults = c.pendingRows()
 	st.SoftLimitWarned = c.softLimitWarned
 	st.HardLimitHit = c.hardLimitHit
@@ -531,6 +543,7 @@ func (c *tcpClient) applyState(st SessionState) {
 	c.natWakeCapable = st.NatWakeCapable
 	c.holePunchExt = st.HolePunchExt
 	c.infoMu.Unlock()
+	c.server.natCallback.importSession(c, st.Nat)
 	// The deadline is not handed over; the new process grants a fresh one.
 	c.keepPendingResults(st.PendingResults, time.Now().Add(c.server.tcp().MoreResultsTTL))
 	c.softLimitWarned = st.SoftLimitWarned

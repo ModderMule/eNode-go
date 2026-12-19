@@ -175,7 +175,9 @@ func DeriveUDPKey(secret []byte, ip net.IP) uint32 {
 // and echoes whatever we send at reply offset +36), so any deterministic per-IP
 // derivation works; being deterministic, the server recomputes the same key on
 // every datagram from that IP with no per-client state. Keyed on IP only, not
-// port, so a NAT port change does not invalidate it. Never returns 0 — a zero
+// port, so a NAT port change does not invalidate it; over IPv6 on the /64 only, as
+// ed2k-server (NattIPv6Obfuscated), since a client's sockets may use different
+// addresses of it. Never returns 0 — a zero
 // key means "no key" to the client (srchybrid/Server.cpp:281) and it would
 // refuse to obfuscate.
 //
@@ -184,7 +186,9 @@ func DeriveUDPKey(secret []byte, ip net.IP) uint32 {
 func deriveUDPKey(secret []byte, ip net.IP) uint32 {
 	norm := ip
 	if v4 := ip.To4(); v4 != nil {
-		norm = v4 // stable 4-byte form; v6 falls through to the 16-byte value
+		norm = v4 // stable 4-byte form
+	} else if prefix := ip.Mask(net.CIDRMask(64, 128)); prefix != nil {
+		norm = prefix
 	}
 	seed := make([]byte, 0, len(secret)+len(norm))
 	key := binary.LittleEndian.Uint32(MD5(append(append(seed, secret...), norm...)))

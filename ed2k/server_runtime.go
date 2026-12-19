@@ -252,6 +252,8 @@ type ServerRuntime struct {
 	parking atomic.Pointer[parkRound]
 	// natCallback is the state of Lugdunum's NAT callback (natcallback.go).
 	natCallback natCallbackState
+	// holePunch is the state of ed2k-server's LowID hole punch (holepunch.go).
+	holePunch holePunchState
 	// sessionTokens holds the tokens logins claim (sessiontakeover.go), outside tcpClient
 	// so an idle session stays the same size.
 	sessionTokens sessionTokenState
@@ -885,9 +887,9 @@ type tcpClient struct {
 	// UDP worker through sessionsByHash, so written and read under infoMu. Also in the
 	// padding, so a session stays the same size.
 	natWakeCapable bool
-	// holePunchExt is set at login when the foreign callback is on and the client sent
-	// SrvCapHolePunchExt (0x100000): it bursts UDP OpNatKeepalive after a TCP 0x37, so
-	// a foreign requester of it gets an 0xa7. Under infoMu; in the padding too.
+	// holePunchExt is set at login when the foreign callback or the hole punch extension
+	// is on and the client sent SrvCapHolePunchExt (0x100000): it bursts UDP
+	// OpNatKeepalive after a TCP 0x37, so a foreign requester of it gets an 0xa7. Under infoMu; in the padding too.
 	holePunchExt bool
 	// noZlib is set at login when the client did not send SRVCAP_ZLIB (FlagZlib) in
 	// CT_SERVER_FLAGS: writePacket then sends a PR_ZLIB frame unpacked. Negative, so
@@ -1412,6 +1414,8 @@ func (c *tcpClient) handleED2K(opcode uint8, data *Buffer) {
 		c.handleIPv6CallbackRequest(data)
 	case OpIPv6CallbackOptIn:
 		c.handleIPv6CallbackOptIn(data)
+	case OpHolePunchRequest:
+		c.handleHolePunchRequest(data)
 	case OpDisconnect:
 		// eMule sends this before closing. Acting on it releases the session, its LowID
 		// and its storage row immediately instead of after the read loop notices the FIN —
@@ -1573,7 +1577,7 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 	c.noZlib = loginFlags(req.Tags)&FlagZlib == 0
 	c.nattCapable = c.server.natCallbackEnabled() && loginFlags(req.Tags)&SrvCapNatTraversal != 0
 	c.natWakeCapable = c.server.natWakeEnabled() && loginFlags(req.Tags)&SrvCapNatWake != 0
-	c.holePunchExt = c.server.foreignCallbackEnabled() && loginFlags(req.Tags)&SrvCapHolePunchExt != 0
+	c.holePunchExt = (c.server.foreignCallbackEnabled() || c.server.holePunchExtEnabled()) && loginFlags(req.Tags)&SrvCapHolePunchExt != 0
 	c.nick = loginNick(req.Tags)
 	if sw := loginSoftware(req.Tags); sw != "" {
 		c.software = unique.Make(sw).Value()
@@ -1679,6 +1683,7 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 	logging.Infof("login accepted remote=%s assignedID=%d lowID=%t port=%d ipv6Reachable=%t",
 		c.remoteHost(), info.ID, info.LowID, info.Port, info.IPv6Reachable)
 	c.handShake()
+	c.server.natCallback.announceUDPPort(c, loginUDPPort(req.Tags))
 }
 
 func (c *tcpClient) handShake() {
@@ -2476,6 +2481,7 @@ func (c *tcpClient) buildServerIdent(offerV1 *offerV1Policy) *Buffer {
 		Ed3k:             cfg.Ed3k,
 		UDPFlags:         c.server.udp().UDPFlags,
 		NatToken:         c.server.natCallback.token(c),
+		NattIPv6:         c.server.holePunchIPv6Features(),
 		offerV1:          offerV1,
 	})
 	if err != nil {

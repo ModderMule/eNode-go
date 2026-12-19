@@ -85,6 +85,10 @@ type BlockStats struct {
 	// OfferPaced is OFFERFILES v1 packets that arrived before they were due and
 	// were held until they were (never dropped).
 	OfferPaced uint64
+	// HolePunchSent counts hole punches coordinated (OP_LOWID_HOLEPUNCH_INFO to both
+	// sides, resends included), HolePunchRefused the OP_LOWID_HOLEPUNCH_FAIL sent.
+	HolePunchSent    uint64
+	HolePunchRefused uint64
 	// IPv6CallbackForwarded is OP_IPV6_CALLBACKREQUESTED sent to a target.
 	IPv6CallbackForwarded uint64
 	// IPv6CallbackRefused is refused OP_IPV6_CALLBACK_REQUEST, indexed by reason byte
@@ -105,6 +109,9 @@ type blockCounters struct {
 	// advertised batch size, and packets that arrived early and were held.
 	offerOverBatch atomic.Uint64
 	offerPaced     atomic.Uint64
+	// holePunchSent and holePunchRefused back the BlockStats fields of the same name.
+	holePunchSent    atomic.Uint64
+	holePunchRefused atomic.Uint64
 	// ipv6CallbackForwarded counts OpCallbackReqdIPv6 sent to a target, and
 	// ipv6CallbackRefused the refused OpIPv6CallbackRequest, by reason byte.
 	ipv6CallbackForwarded atomic.Uint64
@@ -201,6 +208,8 @@ func (s *ServerRuntime) BlockStats() BlockStats {
 		OfferPaced:     s.blocks.offerPaced.Load(),
 		Bots:           s.blocks.bots.Load(),
 	}
+	st.HolePunchSent = s.blocks.holePunchSent.Load()
+	st.HolePunchRefused = s.blocks.holePunchRefused.Load()
 	st.IPv6CallbackForwarded = s.blocks.ipv6CallbackForwarded.Load()
 	for i := range st.IPv6CallbackRefused {
 		st.IPv6CallbackRefused[i] = s.blocks.ipv6CallbackRefused[i].Load()

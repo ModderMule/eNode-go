@@ -381,6 +381,8 @@ func (v *adminViews) Blocks() []admin.BlockRow {
 		{Reason: "Withheld when serving", Count: uint64(content.WithheldServed), What: "result rows and source requests for a filtered file"},
 		{Reason: "Blocked search", Count: uint64(content.BlockedQueries), What: "searches whose own terms match filter.keywords"},
 		{Reason: "Bot detected", Count: rt.Bots, What: "times an address was listed as an automated querier (observed, not blocked)"},
+		{Reason: "Hole punch coordinated", Count: rt.HolePunchSent, What: "OP_LOWID_HOLEPUNCH_INFO sent to two LowID clients, resends included (observed, not blocked)"},
+		{Reason: "Hole punch refused", Count: rt.HolePunchRefused, What: "OP_LOWID_HOLEPUNCH_FAIL sent: target gone, HighID, or without a usable UDP endpoint"},
 		{Reason: "IPv6 callback forwarded", Count: rt.IPv6CallbackForwarded, What: "OP_IPV6_CALLBACKREQUESTED sent to an opted-in LowID target (observed, not blocked)"},
 		{Reason: "IPv6 callback refused", Count: ipv6CallbackRefusedTotal(rt), What: ipv6CallbackRefusedWhat(rt)},
 	}

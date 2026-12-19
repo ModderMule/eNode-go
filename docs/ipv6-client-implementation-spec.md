@@ -726,6 +726,8 @@ IPv6 pairings, before family selection.
 - `natTraversal.tcpWake` — TCP wake-up of a logged-in target (default **true**, flag
   `0x200000`); see [`pr-nat-rendezvous-spec.md`](pr-nat-rendezvous-spec.md).
 - `natTraversal.lugdunumCallback` — Lugdunum's LowID↔LowID callback (default **true**).
+- `natTraversal.holePunch` — ed2k-server's LowID↔LowID hole punch (default **true**, TCP
+  flag `0x20000`), over IPv4 and IPv6; see [`lowid-hole-punch.md`](lowid-hole-punch.md).
 
 ## 10. Dual-stack server links (`v6=`)
 
