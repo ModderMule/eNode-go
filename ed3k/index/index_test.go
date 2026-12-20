@@ -139,7 +139,7 @@ func TestKeywordStoreAndSearch(t *testing.T) {
 	b := newPub(t, "81.2.4.5:4662")
 	wrongWord, _ := keywordRecord(t, b, "Another Film.mkv", root, "sleep", now.Add(time.Hour))
 	expired, _ := keywordRecord(t, b, "Sleep.mkv", root, "sleep", now.Add(-time.Minute))
-	tooFar, _ := keywordRecord(t, b, "Sleep.mkv", root, "sleep", now.Add(26*time.Hour))
+	tooFar, _ := keywordRecord(t, b, "Sleep.mkv", root, "sleep", now.Add(SignedLifetime+2*time.Hour))
 	forged, _ := keywordRecord(t, b, "Sleep.mkv", root, "sleep", now.Add(time.Hour))
 	forged.Store.Files[0].Sigs[0].Sig[0] ^= 1
 	extOnly, _ := keywordRecord(t, b, "film.sleep", root, "sleep", now.Add(time.Hour))
@@ -149,6 +149,36 @@ func TestKeywordStoreAndSearch(t *testing.T) {
 		t.Logf("%s -> %v", name, ans.Results)
 		if len(ans.Results) != 1 || ans.Results[0] != ed3kpb.StoreResult_REJECTED {
 			t.Errorf("%s: %v", name, ans.Results)
+		}
+	}
+}
+
+// TestRecordLifetime: 7 days are accepted by default, and RecordLifetime lowers it.
+func TestRecordLifetime(t *testing.T) {
+	root := make([]byte, 32)
+	rand.Read(root)
+	for _, c := range []struct {
+		name          string
+		limit, expiry time.Duration
+		ok            bool
+	}{
+		{"default, 7 days", 0, 7 * 24 * time.Hour, true},
+		{"default, 7 days + 2 h", 0, 7*24*time.Hour + 2*time.Hour, false},
+		{"limit 24 h, 24 h", 24 * time.Hour, 24 * time.Hour, true},
+		{"limit 24 h, 7 days", 24 * time.Hour, 7 * 24 * time.Hour, false},
+	} {
+		x := New(Config{Store: storage.NewMemoryEngine(), Now: func() time.Time { return now }, RecordLifetime: c.limit})
+		a := newPub(t, "81.2.3.4:4662")
+		kw, target := keywordRecord(t, a, "Sleep.mkv", root, "sleep", now.Add(c.expiry))
+		body, _ := proto.Marshal(&ed3kpb.Record{Expires: uint64(now.Add(c.expiry).Unix()), Note: &ed3kpb.Note{Rating: 4, Text: "good"}})
+		note := &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_NOTE,
+			Store: &ed3kpb.Store{Note: sig.Sign(a.priv, ed3kpb.Kind_NOTE, target[:], body)}}
+		for _, req := range []*ed3kpb.KadRequest{kw, note} {
+			ans, e := handle(t, x, req, a.peer)
+			t.Logf("input: %s, %v output: results=%v err=%v", c.name, req.Kind, ans.GetResults(), e)
+			if e != nil || (len(ans.Results) == 0) != c.ok {
+				t.Errorf("%s, %v: results=%v err=%v", c.name, req.Kind, ans.GetResults(), e)
+			}
 		}
 	}
 }

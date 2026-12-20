@@ -97,8 +97,10 @@ type memoryHandoffHeader struct {
 // memoryHandoffBatch is a run of hashes: every file of each, then each one's
 // sources in offer order. A hash never straddles two batches.
 type memoryHandoffBatch struct {
-	Files   []File
-	Sources []memoryHandoffSource
+	Files []File
+	// IdleSince is SnapshotBatch.IdleSince.
+	IdleSince []int64
+	Sources   []memoryHandoffSource
 }
 
 // memoryHandoffSource is one memSource. Own is set when it carries an identity of
@@ -151,6 +153,7 @@ func (m *MemoryEngine) ExportHandoff(w io.Writer) error {
 	for key, head := range m.files {
 		for id, more := head, true; more; {
 			batch.Files = append(batch.Files, m.fileLocked(id, true))
+			batch.IdleSince = append(batch.IdleSince, m.idleSinceLocked(head))
 			rec := m.recs.at(id)
 			id, more = rec.next-1, rec.next != 0
 		}
@@ -346,8 +349,11 @@ func (m *MemoryEngine) importHandoff(r io.Reader, follow bool) error {
 			}
 			return fmt.Errorf("read handoff batch: %w", err)
 		}
-		for _, f := range batch.Files {
-			tmp.storeFileLocked(f)
+		for i, f := range batch.Files {
+			head := tmp.storeFileLocked(f)
+			if i < len(batch.IdleSince) {
+				tmp.setIdleSinceLocked(head, batch.IdleSince[i])
+			}
 		}
 		for _, hs := range batch.Sources {
 			head, ok := tmp.files[hs.Hash]

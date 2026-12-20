@@ -105,9 +105,13 @@ type SnapshotSources struct {
 // SnapshotBatch is one chunk of the stream. Any of the three slices may be empty;
 // the decoder reads batches until io.EOF.
 type SnapshotBatch struct {
-	Files   []File
-	Sources []SnapshotSources
-	Clients []ClientInfo
+	Files []File
+	// IdleSince is, per entry of Files, when the file was first found without a
+	// source (Unix time, zero for not yet), so its lifetime survives a restart.
+	// Absent from files older builds wrote.
+	IdleSince []int64
+	Sources   []SnapshotSources
+	Clients   []ClientInfo
 }
 
 // SnapshotStats reports what a write produced or a load consumed. For a load,
@@ -362,12 +366,15 @@ func (m *MemoryEngine) LoadSnapshot(path string) (SnapshotStats, error) {
 			}
 			return SnapshotStats{}, fmt.Errorf("%s: %w", path, err)
 		}
-		for _, file := range batch.Files {
+		for i, file := range batch.Files {
 			if len(file.Hash) != snapshotHashLen {
 				continue
 			}
 			file.Sources, file.Completed, file.SourceID, file.SourcePort = 0, 0, 0, 0
-			tmp.storeFileLocked(file)
+			head := tmp.storeFileLocked(file)
+			if i < len(batch.IdleSince) {
+				tmp.setIdleSinceLocked(head, batch.IdleSince[i])
+			}
 		}
 		// Counted for the log line, then dropped: restoring them would advertise
 		// peers that are not connected. See the parity note above.
@@ -442,13 +449,15 @@ func (m *MemoryEngine) batchAt(keys []byte, from, to int) SnapshotBatch {
 		hk := key[:snapshotHashLen]
 		// fileByKey copies the record out with the counts as they stand — what a DB
 		// engine's files.sources / files.completed hold at shutdown.
+		head := m.files[hashArray([]byte(hk))]
 		batch.Files = append(batch.Files, file)
+		batch.IdleSince = append(batch.IdleSince, m.idleSinceLocked(head))
 		if _, dup := seen[hk]; dup {
 			continue
 		}
 		seen[hk] = struct{}{}
 		var cloned []Source
-		m.eachSourceLocked(m.files[hashArray([]byte(hk))], func(s *memSource) {
+		m.eachSourceLocked(head, func(s *memSource) {
 			cloned = append(cloned, cloneSource(s.source()))
 		})
 		if len(cloned) > 0 {

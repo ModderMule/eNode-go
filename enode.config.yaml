@@ -687,6 +687,9 @@ ed3k:
   # extension (on_air, joint, part, gates, alias). false allows them like
   # fields the node does not know.
   strictRecordFields: false
+  # Longest lifetime of a KEYWORD or NOTE record the node accepts, in hours, 24 to
+  # 168. Clients sign 7 days: below 168 the node refuses most of their records.
+  recordLifetimeHours: 168
   limits:
     # Open connections in all, per address (IPv4 /32, IPv6 /64) and per site
     # (/24, /48), and new connections per address and minute.
@@ -816,12 +819,16 @@ storage:
     # the lifetime of the deployment and the online-count index only defers the
     # cost of scanning them.
     enabled: true
-    staleAfterHours: 24
+    staleAfterHours: 48
     intervalMinutes: 60
     # Kad and source exchange can still find sources for a file the server has
     # no online source for, so the search result stays useful — it is how a user
     # discovers the hash in the first place. Defaults to true when omitted.
     keepZeroSourceFiles: true
+    # How long such a file is kept, in hours from when its last source left; 0 is
+    # forever. On mysql and mongodb offline sources keep their file for
+    # staleAfterHours, so a lower value has no effect there.
+    zeroSourceFileHours: 48
     batchSize: 1000
   # Persist the in-RAM index to disk so a restart does not have to re-learn it from
   # client re-offers. Memory engine only: mysql and mongodb already persist, and

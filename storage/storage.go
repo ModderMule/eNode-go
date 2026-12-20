@@ -223,7 +223,8 @@ type memRec struct {
 	// media holds what few files carry; nil for a file with none of it.
 	media *memMedia
 	// first is the oldest source of the hash, on the hash's first record only.
-	// first.peer is nil when the hash has no source.
+	// first.peer is nil when the hash has no source; first.size is then the Unix
+	// time a cleanup sweep first found it so, or zero before one has.
 	first memSource
 	size  uint64
 	hash  [hashLen]byte
@@ -527,7 +528,10 @@ func (m *MemoryEngine) FilesCountEstimateChecked() (int, error) {
 // consulted for clients or sources. What does accumulate is the records: one stays
 // after its last source has gone.
 //
-// So this drops the files nobody serves, when configured to. A record stores no
+// So this drops the files nobody serves: at once without KeepZeroSourceFiles, else
+// once they have been so for ZeroSourceFileAge. That age counts from the first sweep
+// that finds the file without a source, up to one interval after the source left,
+// which spares the disconnect path a clock and the record a field. A record stores no
 // source counts to bring up to date: every read derives them from the live sources.
 func (m *MemoryEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (CleanupResult, error) {
 	var result CleanupResult
@@ -535,10 +539,13 @@ func (m *MemoryEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (
 		return result, fmt.Errorf("cleanup: maxAge must be positive, got %s", maxAge)
 	}
 
+	now := time.Now()
+	cutoff, expires := opts.keptCutoff(now)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !opts.KeepZeroSourceFiles {
+	if expires {
 		for i := range m.recs.len() {
 			id := uint32(i)
 			rec := m.recs.at(id)
@@ -547,7 +554,14 @@ func (m *MemoryEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (
 			}
 			// The sources belong to the hash, so every size of it is empty together
 			// and each record is reaped on its own turn.
-			if head := m.recs.at(m.headLocked(id)); head.first.peer == nil {
+			head := m.recs.at(m.headLocked(id))
+			if head.first.peer != nil {
+				continue
+			}
+			if head.first.size == 0 {
+				head.first.size = uint64(now.Unix())
+			}
+			if int64(head.first.size) < cutoff.Unix() {
 				m.removeRecLocked(id)
 				result.Files++
 			}
@@ -1302,7 +1316,11 @@ func (m *MemoryEngine) removeRecLocked(id uint32) {
 	if head := m.files[rec.hash]; head == id {
 		if rec.next != 0 {
 			m.files[rec.hash] = rec.next - 1
-			m.recs.at(rec.next - 1).flags &^= recSibling
+			next := m.recs.at(rec.next - 1)
+			next.flags &^= recSibling
+			// Only a hash without sources loses a record, so this is the time it
+			// lost them, which the record that now heads the hash carries on.
+			next.first = rec.first
 		} else {
 			delete(m.files, rec.hash)
 		}
@@ -1402,6 +1420,21 @@ func (m *MemoryEngine) installFilesLocked(files map[string]File) {
 	}
 	for _, file := range files {
 		m.storeFileLocked(file)
+	}
+}
+
+// idleSinceLocked is when the file's hash was first found without a source, as Unix
+// time, or zero. setIdleSinceLocked restores it on a hash that has no source.
+func (m *MemoryEngine) idleSinceLocked(head uint32) int64 {
+	if rec := m.recs.at(head); rec.first.peer == nil {
+		return int64(rec.first.size)
+	}
+	return 0
+}
+
+func (m *MemoryEngine) setIdleSinceLocked(head uint32, since int64) {
+	if rec := m.recs.at(head); rec.first.peer == nil && since > 0 {
+		rec.first.size = uint64(since)
 	}
 }
 

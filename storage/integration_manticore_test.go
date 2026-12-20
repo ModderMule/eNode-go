@@ -466,6 +466,38 @@ func testManticoreLifecycle(t *testing.T, db Engine, fresh func() Engine, dsn st
 		t.Fatal(err)
 	}
 	if got := m.FindBySearch(search); len(got) != 0 {
+		t.Fatalf("a file without sources matched sources >= 2: %+v", got)
+	}
+	byName := textLeaf("spider-man")
+	got = m.FindBySearch(byName)
+	t.Logf("output: kept file after its sources expired: %+v", got)
+	if len(got) != 1 || got[0].Sources != 0 || got[0].Completed != 0 {
+		t.Fatalf("got %+v, want the file kept with no source", got)
+	}
+	m.reconcile()
+	if got = m.FindBySearch(byName); len(got) != 1 || got[0].Sources != 0 {
+		t.Fatalf("after a reconcile pass got %+v, want the file kept with no source", got)
+	}
+	// Offered again, only the real source counts.
+	var err error
+	if alice.StoreID, err = m.Connect(alice); err != nil {
+		t.Fatal(err)
+	}
+	m.AddFiles([]File{{Hash: got[0].Hash, Size: got[0].Size, Name: got[0].Name}}, alice)
+	waitFor(t, "the file offered again", func() bool {
+		r := m.FindBySearch(byName)
+		return len(r) == 1 && r[0].Sources == 1 && r[0].SourceID == alice.ID
+	})
+	m.Disconnect(alice)
+	waitFor(t, "alice offline again", func() bool {
+		r := m.FindBySearch(byName)
+		return len(r) == 1 && r[0].SourceID == 0
+	})
+	time.Sleep(2100 * time.Millisecond)
+	if _, err := m.CleanupStale(time.Second, CleanupOptions{KeepZeroSourceFiles: false}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.FindBySearch(byName); len(got) != 0 {
 		t.Fatalf("cleanup left %+v", got)
 	}
 	t.Logf("output: docs left after cleanup: %d", countDocs(t, m))

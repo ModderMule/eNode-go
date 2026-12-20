@@ -206,7 +206,7 @@ type Ed3kKeywordPage struct {
 	More    bool
 	// Files is how many files the target holds, for KadAnswer.load.
 	Files int
-	// Spill is set when the target answered FULL within the last 24 h.
+	// Spill is set when the target answered FULL within the last 7 days.
 	Spill bool
 }
 
@@ -606,13 +606,16 @@ func ed3kNewSecret() []byte {
 	return b
 }
 
+// Ed3kSignedLifetime is the lifetime of KEYWORD and NOTE records (§10.3).
+const Ed3kSignedLifetime = 7 * 24 * time.Hour
+
 // ed3kFullMemory is how long a target that answered FULL sets spill: the
-// lifetime of the kind (24 h for KEYWORD and NOTE, 5 h for SOURCE).
+// lifetime of the kind (7 days for KEYWORD and NOTE, 5 h for SOURCE).
 func ed3kFullMemory(kind uint8) time.Duration {
 	if kind == Ed3kKindSource {
 		return 5 * time.Hour
 	}
-	return 24 * time.Hour
+	return Ed3kSignedLifetime
 }
 
 // ed3kMirrorSource is what the Manticore mirror reads from the database engine it

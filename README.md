@@ -215,6 +215,7 @@ ed3k:                        # ed3k index node (see docs/ed3k-index-node.md); of
   network: ""                # Name of a test or closed network; "" = the public ed3k network
   nick: ""                   # Sent in the node's Hello
   requestsPerMinute: 120     # KadRequests per address, kind and search/store; beyond: BUSY
+  recordLifetimeHours: 168   # Longest KEYWORD/NOTE lifetime accepted, 24 to 168; clients sign 7 days
   limits:
     maxConnections: 50000    # Open connections in all
     connectionsPerHost: 256  # Per IPv4 /32 or IPv6 /64
@@ -265,9 +266,10 @@ storage:
   engine: memory             # Storage engine: memory | mysql | mongodb
   cleanup:                   # Expire offline clients and their sources
     enabled: true            # Turn the periodic cleanup on
-    staleAfterHours: 24      # Age after which an offline client is removed
+    staleAfterHours: 48      # Age after which an offline client is removed
     intervalMinutes: 60      # How often the cleanup sweep runs
     keepZeroSourceFiles: true # Keep files whose last source went offline (default true)
+    zeroSourceFileHours: 48  # ...for this long; 0 = forever
     batchSize: 1000          # Rows deleted per sweep batch
   snapshot:                  # Persist the memory-engine index across restarts
     enabled: false           # Off by default; memory engine only

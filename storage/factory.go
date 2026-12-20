@@ -141,10 +141,43 @@ type CleanupOptions struct {
 	// about but currently has none online for — so the entry is still what lets
 	// a user discover the hash in the first place.
 	KeepZeroSourceFiles bool
+	// ZeroSourceFileAge limits KeepZeroSourceFiles: a file leaves once its last
+	// source has been gone this long. Zero keeps it forever. The database engines
+	// hold a departed source for maxAge, and its file with it, so a shorter age
+	// has no effect there.
+	ZeroSourceFileAge time.Duration
+	// retained, when set, receives the source rows a database engine kept for
+	// files without sources, as they are stored now. The Manticore mirror uses it.
+	retained func([]IndexedSource)
 	// BatchSize bounds how many rows one DELETE removes, so a sweep cannot hold
 	// locks across the whole table while AddFile is aggregating it. Zero uses
 	// DefaultCleanupBatchSize.
 	BatchSize int
+}
+
+// keptClientHash owns the source rows the database engines keep for files without
+// sources. A file's name and media tags live only in its source rows, and searches
+// run over those, so deleting a file's last one hides the file from every search.
+// The sweep hands that row to this client instead: never online, so never served as
+// a source, and left out of the source counts.
+var keptClientHash = []byte("eNode:kept-files")
+
+// retains reports whether the sweep has to keep the last source row of a file: only
+// when the file is to outlive its sources, which themselves stay for maxAge.
+func (o CleanupOptions) retains(maxAge time.Duration) bool {
+	return o.KeepZeroSourceFiles && (o.ZeroSourceFileAge <= 0 || o.ZeroSourceFileAge > maxAge)
+}
+
+// keptCutoff is the time before which a kept source row expires; ok is false when
+// none does. With KeepZeroSourceFiles off all of them go, whatever their age.
+func (o CleanupOptions) keptCutoff(now time.Time) (cutoff time.Time, ok bool) {
+	if !o.KeepZeroSourceFiles {
+		return now.Add(24 * time.Hour), true
+	}
+	if o.ZeroSourceFileAge <= 0 {
+		return time.Time{}, false
+	}
+	return now.Add(-o.ZeroSourceFileAge), true
 }
 
 type CleanupResult struct {

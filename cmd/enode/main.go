@@ -247,12 +247,14 @@ func run(ctx context.Context, configPath string) error {
 			time.Duration(cfg.Storage.Cleanup.StaleAfterHours)*time.Hour,
 			storage.CleanupOptions{
 				KeepZeroSourceFiles: keepZeroSourceFiles,
+				ZeroSourceFileAge:   time.Duration(cfg.Storage.Cleanup.ZeroSourceFileHoursOrDefault()) * time.Hour,
 				BatchSize:           cfg.Storage.Cleanup.BatchSize,
 			},
 		)
 		defer stopStorageCleanup()
-		logging.Infof("storage cleanup enabled: every %dm, stale after %dh, keepZeroSourceFiles=%t",
-			cfg.Storage.Cleanup.IntervalMinutes, cfg.Storage.Cleanup.StaleAfterHours, keepZeroSourceFiles)
+		logging.Infof("storage cleanup enabled: every %dm, stale after %dh, keepZeroSourceFiles=%t for %dh (0 = forever)",
+			cfg.Storage.Cleanup.IntervalMinutes, cfg.Storage.Cleanup.StaleAfterHours, keepZeroSourceFiles,
+			cfg.Storage.Cleanup.ZeroSourceFileHoursOrDefault())
 	}
 
 	dualStack := cfg.IPv6.EnabledOrDefault()

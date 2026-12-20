@@ -66,12 +66,21 @@ Restoring them instead would be actively wrong: the server would hand out source
 for peers that are not connected to it, and LowID ids that the pool has since
 reassigned to somebody else.
 
-**The source counts differ by engine.** In SQL, `files.sources` is a `COUNT(*)` over
-every source row, online or not, and nothing recomputes it at startup, so a search
+**The source counts differ by engine.** In SQL, `files.sources` counts
+every source row, online or not (except rows kept for files without sources, see below), and nothing recomputes it at startup, so a search
 result shows the stale count until `CleanupStale` runs. The memory engine stores no
 counts: it derives them from the live sources on every read, and after a restart there
 are none. The snapshot file still carries the counts as they stood when it was written;
 the loader does not use them.
+
+**How long a file without sources stays.** `storage.cleanup.zeroSourceFileHours` (default
+48, 0 = forever) removes a file that long after its last source left. The memory engine
+counts from the first cleanup sweep that finds the file without a source, and the
+snapshot and the handover carry that time, so a restart does not start it over. The
+database engines store a file's name only in its source rows, so when the file is to
+outlive them (`zeroSourceFileHours` above `staleAfterHours`, or 0) the sweep hands its
+last row to an internal `clients` entry with the hash `eNode:kept-files`. That entry is
+never online, never served as a source and never counted as one.
 
 `servers` is not persisted, because no engine persists it — it is a plain in-RAM
 slice on all three, rebuilt from `servers:` on every boot by `seedServers`.

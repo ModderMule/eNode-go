@@ -48,7 +48,7 @@ func StartCleanup(engine Engine, interval, maxAge time.Duration, opts CleanupOpt
 
 const (
 	defaultCleanupInterval = time.Hour
-	defaultCleanupMaxAge   = 24 * time.Hour
+	defaultCleanupMaxAge   = 48 * time.Hour
 )
 
 // runCleanup performs one sweep and reports what it removed. The counts are

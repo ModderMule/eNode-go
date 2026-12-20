@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -254,7 +255,8 @@ func (m *MySQLEngine) Init() error {
 	}
 	// Only the rows a previous run left online, found through the online indexes.
 	// Without the WHERE this reads every client and source ever stored, and after
-	// an unclean stop the rows to rewrite are every session that was open.
+	// an unclean stop the rows to rewrite are every session that was open. The time
+	// is set as Disconnect sets it: those sources were online until now.
 	if m.cfg.KeepOnline {
 		m.db = db
 		return nil
@@ -264,7 +266,7 @@ func (m *MySQLEngine) Init() error {
 		_ = db.Close()
 		return fmt.Errorf("mysql reset clients online flag failed: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE sources SET online = 0 WHERE online = 1`); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE sources SET online = 0, time_offer = NOW() WHERE online = 1`); err != nil {
 		_ = db.Close()
 		return fmt.Errorf("mysql reset sources online flag failed: %w", err)
 	}
@@ -410,7 +412,10 @@ func (m *MySQLEngine) Disconnect(info ClientInfo) {
 	for {
 		var affected int64
 		err := m.execRetry("disconnect sources", func() error {
-			res, err := m.exec(`UPDATE sources SET online = 0 WHERE id_client = ? AND online = 1 LIMIT ?`,
+			// time_offer too, so the sweep counts a source's age from when it left.
+			// Left at the last offer, every source of a session that had been open
+			// longer than staleAfterHours went with the next sweep.
+			res, err := m.exec(`UPDATE sources SET online = 0, time_offer = NOW() WHERE id_client = ? AND online = 1 LIMIT ?`,
 				info.StoreID, disconnectChunk)
 			if err != nil {
 				return err
@@ -1134,53 +1139,12 @@ func (m *MySQLEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource, 
 		return nil, nil, err
 	}
 	limit = browseLimit(limit)
-	// STRAIGHT_JOIN pins sources as the driving table, so a page is a range scan
-	// of its primary key that stops after limit rows. Left to itself the optimizer
-	// may start from the smaller clients table and then sort every source of every
-	// client to find the first page: on a production database that took longer
-	// than the statement deadline and kept the Manticore pass from ever finishing.
-	rows, err := m.query(
-		`SELECT s.id, f.hash, f.size, s.name, s.type, s.title, s.artist, s.album, s.length, s.bitrate,
-		        s.codec, s.complete, s.online, s.time_offer, c.hash, c.id_ed2k, c.port
-		 FROM sources s
-		 STRAIGHT_JOIN files f ON f.id = s.id_file
-		 STRAIGHT_JOIN clients c ON c.id = s.id_client
-		 WHERE s.id > ?
-		 ORDER BY s.id
-		 LIMIT `+strconv.Itoa(limit),
-		after,
-	)
+	out, last, err := m.indexedSources(`s.id > ? ORDER BY s.id LIMIT `+strconv.Itoa(limit), after)
 	if err != nil {
 		logging.Errorf("mysql browse sources after id %d failed: %v", after, err)
 		return nil, nil, err
 	}
-	defer rows.Close()
-	out := make([]IndexedSource, 0, min(limit, 256))
-	last, read := after, 0
-	for rows.Next() {
-		var (
-			s        IndexedSource
-			id       uint64
-			complete int
-			online   int
-		)
-		if err := rows.Scan(&id, &s.File.Hash, &s.File.Size, &s.File.Name, &s.File.Type, &s.File.Title,
-			&s.File.Artist, &s.File.Album, &s.File.Runtime, &s.File.Bitrate, &s.File.Codec,
-			&complete, &online, &s.TimeOffer, &s.ClientHash, &s.ClientID, &s.ClientPort); err != nil {
-			logging.Errorf("mysql browse sources scan failed: %v", err)
-			return nil, nil, err
-		}
-		last, read = id, read+1
-		if complete != 0 {
-			s.File.Completed = 1
-		}
-		s.Online = online != 0
-		out = append(out, s)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	if read < limit {
+	if len(out) < limit {
 		return out, nil, nil
 	}
 	return out, binary.BigEndian.AppendUint64(nil, last), nil
@@ -1337,15 +1301,32 @@ func (m *MySQLEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (C
 	if batch <= 0 {
 		batch = DefaultCleanupBatchSize
 	}
-	cutoff := time.Now().Add(-maxAge)
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
+	retain := opts.retains(maxAge)
+	// 0, the id of no client, until a row has to be kept.
+	keeper, err := m.keptClientID(false)
+	if err != nil {
+		return result, err
+	}
 
 	// Collect the affected files before deleting, so the counters can be
 	// recomputed afterwards. Skipping this leaves files.sources permanently
 	// overstating reality, and that column feeds both the search filters and the
 	// source count advertised in OP_SEARCHRESULT.
-	affected, err := m.staleAffectedFileIDs(cutoff)
+	affected, err := m.staleAffectedFileIDs(cutoff, keeper)
 	if err != nil {
 		return result, err
+	}
+
+	// Before the deletes: afterwards the last name of a file is gone.
+	if retain {
+		for start := 0; start < len(affected); start += batch {
+			chunk := affected[start:min(start+batch, len(affected))]
+			if keeper, err = m.retainLastSources(chunk, cutoff, keeper, opts.retained); err != nil {
+				return result, err
+			}
+		}
 	}
 
 	// Clients first, deleting each stale batch's sources in bounded chunks before
@@ -1355,7 +1336,7 @@ func (m *MySQLEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (C
 	// online = 1 rows are never touched regardless of age. A long-lived session
 	// is not stale, and on MySQL time_login is ON UPDATE CURRENT_TIMESTAMP rather
 	// than a liveness signal.
-	deletedClients, deletedClientSources, err := m.deleteStaleClientsInChunks(cutoff, batch)
+	deletedClients, deletedClientSources, err := m.deleteStaleClientsInChunks(cutoff, batch, keeper)
 	if err != nil {
 		return result, err
 	}
@@ -1363,12 +1344,19 @@ func (m *MySQLEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (C
 	result.Sources = deletedClientSources
 
 	// A second pass for sources whose client is still connected.
+	kept := strconv.FormatUint(keeper, 10)
 	deleted, err := m.deleteInBatches(
-		`DELETE FROM sources WHERE online = 0 AND time_offer < ? LIMIT ?`, cutoff, batch)
+		`DELETE FROM sources WHERE online = 0 AND time_offer < ? AND id_client <> `+kept+` LIMIT ?`, cutoff, batch)
 	if err != nil {
 		return result, err
 	}
 	result.Sources += deleted
+	if expired, ok := opts.keptCutoff(now); ok && keeper != 0 {
+		if _, err := m.deleteInBatches(
+			`DELETE FROM sources WHERE online = 0 AND time_offer < ? AND id_client = `+kept+` LIMIT ?`, expired, batch); err != nil {
+			return result, err
+		}
+	}
 
 	// One statement per batch rather than per file: a day's sweep on a busy server
 	// touches six figures of files, which was that many UPDATEs, each a round-trip
@@ -1381,35 +1369,170 @@ func (m *MySQLEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (C
 		}
 	}
 
-	if !opts.KeepZeroSourceFiles {
-		// time_offer < cutoff, not just sources = 0: a file an offer is writing right
-		// now also has sources = 0, between the offer's files upsert and its counter
-		// refresh. Deleting it then either failed the offer's sources INSERT on the
-		// foreign key or, a moment later, cascaded away the source it had just
-		// stored. The offer stamps time_offer before it inserts any source, so a
-		// file past the cutoff has no offer in flight.
-		deleted, err = m.deleteZeroSourceFiles(cutoff, batch)
+	// The files without any source row left, kept or not: no search can find one of
+	// those. time_offer < cutoff, not just sources = 0: a file an offer is writing right
+	// now also has sources = 0, between the offer's files upsert and its counter
+	// refresh. Deleting it then either failed the offer's sources INSERT on the
+	// foreign key or, a moment later, cascaded away the source it had just
+	// stored. The offer stamps time_offer before it inserts any source, so a
+	// file past the cutoff has no offer in flight.
+	result.Files, err = m.deleteSourcelessFiles(cutoff, batch)
+	return result, err
+}
+
+// keptClientID returns the id of the clients row that owns the kept source rows
+// (keptClientHash): with create, making it if it is missing, else 0 when it is.
+func (m *MySQLEngine) keptClientID(create bool) (uint64, error) {
+	if create {
+		res, err := m.exec(`INSERT INTO clients(hash, online) VALUES(?, 0)
+			 ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)`, keptClientHash)
 		if err != nil {
-			return result, err
+			return 0, err
 		}
-		result.Files = deleted
+		id, err := res.LastInsertId()
+		return uint64(id), err
 	}
-	return result, nil
+	var id uint64
+	err := m.queryRow(`SELECT id FROM clients WHERE hash = ?`, keptClientHash).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// retainLastSources finds the files among ids that this sweep would leave without a
+// source row and hands the last one to the client keeper, dated when the file's last
+// source left. A file that has a kept row from an earlier time gets that one re-dated.
+// The name does not change, so the full-text index is not touched.
+//
+// It returns the keeper's id, having created that client if keeper was 0 and a row had
+// to be kept.
+func (m *MySQLEngine) retainLastSources(ids []uint64, cutoff time.Time, keeper uint64, retained func([]IndexedSource)) (uint64, error) {
+	args := []any{keeper, cutoff, cutoff, keeper, keeper, keeper}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	// alive counts the rows neither pass of the sweep will delete.
+	rows, err := m.query(
+		`SELECT SUM(s.id_client <> ? AND (s.online = 1 OR s.time_offer >= ?) AND (c.online = 1 OR c.time_login >= ?)) AS alive,
+		        MAX(IF(s.id_client = ?, s.id, 0)) AS kept,
+		        MAX(IF(s.id_client <> ?, s.id, 0)) AS newest,
+		        MAX(IF(s.id_client <> ?, UNIX_TIMESTAMP(s.time_offer), 0)) AS gone
+		 FROM sources s
+		 INNER JOIN clients c ON c.id = s.id_client
+		 WHERE s.id_file IN (`+sqlPlaceholders(len(ids))+`)
+		 GROUP BY s.id_file
+		 HAVING alive = 0 AND newest > 0`, args...)
+	if err != nil {
+		return keeper, err
+	}
+	defer rows.Close()
+	gone := map[uint64]int64{}
+	for rows.Next() {
+		var alive, at int64
+		var kept, newest uint64
+		if err := rows.Scan(&alive, &kept, &newest, &at); err != nil {
+			return keeper, err
+		}
+		if kept == 0 {
+			kept = newest
+		}
+		gone[kept] = at
+	}
+	if err := rows.Err(); err != nil {
+		return keeper, err
+	}
+	_ = rows.Close()
+	if len(gone) == 0 {
+		return keeper, nil
+	}
+	if keeper == 0 {
+		if keeper, err = m.keptClientID(true); err != nil {
+			return 0, err
+		}
+	}
+	sorted := slices.Sorted(maps.Keys(gone))
+	idArgs := make([]any, len(sorted))
+	args = []any{keeper, sourceKept}
+	for i, id := range sorted {
+		idArgs[i] = id
+		args = append(args, id, gone[id])
+	}
+	args = append(args, idArgs...)
+	in := `(` + sqlPlaceholders(len(sorted)) + `)`
+	if err := m.execRetry("cleanup retain sources", func() error {
+		_, err := m.exec(`UPDATE sources SET id_client = ?, complete = ?, time_offer = FROM_UNIXTIME(CASE id`+
+			strings.Repeat(" WHEN ? THEN ?", len(sorted))+` END) WHERE id IN `+in+` AND online = 0`, args...)
+		return err
+	}); err != nil {
+		return keeper, err
+	}
+	if retained == nil {
+		return keeper, nil
+	}
+	stored, _, err := m.indexedSources(`s.id IN `+in+` AND s.id_client = `+strconv.FormatUint(keeper, 10), idArgs...)
+	if err != nil {
+		return keeper, err
+	}
+	retained(stored)
+	return keeper, nil
+}
+
+// indexedSources reads the source rows where (a condition on s, then any ORDER BY and
+// LIMIT) selects, and the last sources.id among them.
+//
+// STRAIGHT_JOIN pins sources as the driving table, so a page is a range scan
+// of its primary key that stops after limit rows. Left to itself the optimizer
+// may start from the smaller clients table and then sort every source of every
+// client to find the first page: on a production database that took longer
+// than the statement deadline and kept the Manticore pass from ever finishing.
+func (m *MySQLEngine) indexedSources(where string, args ...any) ([]IndexedSource, uint64, error) {
+	rows, err := m.query(
+		`SELECT s.id, f.hash, f.size, s.name, s.type, s.title, s.artist, s.album, s.length, s.bitrate,
+		        s.codec, s.complete, s.online, s.time_offer, c.hash, c.id_ed2k, c.port
+		 FROM sources s
+		 STRAIGHT_JOIN files f ON f.id = s.id_file
+		 STRAIGHT_JOIN clients c ON c.id = s.id_client
+		 WHERE `+where, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]IndexedSource, 0, 256)
+	last := uint64(0)
+	for rows.Next() {
+		var (
+			s        IndexedSource
+			complete int
+			online   int
+		)
+		if err := rows.Scan(&last, &s.File.Hash, &s.File.Size, &s.File.Name, &s.File.Type, &s.File.Title,
+			&s.File.Artist, &s.File.Album, &s.File.Runtime, &s.File.Bitrate, &s.File.Codec,
+			&complete, &online, &s.TimeOffer, &s.ClientHash, &s.ClientID, &s.ClientPort); err != nil {
+			return nil, 0, err
+		}
+		if complete == sourceComplete {
+			s.File.Completed = 1
+		}
+		s.Online = online != 0
+		out = append(out, s)
+	}
+	return out, last, rows.Err()
 }
 
 // staleAffectedFileIDs lists the files that will lose at least one source.
 // Split into a UNION of two indexed branches rather than a cross-table OR over
 // a LEFT JOIN, so both online_time_offer and online_time_login + id_client_online
 // indexes apply instead of scanning the full sources table.
-func (m *MySQLEngine) staleAffectedFileIDs(cutoff time.Time) ([]uint64, error) {
+func (m *MySQLEngine) staleAffectedFileIDs(cutoff time.Time, keeper uint64) ([]uint64, error) {
 	rows, err := m.query(
 		`SELECT DISTINCT id_file FROM sources
-		 WHERE online = 0 AND time_offer < ?
+		 WHERE online = 0 AND time_offer < ? AND id_client <> ?
 		 UNION
 		 SELECT DISTINCT s.id_file FROM clients c
 		 INNER JOIN sources s ON s.id_client = c.id
-		 WHERE c.online = 0 AND c.time_login < ?`,
-		cutoff, cutoff,
+		 WHERE c.online = 0 AND c.time_login < ? AND c.id <> ?`,
+		cutoff, keeper, cutoff, keeper,
 	)
 	if err != nil {
 		return nil, err
@@ -1454,72 +1577,79 @@ func (m *MySQLEngine) deleteInBatches(query string, cutoff time.Time, batch int)
 	}
 }
 
-// deleteZeroSourceFiles removes files that have no source left and no offer since
+// deleteSourcelessFiles removes files that have no source row left and no offer since
 // cutoff, batch rows at a time, and returns how many it removed.
 //
 // Candidates are read with a plain SELECT, then deleted by primary key with the
-// condition repeated. files has no index on sources, so the single
-// `DELETE ... WHERE sources = 0 LIMIT ?` it replaces scanned the whole table, and
-// under REPEATABLE READ a DELETE locks every row it reads, matching or not: every
-// offer then waited for the sweep, and under load deadlocked with it. The SELECT is
-// a consistent read and takes no locks; the DELETE locks only the rows it removes,
-// in primary-key order like the counter refresh.
-func (m *MySQLEngine) deleteZeroSourceFiles(cutoff time.Time, batch int) (int, error) {
+// condition repeated. A single `DELETE ... WHERE sources = 0 LIMIT ?` scanned the
+// whole table, and under REPEATABLE READ a DELETE locks every row it reads, matching
+// or not: every offer then waited for the sweep, and under load deadlocked with it.
+// The SELECT is a consistent read and takes no locks; the DELETE locks only the rows
+// it removes, in primary-key order like the counter refresh. It need not repeat the
+// look for a kept source row: only the sweep writes those.
+func (m *MySQLEngine) deleteSourcelessFiles(cutoff time.Time, batch int) (int, error) {
 	total := 0
 	after := uint64(0)
 	for {
-		ids, lastID, err := m.zeroSourceFileIDs(cutoff, after, batch)
-		if err != nil || len(ids) == 0 {
-			return total, err
-		}
-		after = lastID
-		args := append(ids, cutoff)
-		var affected int64
-		err = m.execRetry("cleanup delete", func() error {
-			res, err := m.exec(`DELETE FROM files WHERE id IN (`+sqlPlaceholders(len(ids))+`)
-				 AND sources = 0 AND time_offer < ?`, args...)
-			if err != nil {
-				return err
-			}
-			affected, err = res.RowsAffected()
-			return err
-		})
+		ids, last, read, err := m.sourcelessFileIDs(cutoff, after, batch)
 		if err != nil {
 			return total, err
 		}
-		total += int(affected)
-		if len(ids) < batch {
+		after = last
+		if len(ids) > 0 {
+			args := append(ids, cutoff)
+			var affected int64
+			err = m.execRetry("cleanup delete", func() error {
+				res, err := m.exec(`DELETE FROM files WHERE id IN (`+sqlPlaceholders(len(ids))+`)
+				 AND sources = 0 AND time_offer < ?`, args...)
+				if err != nil {
+					return err
+				}
+				affected, err = res.RowsAffected()
+				return err
+			})
+			if err != nil {
+				return total, err
+			}
+			total += int(affected)
+		}
+		if read < batch {
 			return total, nil
 		}
 	}
 }
 
-func (m *MySQLEngine) zeroSourceFileIDs(cutoff time.Time, after uint64, batch int) ([]any, uint64, error) {
+// sourcelessFileIDs reads the next batch files that count no source, and returns
+// those that have no source row either. The page is cut on the files read, not on the
+// ones returned, so one statement never checks more than batch files.
+func (m *MySQLEngine) sourcelessFileIDs(cutoff time.Time, after uint64, batch int) (ids []any, last uint64, read int, err error) {
 	rows, err := m.query(
-		`SELECT id FROM files WHERE sources = 0 AND time_offer < ? AND id > ? ORDER BY id LIMIT ?`,
+		`SELECT f.id, EXISTS(SELECT 1 FROM sources s WHERE s.id_file = f.id)
+		 FROM files f WHERE f.sources = 0 AND f.time_offer < ? AND f.id > ? ORDER BY f.id LIMIT ?`,
 		cutoff, after, batch,
 	)
 	if err != nil {
-		return nil, after, err
+		return nil, after, 0, err
 	}
 	defer rows.Close()
-	var ids []any
-	last := after
+	last = after
 	for rows.Next() {
-		var id uint64
-		if err := rows.Scan(&id); err != nil {
-			return nil, last, err
+		var held bool
+		if err := rows.Scan(&last, &held); err != nil {
+			return nil, last, read, err
 		}
-		last = id
-		ids = append(ids, id)
+		read++
+		if !held {
+			ids = append(ids, last)
+		}
 	}
-	return ids, last, rows.Err()
+	return ids, last, read, rows.Err()
 }
 
 // deleteStaleClientsInChunks fetches stale offline clients in bounded batches,
 // removes their sources in bounded chunks first (avoiding multi-thousand-row FK
 // cascade locks), and then deletes the client rows.
-func (m *MySQLEngine) deleteStaleClientsInChunks(cutoff time.Time, batch int) (clients, sources int, err error) {
+func (m *MySQLEngine) deleteStaleClientsInChunks(cutoff time.Time, batch int, keeper uint64) (clients, sources int, err error) {
 	sourceChunk := max(batch+1, 2000)
 	after := uint64(0)
 	for {
@@ -1529,8 +1659,8 @@ func (m *MySQLEngine) deleteStaleClientsInChunks(cutoff time.Time, batch int) (c
 			clientIDs = clientIDs[:0]
 			last = after
 			rows, qerr := m.query(
-				`SELECT id FROM clients WHERE online = 0 AND time_login < ? AND id > ? ORDER BY id LIMIT ?`,
-				cutoff, after, batch,
+				`SELECT id FROM clients WHERE online = 0 AND time_login < ? AND id > ? AND id <> ? ORDER BY id LIMIT ?`,
+				cutoff, after, keeper, batch,
 			)
 			if qerr != nil {
 				return qerr
@@ -1590,6 +1720,15 @@ func (m *MySQLEngine) deleteStaleClientsInChunks(cutoff time.Time, batch int) (c
 	}
 }
 
+// The values of sources.complete besides 0. sourceKept marks a row kept for a file
+// without sources (keptClientHash), which is no source: in this column, not only in
+// id_client, so that the counter refresh every offer runs tells it apart from inside
+// the id_file_complete index.
+const (
+	sourceComplete = 1
+	sourceKept     = 2
+)
+
 // refreshFileCounters recomputes the denormalized sources/completed counters for a
 // set of files in two statements: a plain aggregate over their sources, then one
 // UPDATE of the files rows by primary key.
@@ -1627,7 +1766,7 @@ func (m *MySQLEngine) refreshFileCounters(ids []uint64, src *counterSource) erro
 	for i, id := range sorted {
 		idArgs[i] = id
 	}
-	countQuery := `SELECT id_file, COUNT(*), COALESCE(SUM(complete),0) FROM sources
+	countQuery := `SELECT id_file, COALESCE(SUM(complete <> ` + strconv.Itoa(sourceKept) + `),0), COALESCE(SUM(complete = ` + strconv.Itoa(sourceComplete) + `),0) FROM sources
 		 WHERE id_file IN (` + sqlPlaceholders(len(idArgs)) + `) GROUP BY id_file`
 	cases := strings.Repeat(" WHEN ? THEN ?", len(sorted))
 	set := `sources = CASE id` + cases + ` ELSE 0 END, completed = CASE id` + cases + ` ELSE 0 END`

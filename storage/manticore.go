@@ -156,9 +156,6 @@ type ManticoreEngine struct {
 	cfg   ManticoreConfig
 	db    *sql.DB
 	guard *dbGuard
-	// bumpOnDisconnect mirrors the mongodb engine, which stamps time_offer on the
-	// sources of a client that leaves; mysql keeps the time of the last offer.
-	bumpOnDisconnect bool
 
 	// keySecret keys BLAKE3 for id/file_key/client_key/ed3k doc IDs so an attacker
 	// cannot invert or collide keys across clients or files. Persisted in <table>_state.
@@ -315,19 +312,17 @@ func NewManticoreEngine(inner Engine, cfg ManticoreConfig) (*ManticoreEngine, er
 	db.SetMaxIdleConns(cfg.Connections)
 	db.SetConnMaxLifetime(time.Hour)
 	db.SetConnMaxIdleTime(manticoreConnMaxIdleTime)
-	_, mongo := inner.(*MongoDBEngine)
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	m := &ManticoreEngine{
-		Engine:           inner,
-		cfg:              cfg,
-		db:               db,
-		guard:            newDBGuard("manticore", cfg.Guard, mysqlOutage),
-		bumpOnDisconnect: mongo,
-		queue:            make(chan manticoreOp, cfg.QueueSize),
-		stop:             make(chan struct{}),
-		stopCtx:          stopCtx,
-		stopCancel:       stopCancel,
-		migrateNow:       make(chan struct{}, 1),
+		Engine:     inner,
+		cfg:        cfg,
+		db:         db,
+		guard:      newDBGuard("manticore", cfg.Guard, mysqlOutage),
+		queue:      make(chan manticoreOp, cfg.QueueSize),
+		stop:       make(chan struct{}),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+		migrateNow: make(chan struct{}, 1),
 	}
 	m.migrationsDeferred.Store(cfg.DeferMigrations)
 	_, _ = rand.Read(m.keySecret[:])
@@ -485,18 +480,34 @@ func (m *ManticoreEngine) ReleaseOrphans(held func(hash []byte) bool) ([][]byte,
 // from the index: online = 0 AND time_offer < cutoff is the predicate both
 // engines' source pass uses. A client the database expired by its login time has
 // no source the predicate misses — none can be newer than the client's last
-// session — so the two agree up to the writes still in the queue.
+// session — so the two agree up to the writes still in the queue. The rows the
+// database kept for files without sources are written as it reports them.
 func (m *ManticoreEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) (CleanupResult, error) {
-	cutoff := time.Now().Add(-maxAge)
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
+	opts.retained = func(sources []IndexedSource) {
+		docs := make([]manticoreDoc, len(sources))
+		for i, s := range sources {
+			docs[i] = m.sourceDoc(s)
+		}
+		m.write(docs)
+	}
 	result, err := m.Engine.CleanupStale(maxAge, opts)
 	if err != nil || !m.up.Load() {
 		return result, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), manticoreWriteTimeout)
 	defer cancel()
+	kept := m.key(keptClientHash)
 	if _, derr := m.db.ExecContext(ctx,
-		"DELETE FROM "+m.cfg.Table+" WHERE online = 0 AND time_offer < ?", cutoff.Unix()); derr != nil {
+		"DELETE FROM "+m.cfg.Table+" WHERE online = 0 AND time_offer < ? AND client_key <> ?", cutoff.Unix(), kept); derr != nil {
 		m.lost(0, fmt.Errorf("deleting stale sources: %w", derr))
+	}
+	if expired, ok := opts.keptCutoff(now); ok {
+		if _, derr := m.db.ExecContext(ctx,
+			"DELETE FROM "+m.cfg.Table+" WHERE online = 0 AND time_offer < ? AND client_key = ?", expired.Unix(), kept); derr != nil {
+			m.lost(0, fmt.Errorf("deleting expired files: %w", derr))
+		}
 	}
 	return result, nil
 }
@@ -655,7 +666,7 @@ func (m *ManticoreEngine) setup(ctx context.Context) error {
 	// The database engines start with every source offline, and so does the index
 	// (unless KeepOnline is set during a graceful handover).
 	if !m.cfg.KeepOnline {
-		if _, err := m.db.ExecContext(ctx, "UPDATE "+m.cfg.Table+" SET online = 0 WHERE online = 1"); err != nil {
+		if _, err := m.db.ExecContext(ctx, "UPDATE "+m.cfg.Table+" SET online = 0, time_offer = ? WHERE online = 1", time.Now().Unix()); err != nil {
 			return fmt.Errorf("manticore: resetting the online flags of %s: %w", m.cfg.Table, err)
 		}
 	}
@@ -1134,18 +1145,9 @@ func (m *ManticoreEngine) markOfflineBatchCtx(parent context.Context, keys []uin
 	for start := 0; start < len(keys); start += manticoreOfflineBatch {
 		chunk := keys[start:min(start+manticoreOfflineBatch, len(keys))]
 		ph := sqlPlaceholders(len(chunk))
-		var (
-			statement string
-			args      []any
-		)
-		if m.bumpOnDisconnect {
-			statement = "UPDATE " + m.cfg.Table + " SET online = 0, time_offer = ? WHERE client_key IN (" + ph + ") AND online = 1"
-			args = make([]any, 0, len(chunk)+1)
-			args = append(args, at)
-		} else {
-			statement = "UPDATE " + m.cfg.Table + " SET online = 0 WHERE client_key IN (" + ph + ")"
-			args = make([]any, 0, len(chunk))
-		}
+		statement := "UPDATE " + m.cfg.Table + " SET online = 0, time_offer = ? WHERE client_key IN (" + ph + ") AND online = 1"
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, at)
 		for _, k := range chunk {
 			args = append(args, k)
 		}
@@ -1212,7 +1214,8 @@ func (m *ManticoreEngine) replaceBatchCtx(parent context.Context, docs []mantico
 
 // search runs a rendered tree. One row per file: its sources are grouped, the
 // online one offered last stands for the group, and the counters are counted
-// over all of them, as the database's counter refresh counts them.
+// over all of them but a kept row (keptClientHash), as the database's counter
+// refresh counts them.
 func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File, err error) {
 	var where []string
 	var whereArgs []any
@@ -1228,7 +1231,8 @@ func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File,
 
 	var sb strings.Builder
 	sb.WriteString("SELECT name, hash_hi, hash_lo, size, type, title, artist, album, length, bitrate, codec, " +
-		"src_id, src_port, online, COUNT(*) AS sources, SUM(complete) AS completed, WEIGHT() AS w FROM ")
+		"src_id, src_port, online, IF(client_key = " + strconv.FormatUint(m.key(keptClientHash), 10) + ", 0, 1) AS counted, " +
+		"SUM(counted) AS sources, SUM(complete) AS completed, WEIGHT() AS w FROM ")
 	sb.WriteString(m.cfg.Table)
 	if len(where) > 0 {
 		sb.WriteString(" WHERE ")
@@ -1272,12 +1276,12 @@ func (m *ManticoreEngine) search(query manticoreQuery, limit int) (files []File,
 			f                  File
 			hashHi, hashLo     int64
 			typeCode           uint32
-			online             int
+			online, counted    int
 			sources, completed uint64
 			weight             sql.RawBytes
 		)
 		if err := rows.Scan(&f.Name, &hashHi, &hashLo, &f.Size, &typeCode, &f.Title, &f.Artist, &f.Album, &f.Runtime,
-			&f.Bitrate, &f.Codec, &f.SourceID, &f.SourcePort, &online, &sources, &completed, &weight); err != nil {
+			&f.Bitrate, &f.Codec, &f.SourceID, &f.SourcePort, &online, &counted, &sources, &completed, &weight); err != nil {
 			return nil, err
 		}
 		if postFilter && !query.agg.matches(sources, completed) {

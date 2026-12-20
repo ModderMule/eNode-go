@@ -1068,7 +1068,21 @@ type CleanupConfig struct {
 	// the key is missing — the opposite of the intended default — and would
 	// silently start deleting files for anyone whose config predates this option.
 	KeepZeroSourceFiles *bool `yaml:"keepZeroSourceFiles"`
-	BatchSize           int   `yaml:"batchSize"`
+	// ZeroSourceFileHours is how long such a file is kept, from when its last source
+	// left; 0 is forever. A *int, so that an absent key is the default and not 0.
+	ZeroSourceFileHours *int `yaml:"zeroSourceFileHours"`
+	BatchSize           int  `yaml:"batchSize"`
+}
+
+// Defaults of storage.cleanup.staleAfterHours and zeroSourceFileHours.
+const (
+	DefaultStaleAfterHours     = 48
+	DefaultZeroSourceFileHours = 48
+)
+
+// ZeroSourceFileHoursOrDefault is how long a file without sources is kept; 0 is forever.
+func (c CleanupConfig) ZeroSourceFileHoursOrDefault() int {
+	return intOrDefault(c.ZeroSourceFileHours, DefaultZeroSourceFileHours)
 }
 
 // KeepZeroSourceFilesOrDefault reports whether files with no remaining sources
@@ -1351,7 +1365,10 @@ func setDefaults(cfg *Config) error {
 		cfg.Storage.CountCacheSeconds = DefaultCountCacheSeconds
 	}
 	if cfg.Storage.Cleanup.StaleAfterHours <= 0 {
-		cfg.Storage.Cleanup.StaleAfterHours = 24
+		cfg.Storage.Cleanup.StaleAfterHours = DefaultStaleAfterHours
+	}
+	if h := cfg.Storage.Cleanup.ZeroSourceFileHoursOrDefault(); h < 0 {
+		return fmt.Errorf("storage.cleanup.zeroSourceFileHours: %d is negative; 0 keeps files forever", h)
 	}
 	if cfg.Storage.Cleanup.IntervalMinutes <= 0 {
 		cfg.Storage.Cleanup.IntervalMinutes = 60

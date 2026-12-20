@@ -94,6 +94,7 @@ func buildEd3k(ctx context.Context, cfg config.Config, engine storage.Engine, ad
 		RequestsPerMinute:  c.RequestsPerMinute,
 		Reject:             reject,
 		StrictRecordFields: c.StrictRecordFields,
+		RecordLifetime:     time.Duration(c.RecordLifetimeHours) * time.Hour,
 	})
 	if err != nil {
 		udp.Close()

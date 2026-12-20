@@ -520,8 +520,8 @@ func storageFacts(cfg config.Config, engine storage.Engine) []admin.KeyValue {
 	facts := []admin.KeyValue{
 		{Key: "Engine", Value: st.Engine},
 		{Key: "Count cache", Value: fmt.Sprintf("%d s", st.CountCacheSecondsOrDefault())},
-		{Key: "Cleanup", Value: onOff(st.Cleanup.Enabled, fmt.Sprintf("every %d min, stale after %d h, zero-source files kept: %t",
-			st.Cleanup.IntervalMinutes, st.Cleanup.StaleAfterHours, st.Cleanup.KeepZeroSourceFilesOrDefault()))},
+		{Key: "Cleanup", Value: onOff(st.Cleanup.Enabled, fmt.Sprintf("every %d min, stale after %d h, zero-source files kept: %t, for %d h (0 = forever)",
+			st.Cleanup.IntervalMinutes, st.Cleanup.StaleAfterHours, st.Cleanup.KeepZeroSourceFilesOrDefault(), st.Cleanup.ZeroSourceFileHoursOrDefault()))},
 		{Key: "Snapshot", Value: onOff(st.Snapshot.Enabled, fmt.Sprintf("every %d min to %s, compressed: %t",
 			st.Snapshot.IntervalMinutes, cfg.StorageSnapshotPath(), st.Snapshot.Compress))},
 		{Key: "Files per client", Value: fmt.Sprintf("soft limit %d, hard limit %d",

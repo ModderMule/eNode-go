@@ -36,9 +36,12 @@ type Ed3kConfig struct {
 	// StrictRecordFields refuses KEYWORD and NOTE records that also carry a
 	// record field of an extension (on_air, joint, part, gates, alias). Off by
 	// default: such fields are allowed like fields the node does not know.
-	StrictRecordFields bool             `yaml:"strictRecordFields"`
-	Limits             Ed3kLimitConfig  `yaml:"limits"`
-	Bridge             Ed3kBridgeConfig `yaml:"bridge"`
+	StrictRecordFields bool `yaml:"strictRecordFields"`
+	// RecordLifetimeHours is the longest lifetime of a KEYWORD or NOTE record the
+	// node accepts, 24 to 168. Clients sign 7 days; a lower value refuses those.
+	RecordLifetimeHours int              `yaml:"recordLifetimeHours"`
+	Limits              Ed3kLimitConfig  `yaml:"limits"`
+	Bridge              Ed3kBridgeConfig `yaml:"bridge"`
 }
 
 // Ed3kLimitConfig bounds connections, the relay service and the records held.
@@ -74,6 +77,9 @@ type Ed3kBridgeConfig struct {
 const (
 	DefaultEd3kKeyFile           = "ed3k.key"
 	DefaultEd3kRequestsPerMinute = 120
+	// Bounds of recordLifetimeHours; the longest is the default (§10.3).
+	MinEd3kRecordLifetimeHours = 24
+	MaxEd3kRecordLifetimeHours = 168
 )
 
 // BridgeActive reports whether the bridge runs: on unless bridge.enabled is false, and
@@ -89,6 +95,9 @@ func setEd3kDefaults(c *Ed3kConfig) error {
 	}
 	if c.RequestsPerMinute <= 0 {
 		c.RequestsPerMinute = DefaultEd3kRequestsPerMinute
+	}
+	if c.RecordLifetimeHours == 0 {
+		c.RecordLifetimeHours = MaxEd3kRecordLifetimeHours
 	}
 	l := &c.Limits
 	def := func(v *int, d int) {
@@ -113,6 +122,10 @@ func setEd3kDefaults(c *Ed3kConfig) error {
 	}
 	if len(c.Network) > 32 {
 		return fmt.Errorf("ed3k.network: at most 32 bytes")
+	}
+	if c.RecordLifetimeHours < MinEd3kRecordLifetimeHours || c.RecordLifetimeHours > MaxEd3kRecordLifetimeHours {
+		return fmt.Errorf("ed3k.recordLifetimeHours: %d is not between %d and %d",
+			c.RecordLifetimeHours, MinEd3kRecordLifetimeHours, MaxEd3kRecordLifetimeHours)
 	}
 	for key, v := range map[string]string{"ed3k.listen": c.Listen, "ed3k.advertise": c.Advertise, "ed3k.advertiseIPv6": c.AdvertiseIPv6} {
 		if v != "" && net.ParseIP(v) == nil {

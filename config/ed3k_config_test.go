@@ -12,6 +12,7 @@ func TestEd3kDefaults(t *testing.T) {
 	}
 	t.Logf("input: empty ed3k section output: %+v", c)
 	if c.Enabled || c.Port != 0 || c.KeyFile != filepath.Join(DataDir, "ed3k.key") || c.RequestsPerMinute != 120 ||
+		c.RecordLifetimeHours != 168 ||
 		c.Limits.MaxConnections != 50000 || c.Bridge.Enabled != nil || c.Bridge.MaxPerAnswer != 20 {
 		t.Fatalf("defaults %+v", c)
 	}
@@ -54,6 +55,10 @@ func TestEd3kValidation(t *testing.T) {
 		{"advertise an IPv6 as IPv4", Ed3kConfig{Enabled: true, Advertise: "2a00::1"}, false},
 		{"advertiseIPv6 an IPv4", Ed3kConfig{Enabled: true, AdvertiseIPv6: "81.2.3.4"}, false},
 		{"listen not an IP", Ed3kConfig{Enabled: true, Listen: "eth0"}, false},
+		{"record lifetime 24 h", Ed3kConfig{Enabled: true, RecordLifetimeHours: 24}, true},
+		{"record lifetime under 24 h", Ed3kConfig{Enabled: true, RecordLifetimeHours: 23}, false},
+		{"record lifetime over 7 days", Ed3kConfig{Enabled: true, RecordLifetimeHours: 169}, false},
+		{"record lifetime negative", Ed3kConfig{Enabled: true, RecordLifetimeHours: -1}, false},
 		{"network of 33 bytes", Ed3kConfig{Enabled: true, Network: "123456789012345678901234567890123"}, false},
 	}
 	for _, c := range cases {

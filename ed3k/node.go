@@ -76,6 +76,8 @@ type Config struct {
 	// StrictRecordFields refuses KEYWORD and NOTE records that also carry a
 	// record field of an extension (spec question E of the 2026-10-22 audit).
 	StrictRecordFields bool
+	// RecordLifetime is the longest KEYWORD and NOTE lifetime accepted; 0 is 7 days.
+	RecordLifetime time.Duration
 }
 
 const (
@@ -178,7 +180,8 @@ func New(cfg Config) (*Node, error) {
 		sessions: map[*quic.Conn]*session{},
 	}
 	n.idx = index.New(index.Config{Store: cfg.Store, Limits: cfg.Limits, Named: n.named,
-		RequestsPerMinute: cfg.RequestsPerMinute, Reject: cfg.Reject, StrictRecordFields: cfg.StrictRecordFields})
+		RequestsPerMinute: cfg.RequestsPerMinute, Reject: cfg.Reject, StrictRecordFields: cfg.StrictRecordFields,
+		RecordLifetime: cfg.RecordLifetime})
 	n.budget = newBudget(cfg.Budget, n.named)
 	n.relay = newRelay(cfg.Relay, n.named)
 	n.bridge = newBridge(cfg.Store)

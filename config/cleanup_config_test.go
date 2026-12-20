@@ -72,11 +72,14 @@ func TestCleanupConfigDefaults(t *testing.T) {
 	t.Logf("output: staleAfterHours=%d intervalMinutes=%d enabled=%t",
 		cfg.Storage.Cleanup.StaleAfterHours, cfg.Storage.Cleanup.IntervalMinutes, cfg.Storage.Cleanup.Enabled)
 
-	if cfg.Storage.Cleanup.StaleAfterHours != 24 {
-		t.Fatalf("staleAfterHours=%d, want 24", cfg.Storage.Cleanup.StaleAfterHours)
+	if cfg.Storage.Cleanup.StaleAfterHours != 48 {
+		t.Fatalf("staleAfterHours=%d, want 48", cfg.Storage.Cleanup.StaleAfterHours)
 	}
 	if cfg.Storage.Cleanup.IntervalMinutes != 60 {
 		t.Fatalf("intervalMinutes=%d, want 60", cfg.Storage.Cleanup.IntervalMinutes)
+	}
+	if got := cfg.Storage.Cleanup.ZeroSourceFileHoursOrDefault(); got != 48 {
+		t.Fatalf("zeroSourceFileHours=%d, want 48", got)
 	}
 	// Enabled deliberately stays false when unset: a sweep that deletes rows
 	// should be opted into, not inherited by an existing deployment on upgrade.
@@ -95,6 +98,7 @@ storage:
     staleAfterHours: 6
     intervalMinutes: 15
     batchSize: 250
+    zeroSourceFileHours: 0
 `)
 	t.Logf("output: enabled=%t staleAfterHours=%d intervalMinutes=%d batchSize=%d",
 		cfg.Storage.Cleanup.Enabled, cfg.Storage.Cleanup.StaleAfterHours,
@@ -103,7 +107,8 @@ storage:
 	if !cfg.Storage.Cleanup.Enabled ||
 		cfg.Storage.Cleanup.StaleAfterHours != 6 ||
 		cfg.Storage.Cleanup.IntervalMinutes != 15 ||
-		cfg.Storage.Cleanup.BatchSize != 250 {
+		cfg.Storage.Cleanup.BatchSize != 250 ||
+		cfg.Storage.Cleanup.ZeroSourceFileHoursOrDefault() != 0 {
 		t.Fatal("explicit cleanup values were not preserved")
 	}
 }

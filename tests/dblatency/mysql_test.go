@@ -41,6 +41,8 @@ func TestMySQLRoundTrips(t *testing.T) {
 	b.measure("FilesCountEstimate", func() { engine.FilesCountEstimate() })
 	b.measure("Disconnect", func() { engine.Disconnect(other) })
 	measureLargeReads(t, b, engine)
+	// The first sweep to keep a file without sources creates the client that owns it.
+	measureMySQLSweep(t, b, engine, direct, 'v', 1)
 	sweep10 := measureMySQLSweep(t, b, engine, direct, 'c', 10)
 	sweep100 := measureMySQLSweep(t, b, engine, direct, 'd', 100)
 	sweep1000 := measureMySQLSweep(t, b, engine, direct, 'e', 1000)

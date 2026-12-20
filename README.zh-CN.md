@@ -145,6 +145,7 @@ ed3k:                        # ed3k 索引节点（见 docs/ed3k-index-node.md�
   network: ""                # 测试网络或封闭网络的名称；"" = 公共 ed3k 网络
   nick: ""                   # 节点 Hello 中发送的昵称
   requestsPerMinute: 120     # 每个地址、每种记录、搜索/存储每分钟的 KadRequest 数；超出则 BUSY
+  recordLifetimeHours: 168   # 接受的 KEYWORD/NOTE 记录最长有效期（小时），24 至 168；客户端签名为 7 天
   limits:
     maxConnections: 50000    # 连接总数
     connectionsPerHost: 256  # 每个 IPv4 /32 或 IPv6 /64
@@ -195,9 +196,10 @@ storage:
   engine: memory             # 存储引擎：memory | mysql | mongodb
   cleanup:                   # 过期清理离线客户端及其源
     enabled: true            # 开启周期性清理
-    staleAfterHours: 24      # 离线多久后移除客户端
+    staleAfterHours: 48      # 离线多久后移除客户端
     intervalMinutes: 60      # 清理扫描的执行间隔
     keepZeroSourceFiles: true # 保留最后一个源离线的文件（默认 true）
+    zeroSourceFileHours: 48  # 此类文件的保留时长（小时）；0 = 永久
     batchSize: 1000          # 每批删除的行数
   snapshot:                  # 将内存引擎索引持久化，跨重启保留
     enabled: false           # 默认关闭；仅对 memory 引擎生效

@@ -39,8 +39,8 @@ const (
 	MaxRelays      = 2   // relays per family in a source record
 	MaxLevel       = 15  // KEYWORD levels a storing node accepts
 	SourceLifetime = 5 * time.Hour
-	SignedLifetime = 24 * time.Hour // KEYWORD and NOTE
-	LifetimeSlack  = time.Hour      // how far beyond the lifetime `expires` may be
+	SignedLifetime = storage.Ed3kSignedLifetime // KEYWORD and NOTE
+	LifetimeSlack  = time.Hour                  // how far beyond the lifetime `expires` may be
 	MaxNoteText    = 512
 	MaxNameBytes   = 255
 	// DefaultRequestsPerMinute is the request rate per (host group, kind,
@@ -67,6 +67,9 @@ type Config struct {
 	// record field of an extension (on_air, joint, part, gates, alias). Off,
 	// such fields are allowed like unknown ones.
 	StrictRecordFields bool
+	// RecordLifetime is the longest KEYWORD and NOTE lifetime accepted;
+	// SignedLifetime when 0.
+	RecordLifetime time.Duration
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 }
@@ -107,6 +110,9 @@ func New(cfg Config) *Index {
 	}
 	if cfg.RequestsPerMinute <= 0 {
 		cfg.RequestsPerMinute = DefaultRequestsPerMinute
+	}
+	if cfg.RecordLifetime <= 0 {
+		cfg.RecordLifetime = SignedLifetime
 	}
 	cfg.Limits = cfg.Limits.WithDefaults()
 	return &Index{cfg: cfg, rate: ratelimit.NewWithClock(cfg.RequestsPerMinute, cfg.Now)}
@@ -509,7 +515,7 @@ func (x *Index) relaysOK(b []byte, size int) bool {
 func (x *Index) prepareKeyword(s *ed3kpb.Signed, target [16]byte, level uint8, key []byte,
 	viaSigner bool, host, site string, now time.Time) (storage.Ed3kKeywordBatchItem, bool) {
 	var zero storage.Ed3kKeywordBatchItem
-	rec, ok := x.parseRecord(s, SignedLifetime, now)
+	rec, ok := x.parseRecord(s, x.cfg.RecordLifetime, now)
 	if !ok || rec.File == nil || rec.Note != nil || rec.Head != nil || rec.Member != nil || rec.Sealed != nil ||
 		(x.cfg.StrictRecordFields && hasExtensionField(rec)) {
 		return zero, false
@@ -539,7 +545,7 @@ func (x *Index) prepareKeyword(s *ed3kpb.Signed, target [16]byte, level uint8, k
 
 func (x *Index) storeNote(ctx context.Context, s *ed3kpb.Signed, target [16]byte, key []byte, host, site string, now time.Time) ed3kpb.StoreResult {
 	reject := ed3kpb.StoreResult_REJECTED
-	rec, ok := x.parseRecord(s, SignedLifetime, now)
+	rec, ok := x.parseRecord(s, x.cfg.RecordLifetime, now)
 	if !ok || rec.Note == nil || rec.File != nil || rec.Head != nil || rec.Member != nil || rec.Sealed != nil ||
 		(x.cfg.StrictRecordFields && hasExtensionField(rec)) {
 		return reject

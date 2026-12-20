@@ -52,6 +52,9 @@ The `ed3k:` section is in every config file. The commented reference is
   `REJECTED`. Off, such fields are allowed like fields the node does not know. Whether
   §10.7's "no other record field that this version defines" covers them is an open spec
   question.
+- `recordLifetimeHours` (default `168`, 24 to 168): the longest lifetime of a `KEYWORD` or
+  `NOTE` record the node accepts (plus 1 h slack). Clients sign 7 days, so a lower value
+  gets most of their records `REJECTED`.
 - `bridge.*`: see "eD2K bridge" below.
 
 Changing anything in the section needs a restart.
@@ -62,7 +65,7 @@ The records live in the configured `storage.engine`:
 
 | Engine | Tables / collections | Notes |
 |---|---|---|
-| memory | in process | Lost on restart. Clients republish (sources every 5 h or less, keywords within 24 h). |
+| memory | in process | Lost on restart. Clients republish (sources every 5 h or less, keywords within 7 days). |
 | mysql / mariadb | `ed3k_targets`, `ed3k_sources`, `ed3k_keywords`, `ed3k_notes`, `ed3k_state` | Created by an idempotent DDL (`storage/ed3k_mysql.sql`) at the first start with ed3k on. |
 | mongodb | the same names, as collections | Indexes are created at the first start with ed3k on. |
 | + Manticore | `<storage.manticore.table>_ed3k` | A mirror of the keyword records for word search, see below. |
@@ -79,8 +82,8 @@ Limits per target (spec defaults):
 | Kind | Per target | Per publisher host / site | Lifetime |
 |---|---|---|---|
 | SOURCE | 10,000, then `FULL` | 8 / 32 | 5 h, longer while the publishing connection stays open (§11) |
-| KEYWORD | 100,000 files, 3 records per file | 1,000 files per key, 2,000 per site | 24 h |
-| NOTE | 64, then `FULL` | 4 / 8 | 24 h |
+| KEYWORD | 100,000 files, 3 records per file | 1,000 files per key, 2,000 per site | 7 days (`recordLifetimeHours`) |
+| NOTE | 64, then `FULL` | 4 / 8 | 7 days (`recordLifetimeHours`) |
 
 There is also a node-wide bound per host and site (`limits.recordsPerHost`,
 `limits.recordsPerSite`): a record beyond it is `REJECTED`. `limits.maxRecords` makes

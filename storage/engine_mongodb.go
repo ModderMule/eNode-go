@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -147,11 +148,13 @@ func (m *MongoDBEngine) Init() error {
 	ctx, cancel := context.WithTimeout(context.Background(), startupResetTimeout)
 	defer cancel()
 	if !m.cfg.KeepOnline {
-		if _, err := db.Collection("clients").UpdateMany(ctx, bson.M{"online": true}, bson.M{"$set": bson.M{"online": false}}); err != nil {
+		// Timed as Disconnect times them: they were online until now.
+		now := time.Now()
+		if _, err := db.Collection("clients").UpdateMany(ctx, bson.M{"online": true}, bson.M{"$set": bson.M{"online": false, "time_login": now}}); err != nil {
 			logging.Errorf("mongodb reset clients online flag failed: %v", err)
 		}
 		if _, err := db.Collection("sources").UpdateMany(ctx, bson.M{"online": true},
-			bson.M{"$set": bson.M{"online": false}, "$unset": bson.M{"live": ""}}); err != nil {
+			bson.M{"$set": bson.M{"online": false, "time_offer": now}, "$unset": bson.M{"live": ""}}); err != nil {
 			logging.Errorf("mongodb reset sources online flag failed: %v", err)
 		}
 	}
@@ -1129,89 +1132,16 @@ func (m *MongoDBEngine) BrowseSources(cursor []byte, limit int) ([]IndexedSource
 	if err != nil {
 		return nil, nil, err
 	}
-	var retErr error
-	defer func() { done(retErr) }()
-	// The limit comes before the join, so a page reads limit sources and one client
-	// each, through the unique clients.hash index.
-	pipeline := mongo.Pipeline{
-		{{Key: "$match", Value: match}},
-		{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
-		{{Key: "$limit", Value: int64(limit)}},
-		{{Key: "$lookup", Value: bson.M{
-			"from":         "clients",
-			"localField":   "client_hash",
-			"foreignField": "hash",
-			"as":           "client",
-		}}},
-	}
-	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
-		options.Aggregate().SetBatchSize(int32(limit+1)))
+	out, last, err := m.indexedSources(ctx,
+		bson.D{{Key: "$match", Value: match}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+		bson.D{{Key: "$limit", Value: int64(limit)}})
+	done(err)
 	if err != nil {
-		retErr = err
 		logging.Errorf("mongodb browse sources failed: %v", err)
 		return nil, nil, err
 	}
-	defer cur.Close(ctx)
-	out := make([]IndexedSource, 0, min(limit, 256))
-	var last bson.RawValue
-	read := 0
-	for cur.Next(ctx) {
-		var doc struct {
-			ID         bson.RawValue `bson:"_id"`
-			FileHash   []byte        `bson:"file_hash"`
-			FileSize   uint64        `bson:"file_size"`
-			ClientHash []byte        `bson:"client_hash"`
-			ClientED2K uint32        `bson:"client_ed2k"`
-			Name       string        `bson:"name"`
-			Type       string        `bson:"type"`
-			Title      string        `bson:"title"`
-			Artist     string        `bson:"artist"`
-			Album      string        `bson:"album"`
-			Runtime    uint32        `bson:"length"`
-			Bitrate    uint32        `bson:"bitrate"`
-			Codec      string        `bson:"codec"`
-			Online     bool          `bson:"online"`
-			Complete   bool          `bson:"complete"`
-			TimeOffer  time.Time     `bson:"time_offer"`
-			Client     []struct {
-				IDEd2K uint32 `bson:"id_ed2k"`
-				Port   uint16 `bson:"port"`
-			} `bson:"client"`
-		}
-		if err := cur.Decode(&doc); err != nil {
-			retErr = err
-			logging.Errorf("mongodb browse sources decode failed: %v", err)
-			return nil, nil, err
-		}
-		last, read = doc.ID, read+1
-		s := IndexedSource{
-			File: File{
-				Hash: doc.FileHash, Size: doc.FileSize, Name: doc.Name, Type: doc.Type,
-				Title: doc.Title, Artist: doc.Artist, Album: doc.Album,
-				Runtime: doc.Runtime, Bitrate: doc.Bitrate, Codec: doc.Codec,
-			},
-			ClientHash: doc.ClientHash,
-			ClientID:   doc.ClientED2K,
-			Online:     doc.Online,
-			TimeOffer:  doc.TimeOffer,
-		}
-		if doc.Complete {
-			s.File.Completed = 1
-		}
-		// Read the client's current id_ed2k and port from the joined client row so
-		// UpdateClient (firewall recheck HighID promotion) is never reverted by a stale
-		// sources.client_ed2k copy during Manticore reconcile.
-		if len(doc.Client) > 0 {
-			s.ClientID = doc.Client[0].IDEd2K
-			s.ClientPort = doc.Client[0].Port
-		}
-		out = append(out, s)
-	}
-	if err := cur.Err(); err != nil {
-		retErr = err
-		return nil, nil, err
-	}
-	if read < limit {
+	if len(out) < limit {
 		return out, nil, nil
 	}
 	next, err := bson.Marshal(bson.D{{Key: "id", Value: last}})
@@ -1473,11 +1403,12 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		batch = DefaultCleanupBatchSize
 	}
 
-	cutoff := time.Now().Add(-maxAge)
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
 	// online = false only: a long-lived session is not stale no matter how long
 	// ago it logged in.
 	staleClients := bson.M{"online": false, "time_login": bson.M{"$lt": cutoff}}
-	staleSources := bson.M{"online": false, "time_offer": bson.M{"$lt": cutoff}}
+	staleSources := bson.M{"online": false, "time_offer": bson.M{"$lt": cutoff}, "client_hash": bson.M{"$ne": keptClientHash}}
 
 	// Every operation below takes its own deadline from opContext. The sweep used to
 	// share one m.cfg.Timeout across all of them, per-file recount loop included,
@@ -1534,6 +1465,20 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		}
 	}
 
+	// Before the deletes: afterwards the last name of a file is gone.
+	if opts.retains(maxAge) {
+		staleHashes := make(map[string]struct{}, len(hashes))
+		for _, h := range hashes {
+			staleHashes[string(h.([]byte))] = struct{}{}
+		}
+		for start := 0; start < len(affected); start += batch {
+			chunk := affected[start:min(start+batch, len(affected))]
+			if err := m.retainLastSources(chunk, cutoff, staleHashes, opts.retained); err != nil {
+				return result, err
+			}
+		}
+	}
+
 	for _, chunk := range chunks {
 		// online: false, like staleClients below: a client that reconnected since its
 		// hash was read has marked its sources online again, and they stay.
@@ -1575,6 +1520,17 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		return result, err
 	}
 	result.Sources += int(res.DeletedCount)
+	if expired, ok := opts.keptCutoff(now); ok {
+		if ctx, done, err = m.opAcquire(); err != nil {
+			return result, err
+		}
+		_, err = m.db.Collection("sources").DeleteMany(ctx,
+			bson.M{"client_hash": keptClientHash, "online": false, "time_offer": bson.M{"$lt": expired}})
+		done(err)
+		if err != nil {
+			return result, err
+		}
+	}
 
 	// Two round-trips per batch rather than per file, bounded by the same batch
 	// size the MySQL engine uses for its DELETEs.
@@ -1585,24 +1541,26 @@ func (m *MongoDBEngine) CleanupStale(maxAge time.Duration, opts CleanupOptions) 
 		}
 	}
 
-	if !opts.KeepZeroSourceFiles {
-		// time_offer < cutoff, not just sources = 0: a file an offer is writing right
-		// now also has sources = 0, between the offer's files upsert and its counter
-		// refresh, and deleting it then left the offer's source without a file —
-		// invisible to every search, which joins sources to files. The offer stamps
-		// time_offer before it writes any source, so a file past the cutoff has no
-		// offer in flight.
-		ctx, done, err = m.opAcquire()
-		if err != nil {
-			return result, err
-		}
-		res, err = m.db.Collection("files").DeleteMany(ctx, bson.M{"sources": 0, "time_offer": bson.M{"$lt": cutoff}})
-		done(err)
-		if err != nil {
-			return result, err
-		}
-		result.Files = int(res.DeletedCount)
+	// time_offer < cutoff, not just sources = 0: a file an offer is writing right
+	// now also has sources = 0, between the offer's files upsert and its counter
+	// refresh, and deleting it then left the offer's source without a file —
+	// invisible to every search, which joins sources to files. The offer stamps
+	// time_offer before it writes any source, so a file past the cutoff has no
+	// offer in flight.
+	if opts.KeepZeroSourceFiles {
+		result.Files, err = m.deleteSourcelessFiles(cutoff, batch)
+		return result, err
 	}
+	ctx, done, err = m.opAcquire()
+	if err != nil {
+		return result, err
+	}
+	res, err = m.db.Collection("files").DeleteMany(ctx, bson.M{"sources": 0, "time_offer": bson.M{"$lt": cutoff}})
+	done(err)
+	if err != nil {
+		return result, err
+	}
+	result.Files = int(res.DeletedCount)
 	return result, nil
 }
 
@@ -1822,7 +1780,9 @@ func (m *MongoDBEngine) staleClientHashes(ctx context.Context, filter bson.M) ([
 	}
 	hashes := make([]any, 0, len(docs))
 	for _, d := range docs {
-		hashes = append(hashes, d.Hash)
+		if !bytes.Equal(d.Hash, keptClientHash) {
+			hashes = append(hashes, d.Hash)
+		}
 	}
 	return hashes, nil
 }
@@ -1866,6 +1826,245 @@ func (m *MongoDBEngine) affectedFileKeys(ctx context.Context, staleSources bson.
 		keys = append(keys, fileKey{hash: d.ID.FileHash, size: d.ID.FileSize})
 	}
 	return keys, nil
+}
+
+// indexedSources reads the sources that stages select, each joined to its client, and
+// the _id of the last. The join comes after the stages, so a page reads its limit of
+// sources and one client each, through the unique clients.hash index.
+func (m *MongoDBEngine) indexedSources(ctx context.Context, stages ...bson.D) ([]IndexedSource, bson.RawValue, error) {
+	pipeline := append(mongo.Pipeline(stages), bson.D{{Key: "$lookup", Value: bson.M{
+		"from":         "clients",
+		"localField":   "client_hash",
+		"foreignField": "hash",
+		"as":           "client",
+	}}})
+	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
+		options.Aggregate().SetBatchSize(MaxBrowsePage+1))
+	if err != nil {
+		return nil, bson.RawValue{}, err
+	}
+	defer cur.Close(ctx)
+	out := make([]IndexedSource, 0, 256)
+	var last bson.RawValue
+	for cur.Next(ctx) {
+		var doc struct {
+			ID         bson.RawValue `bson:"_id"`
+			FileHash   []byte        `bson:"file_hash"`
+			FileSize   uint64        `bson:"file_size"`
+			ClientHash []byte        `bson:"client_hash"`
+			ClientED2K uint32        `bson:"client_ed2k"`
+			Name       string        `bson:"name"`
+			Type       string        `bson:"type"`
+			Title      string        `bson:"title"`
+			Artist     string        `bson:"artist"`
+			Album      string        `bson:"album"`
+			Runtime    uint32        `bson:"length"`
+			Bitrate    uint32        `bson:"bitrate"`
+			Codec      string        `bson:"codec"`
+			Online     bool          `bson:"online"`
+			Complete   bool          `bson:"complete"`
+			TimeOffer  time.Time     `bson:"time_offer"`
+			Client     []struct {
+				IDEd2K uint32 `bson:"id_ed2k"`
+				Port   uint16 `bson:"port"`
+			} `bson:"client"`
+		}
+		if err := cur.Decode(&doc); err != nil {
+			return nil, bson.RawValue{}, err
+		}
+		last = doc.ID
+		s := IndexedSource{
+			File: File{
+				Hash: doc.FileHash, Size: doc.FileSize, Name: doc.Name, Type: doc.Type,
+				Title: doc.Title, Artist: doc.Artist, Album: doc.Album,
+				Runtime: doc.Runtime, Bitrate: doc.Bitrate, Codec: doc.Codec,
+			},
+			ClientHash: doc.ClientHash,
+			ClientID:   doc.ClientED2K,
+			Online:     doc.Online,
+			TimeOffer:  doc.TimeOffer,
+		}
+		if doc.Complete {
+			s.File.Completed = 1
+		}
+		// Read the client's current id_ed2k and port from the joined client row so
+		// UpdateClient (firewall recheck HighID promotion) is never reverted by a stale
+		// sources.client_ed2k copy during Manticore reconcile.
+		if len(doc.Client) > 0 {
+			s.ClientID = doc.Client[0].IDEd2K
+			s.ClientPort = doc.Client[0].Port
+		}
+		out = append(out, s)
+	}
+	return out, last, cur.Err()
+}
+
+// retainLastSources finds the files among keys that this sweep would leave without a
+// source document and hands the last one to keptClientHash, dated when the file's last
+// source left. A file that has a kept document from an earlier time gets that one
+// re-dated. staleHashes are the clients the sweep deletes, with their offline sources.
+func (m *MongoDBEngine) retainLastSources(keys []fileKey, cutoff time.Time, staleHashes map[string]struct{}, retained func([]IndexedSource)) error {
+	hashes := make([]any, len(keys))
+	wanted := make(map[offerKey]struct{}, len(keys))
+	for i, key := range keys {
+		hashes[i] = key.hash
+		wanted[offerKey{hash: string(key.hash), size: key.size}] = struct{}{}
+	}
+	isKept := bson.M{"$eq": bson.A{"$client_hash", keptClientHash}}
+	ctx, done, err := m.opAcquire()
+	if err != nil {
+		return err
+	}
+	cur, err := m.db.Collection("sources").Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"file_hash": bson.M{"$in": hashes}}}},
+		{{Key: "$group", Value: bson.M{
+			"_id":    bson.M{"file_hash": "$file_hash", "file_size": "$file_size"},
+			"online": bson.M{"$sum": bson.M{"$cond": bson.A{"$online", 1, 0}}},
+			// Offline, but not for long enough: stays unless its client goes.
+			"recent": bson.M{"$push": bson.M{"$cond": bson.A{
+				bson.M{"$and": bson.A{
+					bson.M{"$not": bson.A{"$online"}},
+					bson.M{"$not": bson.A{isKept}},
+					bson.M{"$gte": bson.A{"$time_offer", cutoff}},
+				}}, "$client_hash", "$$REMOVE"}}},
+			"kept": bson.M{"$max": bson.M{"$cond": bson.A{isKept, "$_id", nil}}},
+			"last": bson.M{"$max": bson.M{"$cond": bson.A{isKept, nil, bson.D{
+				{Key: "at", Value: "$time_offer"}, {Key: "id", Value: "$_id"}}}}},
+		}}},
+		{{Key: "$match", Value: bson.M{"online": 0, "last": bson.M{"$ne": nil}}}},
+	}, options.Aggregate().SetBatchSize(mongoWholeResultBatch))
+	var groups []struct {
+		ID struct {
+			FileHash []byte `bson:"file_hash"`
+			FileSize uint64 `bson:"file_size"`
+		} `bson:"_id"`
+		Recent [][]byte `bson:"recent"`
+		Kept   any      `bson:"kept"`
+		Last   struct {
+			At time.Time `bson:"at"`
+			ID any       `bson:"id"`
+		} `bson:"last"`
+	}
+	if err == nil {
+		err = cur.All(ctx, &groups)
+	}
+	done(err)
+	if err != nil {
+		return fmt.Errorf("find last sources: %w", err)
+	}
+
+	var models []mongo.WriteModel
+	var ids bson.A
+	for _, g := range groups {
+		if _, ok := wanted[offerKey{hash: string(g.ID.FileHash), size: g.ID.FileSize}]; !ok {
+			continue
+		}
+		if slices.ContainsFunc(g.Recent, func(hash []byte) bool { _, stale := staleHashes[string(hash)]; return !stale }) {
+			continue
+		}
+		id := g.Kept
+		if id == nil {
+			id = g.Last.ID
+		}
+		ids = append(ids, id)
+		models = append(models, mongo.NewUpdateOneModel().
+			SetFilter(bson.M{"_id": id, "online": false}).
+			SetUpdate(bson.M{"$set": bson.M{"client_hash": keptClientHash, "client_ed2k": 0, "complete": false, "time_offer": g.Last.At}}))
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	ctx, done, err = m.opAcquire()
+	if err != nil {
+		return err
+	}
+	_, err = m.db.Collection("sources").BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
+	done(err)
+	if err != nil {
+		return fmt.Errorf("retain last sources: %w", err)
+	}
+	if retained == nil {
+		return nil
+	}
+	ctx, done, err = m.opAcquire()
+	if err != nil {
+		return err
+	}
+	stored, _, err := m.indexedSources(ctx,
+		bson.D{{Key: "$match", Value: bson.M{"_id": bson.M{"$in": ids}, "client_hash": keptClientHash}}})
+	done(err)
+	if err != nil {
+		return fmt.Errorf("read retained sources: %w", err)
+	}
+	retained(stored)
+	return nil
+}
+
+// deleteSourcelessFiles removes the files that count no source, have no kept source
+// document and were not offered since cutoff, reading batch files at a time.
+func (m *MongoDBEngine) deleteSourcelessFiles(cutoff time.Time, batch int) (int, error) {
+	total := 0
+	filter := bson.M{"sources": 0, "time_offer": bson.M{"$lt": cutoff}}
+	for {
+		ctx, done, err := m.opAcquire()
+		if err != nil {
+			return total, err
+		}
+		cur, err := m.db.Collection("files").Find(ctx, filter, options.Find().
+			SetSort(bson.D{{Key: "_id", Value: 1}}).SetLimit(int64(batch)).SetBatchSize(int32(batch+1)).
+			SetProjection(bson.M{"hash": 1, "size": 1}))
+		var docs []struct {
+			ID   any    `bson:"_id"`
+			Hash []byte `bson:"hash"`
+			Size uint64 `bson:"size"`
+		}
+		if err == nil {
+			err = cur.All(ctx, &docs)
+		}
+		done(err)
+		if err != nil || len(docs) == 0 {
+			return total, err
+		}
+		filter["_id"] = bson.M{"$gt": docs[len(docs)-1].ID}
+
+		hashes := make([]any, len(docs))
+		for i, d := range docs {
+			hashes[i] = d.Hash
+		}
+		if ctx, done, err = m.opAcquire(); err != nil {
+			return total, err
+		}
+		held, err := m.affectedFileKeys(ctx, bson.M{"file_hash": bson.M{"$in": hashes}}, nil)
+		done(err)
+		if err != nil {
+			return total, err
+		}
+		holds := make(map[offerKey]struct{}, len(held))
+		for _, key := range held {
+			holds[offerKey{hash: string(key.hash), size: key.size}] = struct{}{}
+		}
+		var gone bson.A
+		for _, d := range docs {
+			if _, ok := holds[offerKey{hash: string(d.Hash), size: d.Size}]; !ok {
+				gone = append(gone, d.ID)
+			}
+		}
+		if len(gone) > 0 {
+			if ctx, done, err = m.opAcquire(); err != nil {
+				return total, err
+			}
+			res, err := m.db.Collection("files").DeleteMany(ctx,
+				bson.M{"_id": bson.M{"$in": gone}, "sources": 0, "time_offer": bson.M{"$lt": cutoff}})
+			done(err)
+			if err != nil {
+				return total, err
+			}
+			total += int(res.DeletedCount)
+		}
+		if len(docs) < batch {
+			return total, nil
+		}
+	}
 }
 
 // addFilesChunk writes at most offerBatchSize files prepared by prepareOfferBatch.
@@ -2034,7 +2233,7 @@ func (m *MongoDBEngine) refreshFileCounters(keys []fileKey, src *counterSource, 
 	// 16 MB reply limit.
 	group := bson.M{
 		"_id":       bson.M{"file_hash": "$file_hash", "file_size": "$file_size"},
-		"sources":   bson.M{"$sum": 1},
+		"sources":   bson.M{"$sum": bson.M{"$cond": []any{bson.M{"$eq": []any{"$client_hash", keptClientHash}}, 0, 1}}},
 		"completed": bson.M{"$sum": bson.M{"$cond": []any{"$complete", 1, 0}}},
 	}
 	if mark != nil {
