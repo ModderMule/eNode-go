@@ -367,3 +367,22 @@ func decryptObfuscatedServerUDP(crypt *UDPCrypt, wire []byte) ([]byte, bool) {
 	}
 	return dec[5+padLen:], true
 }
+
+func TestStatusBarWarningPrefixesEachLine(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"", ""},
+		{"You have LowID.", "WARNING : You have LowID."},
+		{"a\n\nb", "WARNING : a\n\nWARNING : b"},
+		{"WARNING: kept", "WARNING: kept"},
+		{"ERROR : kept", "ERROR : kept"},
+		{"warning: lower", "WARNING : warning: lower"}, // client match is case-sensitive
+	}
+	for _, tc := range tests {
+		t.Logf("input: %q", tc.in)
+		got := statusBarWarning(tc.in)
+		t.Logf("output: %q", got)
+		if got != tc.want {
+			t.Errorf("statusBarWarning(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

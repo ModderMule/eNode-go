@@ -1644,7 +1644,7 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 		c.hasLowID = true
 		c.info.LowID = true
 		c.infoMu.Unlock()
-		c.sendServerMessage(c.server.tcp().MessageLowID)
+		c.sendServerMessage(statusBarWarning(c.server.tcp().MessageLowID))
 
 		// AddByAddress publishes this *tcpClient into a table other goroutines
 		// read. The address+port seed only affects LowID distribution; keying on
@@ -1924,6 +1924,24 @@ const (
 	msgSoftFileLimit = "WARNING : This server accepts %d shares per client. Some of your shares are ignored."
 	msgHardFileLimit = "ERROR : This server accepts at most %d shares per client. Closing the connection."
 )
+
+// statusBarWarning prefixes every line of message with "WARNING : " so both client trees
+// show it in the status bar + log instead of the server-info pane (same routing as
+// msgSoftFileLimit). Config text stays plain; a line already opening with WARNING or
+// ERROR (case-sensitive, as the clients match) is left alone.
+func statusBarWarning(message string) string {
+	if message == "" {
+		return ""
+	}
+	lines := strings.Split(message, "\n")
+	for i, line := range lines {
+		if line == "" || strings.HasPrefix(line, "WARNING") || strings.HasPrefix(line, "ERROR") {
+			continue
+		}
+		lines[i] = "WARNING : " + line
+	}
+	return strings.Join(lines, "\n")
+}
 
 // handleOfferFiles registers the files a client publishes, enforcing files.hardLimit
 // and files.softLimit (0 = unlimited).
