@@ -149,6 +149,9 @@ type TCPConfig struct {
 	// MaxConnectionsPerIP caps concurrent connections from one address (an IPv6 /64)
 	// across both listeners. A pointer so an explicit 0 (off) differs from absent.
 	MaxConnectionsPerIP *int `yaml:"maxConnectionsPerIP"`
+	// MaxDialBacks caps the login and recheck dial-backs in flight at once; past it
+	// a login gets a LowID without the test. A pointer so 0 (off) differs from absent.
+	MaxDialBacks *int `yaml:"maxDialBacks"`
 	// AllowLowIDs admits firewalled clients. Default true; a pointer so an explicit
 	// false differs from absent. An absent MinLowID or MaxLowID is the full range
 	// (ed2k.NewLowIDClients).
@@ -276,6 +279,20 @@ const DefaultMaxConnectionsPerIP = 32
 // MaxConnectionsPerIPOrDefault resolves tcp.maxConnectionsPerIP; 0 is off.
 func (c TCPConfig) MaxConnectionsPerIPOrDefault() int {
 	return intOrDefault(c.MaxConnectionsPerIP, DefaultMaxConnectionsPerIP)
+}
+
+// DefaultMaxDialBacks is the default of tcp.maxDialBacks: about 2,000 HighID tests a
+// second at the default 2 s connectionTimeout, more as most answer sooner, enough
+// for a reconnect burst of a large server while bounding the sockets it takes.
+const DefaultMaxDialBacks = 4096
+
+// MaxDialBacksOrDefault resolves tcp.maxDialBacks; 0 or less is off.
+func (c TCPConfig) MaxDialBacksOrDefault() int {
+	n := intOrDefault(c.MaxDialBacks, DefaultMaxDialBacks)
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 // FilesConfig caps how many files a single client may publish to this server.
@@ -964,8 +981,13 @@ type StorageConfig struct {
 // StorageGuardConfig is storage.guard. Zero or absent values take the defaults of
 // storage.GuardConfig. Read at startup.
 type StorageGuardConfig struct {
-	OpTimeoutMs      int `yaml:"opTimeoutMs"`
-	MaxPending       int `yaml:"maxPending"`
+	OpTimeoutMs int `yaml:"opTimeoutMs"`
+	MaxPending  int `yaml:"maxPending"`
+	// SlotWaitMs is how long an operation waits for a slot once maxPending are out,
+	// before it fails as busy; -1 fails at once. MaxWaiting caps the operations
+	// waiting at once.
+	SlotWaitMs       int `yaml:"slotWaitMs"`
+	MaxWaiting       int `yaml:"maxWaiting"`
 	FailureThreshold int `yaml:"failureThreshold"`
 	OpenSeconds      int `yaml:"openSeconds"`
 }
@@ -975,6 +997,8 @@ func (c StorageGuardConfig) GuardConfig() storage.GuardConfig {
 	return storage.GuardConfig{
 		OpTimeout:        time.Duration(c.OpTimeoutMs) * time.Millisecond,
 		MaxPending:       c.MaxPending,
+		SlotWait:         time.Duration(c.SlotWaitMs) * time.Millisecond,
+		MaxWaiting:       c.MaxWaiting,
 		FailureThreshold: c.FailureThreshold,
 		OpenFor:          time.Duration(c.OpenSeconds) * time.Second,
 	}

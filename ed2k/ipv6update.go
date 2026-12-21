@@ -123,7 +123,7 @@ func (c *tcpClient) handleIPv6Update(data *Buffer) {
 // runIPv6Probe dials addr back and applies the verdict, unless a newer update or
 // probe generation superseded this one or the session is gone.
 func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
-	reachable := c.server.isIPv6ReachableAt(c, addr)
+	reachable, dialed := c.server.isIPv6ReachableAt(c, addr)
 
 	// Hold storeMu only across the DB update so writeMu is never blocked behind
 	// remote DB latency; acquire writeMu briefly afterwards for the wire write.
@@ -140,7 +140,17 @@ func (c *tcpClient) runIPv6Probe(addr []byte, gen uint32) {
 		c.storeMu.Unlock()
 		return
 	}
-	c.v6Probed = true
+	if !dialed {
+		// Shed over tcp.maxDialBacks: nothing was learned, so the verdict stays as
+		// it was (a new address is held, unpublished), the dial is given back, and
+		// redialHeldIPv6 tries a held address again on a later status visit.
+		if c.v6Dials > 0 {
+			c.v6Dials--
+		}
+		reachable = c.info.IPv6Reachable
+	} else {
+		c.v6Probed = true
+	}
 	changed := c.info.IPv6Reachable != reachable
 	c.info.IPv6Reachable = reachable
 	c.identNoticePending = true

@@ -68,7 +68,7 @@ listener is closed and no client is disconnected.
 | `name`, `description`, `messageLogin`, `messageLowID` | new logins and status replies use them |
 | `logLevel`, `logFile` | |
 | `files.softLimit`, `files.hardLimit` | |
-| `tcp.loginTimeout`, `tcp.disconnectTimeout`, `tcp.connectionTimeout`, `tcp.maxConnectionsPerIP` | open connections pick up the new timeouts |
+| `tcp.loginTimeout`, `tcp.disconnectTimeout`, `tcp.connectionTimeout`, `tcp.maxConnectionsPerIP`, `tcp.maxDialBacks` | open connections pick up the new timeouts |
 | `udp.getSources`, `udp.getFiles` | |
 | `udp.rateLimitPerIPPerMinute` | an address keeps the budget it has left, capped at the new limit |
 | `udp.botDetection.*` | the list of flagged addresses is kept |

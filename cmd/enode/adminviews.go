@@ -372,6 +372,8 @@ func (v *adminViews) Blocks() []admin.BlockRow {
 		{Reason: "UDP rate limit", Count: rt.RateLimited, What: "UDP searches and source requests over udp.rateLimitPerIPPerMinute"},
 		{Reason: "Banned login", Count: rt.BannedLogins, What: "logins from a banned user hash or address"},
 		{Reason: "Database unavailable", Count: rt.StorageLogins, What: "logins refused while storage.guard held the database circuit open"},
+		{Reason: "Database busy", Count: rt.StorageBusyLogins, What: "logins refused because no database slot came free within storage.guard.slotWaitMs"},
+		{Reason: "Dial-back shed", Count: rt.DialBackShed, What: "dial-backs not run over tcp.maxDialBacks: the login got a LowID untested, a recheck or IPv6 address stayed as it was"},
 		{Reason: "Offer over hard limit", Count: rt.HardLimit, What: "OP_OFFERFILES packets declaring files.hardLimit records or more; the client is disconnected"},
 		{Reason: "Offer over v1 batch", Count: rt.OfferOverBatch, What: "OFFERFILES v1 packets declaring more than files.offerFilesV1.batchMax records; not indexed, the client stays connected"},
 		{Reason: "Offer paced (v1)", Count: rt.OfferPaced, What: "OFFERFILES v1 packets that arrived early and were held until due (observed, not blocked)"},
@@ -590,8 +592,9 @@ func manticoreFacts(mc config.ManticoreConfig, engine storage.Engine) []admin.Ke
 
 // guardFact describes a storage guard (docs/storage-guard.md) in one line.
 func guardFact(g storage.GuardStatus) string {
-	text := fmt.Sprintf("%s, %d pending, %s opened, %s refused, %s timed out", g.State, g.Pending,
-		groupDigits(g.Opened), groupDigits(g.Rejected), groupDigits(g.Timeouts))
+	text := fmt.Sprintf("%s, %d pending, %d waiting, %s opened, %s refused, %s timed out, %s waited for a slot (%s in vain)",
+		g.State, g.Pending, g.Waiting, groupDigits(g.Opened), groupDigits(g.Rejected), groupDigits(g.Timeouts),
+		groupDigits(g.Waited), groupDigits(g.WaitTimeouts))
 	if g.State != storage.GuardClosed {
 		text += ", open since " + admin.FormatTime(g.OpenSince)
 	}

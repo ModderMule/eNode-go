@@ -43,8 +43,12 @@ type TCPRuntimeConfig struct {
 	// LoginTimeout bounds the time from accept to a completed login, however the
 	// bytes trickle in; zero leaves only DisconnectTimeout. MaxConnsPerIP caps
 	// concurrent connections per address (IPv6 per /64); zero is unlimited.
-	LoginTimeout         time.Duration
-	MaxConnsPerIP        int
+	LoginTimeout  time.Duration
+	MaxConnsPerIP int
+	// MaxDialBacks caps the dial-backs (IPv4 HighID test, IPv6 reachability) in
+	// flight at once; zero is unlimited. Past it a login gets a LowID at once and an
+	// IPv6 address is held for a later dial. See acquireDialBack.
+	MaxDialBacks         int
 	ServerStatusInterval time.Duration
 	// CounterCacheTTL bounds how stale the advertised client/file counts may be.
 	// Zero uses defaultCounterCacheTTL.
@@ -184,6 +188,8 @@ type ServerRuntime struct {
 	// connsPerIP counts open TCP connections per addressKey, for MaxConnsPerIP.
 	connsMu    sync.Mutex
 	connsPerIP map[string]int
+	// dialBacks counts dial-backs in flight, for MaxDialBacks.
+	dialBacks atomic.Int64
 	// sessionsMu guards sessionsByHash, which indexes logged-in connections by user hash
 	// so a PR_NAT keepalive can extend the matching eD2K session's idle deadline. Keyed on
 	// hash rather than ID because that is what the NAT registry knows; the LowIDs table is
@@ -1606,10 +1612,13 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 	// races nothing. Only started when an actual dial is needed; with probing
 	// turned off the address is trusted as reachable.
 	needV6Probe := c.v6ProbeRequired(len(v6Bytes))
-	var v6ProbeResult chan bool
+	var v6ProbeResult chan v6Verdict
 	if needV6Probe {
-		v6ProbeResult = make(chan bool, 1)
-		go func() { v6ProbeResult <- c.server.isIPv6Reachable(c) }()
+		v6ProbeResult = make(chan v6Verdict, 1)
+		go func() {
+			reachable, dialed := c.server.isIPv6Reachable(c)
+			v6ProbeResult <- v6Verdict{reachable: reachable, dialed: dialed}
+		}()
 	}
 
 	// A client whose observed IPv4 cannot be expressed as an ed2k HighID is forced
@@ -1666,7 +1675,13 @@ func (c *tcpClient) handleLoginRequest(data *Buffer) {
 	if c.server.publishV6Sources() && len(v6Bytes) == 16 {
 		reachable := true
 		if needV6Probe {
-			reachable = <-v6ProbeResult
+			verdict := <-v6ProbeResult
+			reachable = verdict.reachable
+			// A dial-back shed over tcp.maxDialBacks leaves the address held
+			// (not probed), for redialHeldIPv6 to try on a later status visit.
+			if !verdict.dialed {
+				needV6Probe = false
+			}
 		}
 		c.infoMu.Lock()
 		c.info.IPv6Reachable = reachable
@@ -1701,7 +1716,22 @@ func (c *tcpClient) handShake() {
 	defer c.server.beginHandshake(hash)()
 	storeID, err := c.server.Storage.Connect(c.snapshotInfo())
 	if err != nil {
-		logging.Warnf("storage connect failed remote=%s err=%v", c.remoteHost(), err)
+		// Busy (no slot within storage.guard.slotWaitMs) or unavailable (the circuit
+		// opened meanwhile): the client is told to come back, as at the login gate,
+		// and nothing more is asked of the database for this login.
+		// Debug only for these: a burst refuses thousands of logins at once.
+		switch {
+		case errors.Is(err, storage.ErrStorageBusy):
+			c.server.blocks.storageBusyLogins.Add(1)
+			c.sendServerMessage(msgStorageBusy)
+			logging.Debugf("storage connect refused remote=%s: database busy", c.remoteHost())
+		case errors.Is(err, storage.ErrStorageUnavailable):
+			c.server.blocks.storageLogins.Add(1)
+			c.sendServerMessage(msgStorageUnavailable)
+			logging.Debugf("storage connect refused remote=%s: database unavailable", c.remoteHost())
+		default:
+			logging.Warnf("storage connect failed remote=%s err=%v", c.remoteHost(), err)
+		}
 		c.closeWithReason(fmt.Sprintf("storage-connect-failed: %v", err))
 		return
 	}
@@ -2907,12 +2937,35 @@ func (s *ServerRuntime) isFirewalled(client *tcpClient) bool {
 	return s.isFirewalledAt(client, client.snapshotInfo().Port)
 }
 
-// isFirewalledAt is isFirewalled against port instead of the session's own.
+// isFirewalledAt is isFirewalled against port instead of the session's own. Past
+// tcp.maxDialBacks nothing is dialed and the answer is firewalled: a login gets a
+// LowID at once, a recheck leaves the session as it is.
 func (s *ServerRuntime) isFirewalledAt(client *tcpClient, port uint16) bool {
+	release, ok := s.acquireDialBack(client, "tcp4")
+	if !ok {
+		return true
+	}
+	defer release()
 	if s.firewallProbe != nil {
 		return s.firewallProbe(client)
 	}
 	return s.probeFirewalled(client, port)
+}
+
+// acquireDialBack takes one of tcp.maxDialBacks dial-back slots. Without one the
+// dial is shed, counted on the admin Blocks tab, and ok is false. Each dial-back
+// holds a socket for up to connectionTimeout, so the cap also bounds the open files
+// they take in a reconnect burst (cmd/enode/socketlimits.go reserves them).
+func (s *ServerRuntime) acquireDialBack(client *tcpClient, network string) (release func(), ok bool) {
+	limit := int64(s.tcp().MaxDialBacks)
+	if n := s.dialBacks.Add(1); limit > 0 && n > limit {
+		s.dialBacks.Add(-1)
+		s.blocks.dialBackShed.Add(1)
+		logging.Debugf("dial-back shed remote=%s network=%s: %d in flight (tcp.maxDialBacks)",
+			client.remoteHost(), network, limit)
+		return nil, false
+	}
+	return func() { s.dialBacks.Add(-1) }, true
 }
 
 func isNonFallbackProbeError(err error) bool {
@@ -2946,12 +2999,18 @@ func (s *ServerRuntime) probeFirewalled(client *tcpClient, port uint16) bool {
 }
 
 // isIPv6Reachable returns the IPv6 dial-back verdict, through the test hook when
-// one is set.
-func (s *ServerRuntime) isIPv6Reachable(client *tcpClient) bool {
-	if s.ipv6Probe != nil {
-		return s.ipv6Probe(client)
+// one is set. dialed is false when the dial was shed over tcp.maxDialBacks: then
+// reachable is false and says nothing about the address.
+func (s *ServerRuntime) isIPv6Reachable(client *tcpClient) (reachable, dialed bool) {
+	release, ok := s.acquireDialBack(client, "tcp6")
+	if !ok {
+		return false, false
 	}
-	return s.probeIPv6Reachable(client)
+	defer release()
+	if s.ipv6Probe != nil {
+		return s.ipv6Probe(client), true
+	}
+	return s.probeIPv6Reachable(client), true
 }
 
 // probeIPv6Reachable dials the client's advertised public IPv6 and completes a
@@ -2969,11 +3028,16 @@ func (s *ServerRuntime) probeIPv6Reachable(client *tcpClient) bool {
 
 // isIPv6ReachableAt is isIPv6Reachable for addr rather than the session's current
 // address: OP_IPV6_UPDATE dials the address it was given, whatever comes after.
-func (s *ServerRuntime) isIPv6ReachableAt(client *tcpClient, addr []byte) bool {
-	if s.ipv6Probe != nil {
-		return s.ipv6Probe(client)
+func (s *ServerRuntime) isIPv6ReachableAt(client *tcpClient, addr []byte) (reachable, dialed bool) {
+	release, ok := s.acquireDialBack(client, "tcp6")
+	if !ok {
+		return false, false
 	}
-	return s.probeIPv6ReachableAt(client, addr)
+	defer release()
+	if s.ipv6Probe != nil {
+		return s.ipv6Probe(client), true
+	}
+	return s.probeIPv6ReachableAt(client, addr), true
 }
 
 // probeIPv6ReachableAt is probeIPv6Reachable against addr.
@@ -4556,4 +4620,11 @@ func (c *tcpClient) allowTCPSearch() bool {
 	}
 	c.searchWinCnt++
 	return true
+}
+
+// v6Verdict is the login's concurrent IPv6 dial-back: dialed is false when it was
+// shed over tcp.maxDialBacks.
+type v6Verdict struct {
+	reachable bool
+	dialed    bool
 }

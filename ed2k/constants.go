@@ -661,3 +661,7 @@ const (
 // database stopped answering (storage.guard). Without it the client sees a server
 // that drops it for no stated reason.
 const msgStorageUnavailable = "ERROR : The server's database is temporarily unavailable. Please try again in a few minutes."
+
+// msgStorageBusy is the server message of a login refused because the database was
+// busy: no slot came free within storage.guard.slotWaitMs, as in a reconnect burst.
+const msgStorageBusy = "ERROR : The server is busy. Please try again in a minute."

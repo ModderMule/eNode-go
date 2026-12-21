@@ -19,7 +19,8 @@ import (
 var ErrStorageUnavailable = errors.New("storage: database unavailable")
 
 // ErrStorageBusy is the answer of a guarded engine when MaxPending operations are
-// already running or waiting for a connection.
+// already running or waiting for a connection, and no slot came free within
+// SlotWait (or MaxWaiting callers were already waiting for one).
 var ErrStorageBusy = errors.New("storage: too many database operations pending")
 
 // GuardConfig bounds how a database engine (mysql, mongodb) or the Manticore index
@@ -29,9 +30,17 @@ var ErrStorageBusy = errors.New("storage: too many database operations pending")
 type GuardConfig struct {
 	// OpTimeout bounds one operation, its wait for a pooled connection included.
 	OpTimeout time.Duration
-	// MaxPending is how many operations may run or wait at once. One more fails at
-	// once with ErrStorageBusy instead of queueing.
+	// MaxPending is how many operations may run or wait for a pooled connection at
+	// once. One more waits up to SlotWait for a slot, then fails with ErrStorageBusy.
 	MaxPending int
+	// SlotWait is how long an operation waits for a slot when MaxPending are out.
+	// The wait is in process: nothing is sent to the database until a slot is free,
+	// and an operation whose circuit opens meanwhile fails without running.
+	// Negative turns the wait off (fail at once).
+	SlotWait time.Duration
+	// MaxWaiting is how many operations may wait for a slot at once. One more fails
+	// at once with ErrStorageBusy.
+	MaxWaiting int
 	// FailureThreshold is how many operations in a row must time out or lose their
 	// connection before the circuit opens.
 	FailureThreshold int
@@ -44,6 +53,8 @@ type GuardConfig struct {
 const (
 	DefaultGuardOpTimeout        = 10 * time.Second
 	DefaultGuardMaxPending       = 256
+	DefaultGuardSlotWait         = 1 * time.Second
+	DefaultGuardMaxWaiting       = 1024
 	DefaultGuardFailureThreshold = 5
 	DefaultGuardOpenFor          = 15 * time.Second
 )
@@ -55,6 +66,12 @@ func (c GuardConfig) withDefaults() GuardConfig {
 	}
 	if c.MaxPending <= 0 {
 		c.MaxPending = DefaultGuardMaxPending
+	}
+	if c.SlotWait == 0 {
+		c.SlotWait = DefaultGuardSlotWait
+	}
+	if c.MaxWaiting <= 0 {
+		c.MaxWaiting = DefaultGuardMaxWaiting
 	}
 	if c.FailureThreshold <= 0 {
 		c.FailureThreshold = DefaultGuardFailureThreshold
@@ -79,17 +96,22 @@ type GuardStatus struct {
 	// the next operation may be the probe.
 	Available bool
 	State     string
-	// Pending is how many operations run or wait now.
+	// Pending is how many operations hold a slot now; Waiting how many wait for one.
 	Pending int
+	Waiting int
 	// Failures is the current run of failed operations.
 	Failures int
 	// Opened, Rejected and Timeouts count since start: circuits opened, operations
-	// refused (open circuit or MaxPending), operations that ran out of time.
-	Opened    uint64
-	Rejected  uint64
-	Timeouts  uint64
-	OpenSince time.Time
-	LastError string
+	// refused (open circuit, MaxPending or MaxWaiting), operations that ran out of
+	// time. Waited counts operations that had to wait for a slot, WaitTimeouts those
+	// whose wait ended without one (also counted in Rejected).
+	Opened       uint64
+	Rejected     uint64
+	Timeouts     uint64
+	Waited       uint64
+	WaitTimeouts uint64
+	OpenSince    time.Time
+	LastError    string
 }
 
 // GuardReporter is implemented by an engine with a guard in front of its database.
@@ -107,8 +129,9 @@ func StoreAvailable(engine Engine) bool {
 	return true
 }
 
-// dbGuard is a circuit breaker with a cap on pending operations. acquire never
-// blocks: past MaxPending, or with the circuit open, it fails at once.
+// dbGuard is a circuit breaker with a cap on pending operations. With the circuit
+// open acquire fails at once; past MaxPending it waits up to SlotWait for a slot,
+// at most MaxWaiting callers at a time, and fails with ErrStorageBusy after.
 //
 // The circuit opens after FailureThreshold operations in a row timed out or lost
 // their connection. While open, everything is refused for OpenFor; then one
@@ -120,8 +143,14 @@ type dbGuard struct {
 	cfg      GuardConfig
 	isOutage func(error) bool
 	slots    chan struct{}
+	// waiting counts callers in the slot wait.
+	waiting atomic.Int64
 
-	mu        sync.Mutex
+	mu sync.Mutex
+	// tripped is closed when the circuit opens, waking every caller in the slot
+	// wait so it fails instead of running against a database that stopped
+	// answering. A new one is made when the circuit closes.
+	tripped   chan struct{}
 	failures  int
 	open      bool
 	openUntil time.Time
@@ -129,9 +158,11 @@ type dbGuard struct {
 	probing   bool
 	lastError string
 
-	opened   atomic.Uint64
-	rejected atomic.Uint64
-	timeouts atomic.Uint64
+	opened       atomic.Uint64
+	rejected     atomic.Uint64
+	timeouts     atomic.Uint64
+	waited       atomic.Uint64
+	waitTimeouts atomic.Uint64
 }
 
 // newDBGuard returns a guard named name for logs. isOutage tells an error that
@@ -142,7 +173,8 @@ func newDBGuard(name string, cfg GuardConfig, isOutage func(error) bool) *dbGuar
 	if isOutage == nil {
 		isOutage = func(error) bool { return false }
 	}
-	return &dbGuard{name: name, cfg: cfg, isOutage: isOutage, slots: make(chan struct{}, cfg.MaxPending)}
+	return &dbGuard{name: name, cfg: cfg, isOutage: isOutage, slots: make(chan struct{}, cfg.MaxPending),
+		tripped: make(chan struct{})}
 }
 
 // Status returns a snapshot of the guard.
@@ -150,15 +182,18 @@ func (g *dbGuard) Status() GuardStatus {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	st := GuardStatus{
-		Name:      g.name,
-		Available: !g.open,
-		State:     GuardClosed,
-		Pending:   len(g.slots),
-		Failures:  g.failures,
-		Opened:    g.opened.Load(),
-		Rejected:  g.rejected.Load(),
-		Timeouts:  g.timeouts.Load(),
-		LastError: g.lastError,
+		Name:         g.name,
+		Available:    !g.open,
+		State:        GuardClosed,
+		Pending:      len(g.slots),
+		Waiting:      int(g.waiting.Load()),
+		Failures:     g.failures,
+		Opened:       g.opened.Load(),
+		Rejected:     g.rejected.Load(),
+		Timeouts:     g.timeouts.Load(),
+		Waited:       g.waited.Load(),
+		WaitTimeouts: g.waitTimeouts.Load(),
+		LastError:    g.lastError,
 	}
 	if g.open {
 		st.State = GuardOpen
@@ -193,7 +228,7 @@ func (g *dbGuard) acquireFrom(parent context.Context, timeout time.Duration) (ct
 	if err := parent.Err(); err != nil {
 		return nil, nil, err
 	}
-	probe, err := g.admit()
+	probe, tripped, err := g.admit()
 	if err != nil {
 		g.rejected.Add(1)
 		return nil, nil, err
@@ -201,11 +236,17 @@ func (g *dbGuard) acquireFrom(parent context.Context, timeout time.Duration) (ct
 	select {
 	case g.slots <- struct{}{}:
 	default:
+		// The probe of a half-open circuit does not wait: a full pool means the
+		// database is not back to normal yet.
 		if probe {
 			g.endProbe(false, ErrStorageBusy)
+			g.rejected.Add(1)
+			return nil, nil, ErrStorageBusy
 		}
-		g.rejected.Add(1)
-		return nil, nil, ErrStorageBusy
+		if err := g.waitSlot(parent, tripped); err != nil {
+			g.rejected.Add(1)
+			return nil, nil, err
+		}
 	}
 	var cancel context.CancelFunc
 	switch {
@@ -263,18 +304,56 @@ func (g *dbGuard) contextFrom(parent context.Context, timeout time.Duration) (co
 }
 
 // admit decides whether an operation may start, and whether it is the probe of an
-// open circuit.
-func (g *dbGuard) admit() (probe bool, err error) {
+// open circuit. tripped is the channel closed when the circuit next opens.
+func (g *dbGuard) admit() (probe bool, tripped <-chan struct{}, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.open {
-		return false, nil
+		return false, g.tripped, nil
 	}
 	if g.probing || time.Now().Before(g.openUntil) {
-		return false, ErrStorageUnavailable
+		return false, nil, ErrStorageUnavailable
 	}
 	g.probing = true
-	return true, nil
+	return true, g.tripped, nil
+}
+
+// waitSlot waits up to SlotWait for a slot after MaxPending were out. Nothing
+// reaches the database meanwhile. It fails with ErrStorageBusy when the wait is off,
+// MaxWaiting callers already wait or no slot came free in time; with
+// ErrStorageUnavailable when the circuit opened meanwhile (the slot taken is given
+// back, so no operation runs against a database that stopped answering); and with
+// the parent's error when the caller gave up.
+func (g *dbGuard) waitSlot(parent context.Context, tripped <-chan struct{}) error {
+	if g.cfg.SlotWait < 0 {
+		return ErrStorageBusy
+	}
+	if g.waiting.Add(1) > int64(g.cfg.MaxWaiting) {
+		g.waiting.Add(-1)
+		return ErrStorageBusy
+	}
+	defer g.waiting.Add(-1)
+	g.waited.Add(1)
+	timer := time.NewTimer(g.cfg.SlotWait)
+	defer timer.Stop()
+	select {
+	case g.slots <- struct{}{}:
+	case <-tripped:
+		return ErrStorageUnavailable
+	case <-parent.Done():
+		return parent.Err()
+	case <-timer.C:
+		g.waitTimeouts.Add(1)
+		return ErrStorageBusy
+	}
+	// A slot and the circuit opening can be ready at once; select picks either.
+	select {
+	case <-tripped:
+		<-g.slots
+		return ErrStorageUnavailable
+	default:
+		return nil
+	}
 }
 
 // record books the outcome of a finished operation.
@@ -317,6 +396,7 @@ func (g *dbGuard) endProbe(ok bool, err error) {
 	if ok {
 		down := time.Since(g.openSince).Round(time.Second)
 		g.open, g.failures = false, 0
+		g.tripped = make(chan struct{})
 		logging.Infof("%s: database answers again, accepting work (unavailable for %s)", g.name, down)
 		return
 	}
@@ -330,6 +410,7 @@ func (g *dbGuard) trip(now time.Time) {
 	g.openSince = now
 	g.openUntil = now.Add(g.cfg.OpenFor)
 	g.opened.Add(1)
+	close(g.tripped)
 	logging.Warnf("%s: %d operations in a row failed (last: %s); refusing work, probing again every %s",
 		g.name, g.failures, g.lastError, g.cfg.OpenFor)
 }

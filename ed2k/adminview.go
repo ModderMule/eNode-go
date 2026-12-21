@@ -68,6 +68,12 @@ type PeerView struct {
 type BlockStats struct {
 	// StorageLogins is logins refused because the database did not answer.
 	StorageLogins uint64
+	// StorageBusyLogins is logins refused because no database slot came free
+	// within storage.guard.slotWaitMs.
+	StorageBusyLogins uint64
+	// DialBackShed is dial-backs not run over tcp.maxDialBacks: a login given a
+	// LowID without the test, a recheck or IPv6 address left as it was.
+	DialBackShed uint64
 	// RateLimited is UDP searches and source requests over the per-address budget.
 	RateLimited uint64
 	// ConnLimit is TCP connections over tcp.maxConnectionsPerIP.
@@ -103,8 +109,11 @@ type blockCounters struct {
 	bannedLogins atomic.Uint64
 	// storageLogins counts logins refused while the database circuit was open.
 	storageLogins atomic.Uint64
-	hardLimit     atomic.Uint64
-	bots          atomic.Uint64
+	// storageBusyLogins and dialBackShed back the BlockStats fields of the same name.
+	storageBusyLogins atomic.Uint64
+	dialBackShed      atomic.Uint64
+	hardLimit         atomic.Uint64
+	bots              atomic.Uint64
 	// offerOverBatch and offerPaced are OFFERFILES v1 sessions' packets over the
 	// advertised batch size, and packets that arrived early and were held.
 	offerOverBatch atomic.Uint64
@@ -199,14 +208,16 @@ func (s *ServerRuntime) GossipPeers() []PeerView {
 // BlockStats returns the runtime's refusal counters.
 func (s *ServerRuntime) BlockStats() BlockStats {
 	st := BlockStats{
-		RateLimited:    s.blocks.rateLimited.Load(),
-		ConnLimit:      s.blocks.connLimit.Load(),
-		BannedLogins:   s.blocks.bannedLogins.Load(),
-		StorageLogins:  s.blocks.storageLogins.Load(),
-		HardLimit:      s.blocks.hardLimit.Load(),
-		OfferOverBatch: s.blocks.offerOverBatch.Load(),
-		OfferPaced:     s.blocks.offerPaced.Load(),
-		Bots:           s.blocks.bots.Load(),
+		RateLimited:       s.blocks.rateLimited.Load(),
+		ConnLimit:         s.blocks.connLimit.Load(),
+		BannedLogins:      s.blocks.bannedLogins.Load(),
+		StorageLogins:     s.blocks.storageLogins.Load(),
+		StorageBusyLogins: s.blocks.storageBusyLogins.Load(),
+		DialBackShed:      s.blocks.dialBackShed.Load(),
+		HardLimit:         s.blocks.hardLimit.Load(),
+		OfferOverBatch:    s.blocks.offerOverBatch.Load(),
+		OfferPaced:        s.blocks.offerPaced.Load(),
+		Bots:              s.blocks.bots.Load(),
 	}
 	st.HolePunchSent = s.blocks.holePunchSent.Load()
 	st.HolePunchRefused = s.blocks.holePunchRefused.Load()

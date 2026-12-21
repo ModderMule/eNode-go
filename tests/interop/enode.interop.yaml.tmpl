@@ -43,6 +43,7 @@ tcp:
   # Concurrent connections per address (IPv6 /64); 0 = off. Every interop client
   # connects from loopback, so the cap stays out of the way.
   maxConnectionsPerIP: 0
+  maxDialBacks: 4096
   allowLowIDs: true
   minLowID: 1
   maxLowID: 16777215

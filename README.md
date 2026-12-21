@@ -188,6 +188,7 @@ tcp:
   disconnectTimeout: 3600    # Idle disconnect timeout (s)
   loginTimeout: 60           # Seconds from accept to a completed login, not extended by traffic
   maxConnectionsPerIP: 32    # Concurrent connections per address (IPv6 /64), both TCP ports; 0 = off
+  maxDialBacks: 4096         # Login dial-backs in flight; past it a login gets a LowID at once; 0 = off (docs/reconnect-storms.md)
   allowLowIDs: true          # Allow LowID clients
   minLowID: 1                # Minimum allocated LowID
   maxLowID: 16777215         # Maximum allocated LowID
@@ -278,7 +279,9 @@ storage:
     compress: true           # gzip the gob; the reader detects either form
   guard:                     # Fail-fast for mysql, mongodb and Manticore (docs/storage-guard.md)
     opTimeoutMs: 10000       # Deadline of one statement, pool wait included (mysql, mongodb)
-    maxPending: 256          # Operations running or waiting at once; one more fails at once
+    maxPending: 256          # Operations running or waiting for a pooled connection at once
+    slotWaitMs: 1000         # Past maxPending, wait this long for a slot (no query meanwhile), then fail as busy; -1 = fail at once
+    maxWaiting: 1024         # Operations waiting for a slot at once; one more fails at once
     failureThreshold: 5      # Timeouts / lost connections in a row that open the circuit
     openSeconds: 15          # Open circuit refuses work (and logins) this long, then probes
   mysql:

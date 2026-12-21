@@ -346,6 +346,7 @@ func buildRuntimeConfigs(cfg config.Config, d bootDerived) (ed2k.TCPRuntimeConfi
 		DisconnectTimeout: time.Duration(cfg.TCP.DisconnectTimeout) * time.Second,
 		LoginTimeout:      time.Duration(cfg.TCP.LoginTimeout) * time.Second,
 		MaxConnsPerIP:     cfg.TCP.MaxConnectionsPerIPOrDefault(),
+		MaxDialBacks:      cfg.TCP.MaxDialBacksOrDefault(),
 		AllowLowIDs:       cfg.TCP.AllowLowIDsOrDefault(),
 		SupportCrypt:      cfg.SupportCrypt,
 		MinLowID:          cfg.TCP.MinLowID,

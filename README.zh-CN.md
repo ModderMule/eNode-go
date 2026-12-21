@@ -118,6 +118,7 @@ tcp:
   disconnectTimeout: 3600    # 空闲断开超时（秒）
   loginTimeout: 60           # 从接受连接到完成登录的秒数，不因收到数据而延长
   maxConnectionsPerIP: 32    # 每个地址（IPv6 按 /64）在两个 TCP 端口上的并发连接上限；0 = 关闭
+  maxDialBacks: 4096         # 同时进行的登录回拨上限；超出时登录立即获得 LowID；0 = 关闭（docs/reconnect-storms.md）
   allowLowIDs: true          # 是否允许 LowID 客户端
   minLowID: 1                # LowID 分配最小值
   maxLowID: 16777215         # LowID 分配最大值
@@ -208,7 +209,9 @@ storage:
     compress: true           # 对 gob 进行 gzip 压缩；读取时自动识别两种格式
   guard:                     # mysql、mongodb 与 Manticore 的快速失败（docs/storage-guard.md）
     opTimeoutMs: 10000       # 单条语句的截止时间，含等待连接池（mysql、mongodb）
-    maxPending: 256          # 同时运行或等待的操作数上限；超出者立即失败
+    maxPending: 256          # 同时运行或等待连接池的操作数上限
+    slotWaitMs: 1000         # 超过 maxPending 后最多等待空位的毫秒数（等待期间不发查询），之后以繁忙失败；-1 = 立即失败
+    maxWaiting: 1024         # 同时等待空位的操作数上限；超出者立即失败
     failureThreshold: 5      # 连续超时/断连多少次后断路器打开
     openSeconds: 15          # 断路器打开期间拒绝一切操作（及登录）的时长，之后放行一次探测
   mysql:

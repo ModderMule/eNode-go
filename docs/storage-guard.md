@@ -6,9 +6,10 @@ ed3k index and accounts on them included, and another in front of the Manticore 
 
 1. It gives **every operation a deadline** (`opTimeoutMs`), and that deadline includes
    the wait for a pooled connection.
-2. It **caps the operations in flight** (`maxPending`). Past the cap, an operation fails
-   at once with `storage: too many database operations pending` instead of joining a
-   queue.
+2. It **caps the operations in flight** (`maxPending`). Past the cap, an operation waits
+   up to `slotWaitMs` for a slot, at most `maxWaiting` of them at once, and then fails
+   with `storage: too many database operations pending` (see
+   [Waiting for a slot](#waiting-for-a-slot)).
 3. It runs a **circuit breaker**. After `failureThreshold` operations in a row time out or
    lose their connection, the circuit opens. While it is open, every operation fails at
    once with `storage: database unavailable`. After `openSeconds`, one operation goes
@@ -48,7 +49,40 @@ The MongoDB engine passes no errors to the guard, so its outcomes come from the
 deadline alone. That is enough here: while no server is reachable, the driver's server
 selection waits until the operation's deadline runs out.
 
-A rejection by the guard (open circuit or `maxPending`) is not itself a failure.
+A rejection by the guard (open circuit, `maxPending` or `maxWaiting`, a slot wait that
+ran out) is not itself a failure.
+
+## Waiting for a slot
+
+A reconnect burst, after a crash, a reboot or a restart without the
+[handover](server-handoff.md), sends thousands of logins and their file offers to the
+database within seconds. A healthy but busy database can then have all `maxPending`
+slots out for a moment. Failing at once would close a login (`storage-connect-failed`)
+or drop the rest of a file offer only because it arrived a few milliseconds too early.
+So an operation past the cap waits for a slot instead, briefly:
+
+- The wait is **in process**: a waiter sends nothing to the database. It runs its
+  operation only once it holds a slot, so waiting clients add no load.
+- It is **short**: `slotWaitMs`, 1 s by default. A database that stays saturated
+  longer is overloaded, and failing is the right answer.
+- It is **capped**: at most `maxWaiting` operations wait at once; one more fails at once.
+- An **open circuit ends it**: when the circuit opens, every waiter fails at once with
+  `storage: database unavailable` and none runs, so no queries pile onto a database
+  that stopped answering. A slot taken in the same instant is given back unused.
+- A caller whose own deadline ends stops waiting.
+- The probe of a half-open circuit never waits.
+
+A login whose `Connect` still finds no slot is told
+
+```
+ERROR : The server is busy. Please try again in a minute.
+```
+
+and closed, with no further storage call. eMule reconnects on its own. A file offer
+that finds no slot stops at that chunk, as before; the client's next offer (or its
+next login) sends the files again.
+
+`slotWaitMs: -1` turns the wait off and restores the fail-at-once behaviour.
 
 ## Where it applies
 
@@ -83,7 +117,9 @@ operation between them, to open the circuit.
 storage:
   guard:
     opTimeoutMs: 10000       # deadline of one statement (mysql) or call (mongodb), its wait for a pooled connection included
-    maxPending: 256          # operations running or waiting at once; one more fails at once
+    maxPending: 256          # operations running or waiting for a pooled connection at once
+    slotWaitMs: 1000         # past maxPending, wait this long for a slot (no query is sent meanwhile), then fail as busy; -1 fails at once
+    maxWaiting: 1024         # operations waiting for a slot at once; one more fails at once
     failureThreshold: 5      # timeouts / lost connections in a row that open the circuit
     openSeconds: 15          # an open circuit refuses all work this long, then lets one probe through
 ```
@@ -96,7 +132,8 @@ Zero or missing values take the defaults shown. The section is read at startup.
   sooner.
 - Each pool connection carries one operation at a time, and each operation lasts at most
   `opTimeoutMs`. So `maxPending` bounds the backlog to roughly
-  `maxPending / connections × opTimeoutMs` of waiting work.
+  `maxPending / connections × opTimeoutMs` of waiting work. Slot waiters come on top,
+  but each waits at most `slotWaitMs` and holds no connection.
 - Once `openSeconds` have passed, `StoreAvailable` reports true until a probe is out.
   The next login can then be the probe; there's no need to wait for background work.
 
@@ -112,10 +149,12 @@ Zero or missing values take the defaults shown. The section is read at startup.
   or nowhere with `fallbackToEngine: false`). Each line has the time it went down and
   the last error. It reads only in-process state, so a hung backend cannot slow the page.
 - Admin **Blocks** tab: the **Database unavailable** row counts the logins refused at
-  the gate.
+  the gate, or whose `Connect` found the circuit open; **Database busy** counts the
+  logins whose `Connect` found no slot within `slotWaitMs`.
 - Admin **Runtime** tab, storage section: **Database circuit** (mysql or mongodb) and
-  **Manticore search circuit**. Each row shows the state, the pending operations, how
-  many times the circuit opened, how many operations it refused or saw time out, and the
+  **Manticore search circuit**. Each row shows the state, the pending and waiting
+  operations, how many times the circuit opened, how many operations it refused or saw
+  time out, how many waited for a slot and how many of those waited in vain, and the
   last failure.
 - A close reason of `storage-unavailable` in `tcp session closed` lines.
 
@@ -124,7 +163,8 @@ Zero or missing values take the defaults shown. The section is read at startup.
 - `storage/dbguard.go`: `GuardConfig`, `GuardStatus`, `StoreAvailable`, and the
   breaker (`dbGuard.acquire` and `dbGuard.context`).
 - `storage/dbguard.go`: `acquireFrom` and `contextFrom` derive from the caller's
-  context; `noDeadline` leaves the bound to it.
+  context; `noDeadline` leaves the bound to it. `waitSlot` is the slot wait; the
+  `tripped` channel, closed when the circuit opens, ends it.
 - `storage/engine_mysql.go`: `exec`, `query`, `queryRow`, their `…Context` forms
   for callers with a context, `txContext`, and the `guardedRows` and `guardedRow`
   types. The rows of a query hold its slot and deadline until they are closed.
@@ -132,7 +172,8 @@ Zero or missing values take the defaults shown. The section is read at startup.
   its transaction function the guarded context.
 - `storage/engine_mongodb.go`: `opContext`, `callContext`, `maintenanceContext`.
 - `storage/manticore.go`: `search`; `storage/ed3k_manticore.go`: `ed3kSearch`.
-- `ed2k/server_runtime.go`: the gate in `handleLoginRequest`.
+- `ed2k/server_runtime.go`: the gate in `handleLoginRequest`, and the busy and
+  unavailable answers to a failed `Connect` in `handShake`.
 - Tests: `storage/dbguard_test.go` (including the MySQL engine, and the ed3k index and
   accounts on MySQL and MongoDB, against a listener that accepts connections and
   never answers) and `ed2k/storage_unavailable_test.go`.
