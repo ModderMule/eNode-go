@@ -103,14 +103,17 @@ docker build -q -t lugmem-loader -f "$D/Dockerfile.loader" "$D" >/dev/null
 docker rm -f $SERVER $LOADER >/dev/null 2>&1 || true
 docker network rm $NET >/dev/null 2>&1 || true
 # A /16 because the loader puts every client on its own address, 10.77.16.1 upward.
-docker network create --subnet 10.77.0.0/16 $NET >/dev/null
+docker network create --label org.enode.interop=1 --subnet 10.77.0.0/16 $NET >/dev/null
 
-docker run -d --name $SERVER --network $NET --ip $SERVER_IP \
+# --init: eserver is otherwise PID 1 under qemu and ignores SIGTERM, so `docker stop` hangs
+# until the 10 s kill. --restart no keeps a daemon restart from bringing either back.
+docker run -d --init --restart no --label org.enode.interop=1 \
+    --name $SERVER --network $NET --ip $SERVER_IP \
     --ulimit nofile=65536:65536 lugmem-eserver:$VERSION >/dev/null
 sleep 20
 measure baseline
 
-docker run -d --name $LOADER --network $NET --ip 10.77.0.3 --cap-add NET_ADMIN \
+docker run -d --init --restart no --label org.enode.interop=1 --name $LOADER --network $NET --ip 10.77.0.3 --cap-add NET_ADMIN \
     --ulimit nofile=65536:65536 -v "$OUT":/out lugmem-loader loader.py $SERVER_IP \
     --files "$FILES" --clients "$CLIENTS" --concurrency "$CONC" >/dev/null
 

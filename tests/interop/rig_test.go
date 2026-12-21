@@ -75,6 +75,16 @@ const (
 	// the default layout; 5567 runs the suite with gossip sharing the tcp+12 socket.
 	gossipPortEnv     = "ENODE_INTEROP_GOSSIP_PORT"
 	defaultGossipPort = 5569
+
+	// interopLabel marks every container and network the rig creates, so leftovers from a
+	// run that never reached t.Cleanup (Ctrl-C, go test -timeout, a crashed process) can be
+	// found and removed: by reapLeftovers at the next run, or by
+	// scripts/docker-interop-clean.sh by hand.
+	interopLabel = "org.enode.interop"
+
+	// interopNetworkPrefix names every rig network. Networks from before interopLabel
+	// existed carry no label, so the reaper also matches on this prefix.
+	interopNetworkPrefix = "enode-interop-"
 )
 
 // enodeUDPObfPort is the portUDPOBF eNode advertises, which is its gossip port.
@@ -94,6 +104,7 @@ var (
 	eserverImageErr   error
 	containerSeqMu    sync.Mutex
 	containerSequence int
+	reapOnce          sync.Once
 )
 
 // liveStats mirrors admin.LiveStats' wire form. Declared here rather than imported so the
@@ -151,6 +162,7 @@ func requireInterop(t *testing.T) *dockertest.Pool {
 		t.Skipf("docker daemon not responding (endpoint %q): %v", orDefaultSocket(endpoint), err)
 	}
 	t.Logf("input: docker endpoint %s (API %s)", orDefaultSocket(endpoint), dockerAPIVersion)
+	reapOnce.Do(func() { reapLeftovers(t, pool) })
 	return pool
 }
 
@@ -232,7 +244,7 @@ func moduleRoot(t *testing.T) string {
 // range the containers land in: TEST-NET-3 is what keeps allowPrivatePeers false.
 func newNetwork(t *testing.T, pool *dockertest.Pool, dualStack bool) *dockertest.Network {
 	t.Helper()
-	name := fmt.Sprintf("enode-interop-%s-%d", sanitize(t.Name()), time.Now().UnixNano())
+	name := fmt.Sprintf("%s%s-%d", interopNetworkPrefix, sanitize(t.Name()), time.Now().UnixNano())
 	ipam := &dc.IPAMOptions{
 		Driver: "default",
 		Config: []dc.IPAMConfig{{Subnet: interopSubnet4, Gateway: interopGateway}},
@@ -244,6 +256,7 @@ func newNetwork(t *testing.T, pool *dockertest.Pool, dualStack bool) *dockertest
 		cfg.Driver = "bridge"
 		cfg.IPAM = ipam
 		cfg.EnableIPv6 = dualStack
+		cfg.Labels = map[string]string{interopLabel: "1"}
 	})
 	if err != nil {
 		t.Fatalf("create network %s (subnet %s, dualStack=%v): %v", name, interopSubnet4, dualStack, err)
@@ -705,9 +718,14 @@ func runContainer(t *testing.T, pool *dockertest.Pool, network *dockertest.Netwo
 		Env:          env,
 		Networks:     []*dockertest.Network{network},
 		ExposedPorts: exposed,
+		Labels:       map[string]string{interopLabel: "1"},
 	}, func(hc *dc.HostConfig) {
 		hc.AutoRemove = true
 		hc.RestartPolicy = dc.RestartPolicy{Name: "no"}
+		// Both entrypoints exec the server as PID 1, and PID 1 gets no default SIGTERM
+		// action: eserver under qemu ignores `docker stop` until the 10 s SIGKILL, and only
+		// then does AutoRemove fire. tini as PID 1 forwards the signal instead.
+		hc.Init = true
 		hc.PublishAllPorts = true
 	})
 	if err != nil {
@@ -774,4 +792,55 @@ func orNone(s string) string {
 		return "none"
 	}
 	return s
+}
+
+// reapLeftovers removes containers and networks left by an earlier run that was killed
+// before its t.Cleanup ran. AutoRemove only fires when a container exits, and the eserver
+// never exits on its own, so without this they keep running — and the leftover network
+// holds the pinned subnet, which makes the next newNetwork fail with an overlap.
+//
+// Runs once per process, before the first container starts. It does not tell a crashed
+// run from a concurrent one, so two interop suites on one daemon at once would collide;
+// the pinned subnet already rules that out.
+func reapLeftovers(t *testing.T, pool *dockertest.Pool) {
+	t.Helper()
+	containers, err := pool.Client.ListContainers(dc.ListContainersOptions{
+		All:     true,
+		Filters: map[string][]string{"label": {interopLabel}},
+	})
+	if err != nil {
+		t.Logf("output: reap: list containers: %v", err)
+	}
+	ids := make(map[string]bool)
+	for _, c := range containers {
+		ids[c.ID] = true
+	}
+
+	networks, err := pool.Client.ListNetworks()
+	if err != nil {
+		t.Logf("output: reap: list networks: %v", err)
+	}
+	var stale []dc.Network
+	for _, n := range networks {
+		if _, labelled := n.Labels[interopLabel]; !labelled && !strings.HasPrefix(n.Name, interopNetworkPrefix) {
+			continue
+		}
+		stale = append(stale, n)
+		// The list endpoint leaves Containers empty; only an inspect fills it. This is what
+		// finds containers from before interopLabel existed.
+		if info, err := pool.Client.NetworkInfo(n.ID); err == nil {
+			for id := range info.Containers {
+				ids[id] = true
+			}
+		}
+	}
+
+	for id := range ids {
+		err := pool.Client.RemoveContainer(dc.RemoveContainerOptions{ID: id, Force: true, RemoveVolumes: true})
+		t.Logf("output: reap: removed leftover container %.12s (err=%v)", id, err)
+	}
+	for _, n := range stale {
+		err := pool.Client.RemoveNetwork(n.ID)
+		t.Logf("output: reap: removed leftover network %s (err=%v)", n.Name, err)
+	}
 }

@@ -53,6 +53,14 @@ tries the Desktop, Colima, Rancher and rootless locations; `DOCKER_HOST` always 
 client is pinned to API 1.41 because Docker Desktop answers `/_ping` at the library's
 default 1.25 and then rejects `BuildImage` on it.
 
+Containers are started with `--init`, `AutoRemove` and restart policy `no`, and are
+labelled `org.enode.interop`, as is every rig network. `--init` matters because both
+entrypoints `exec` the server as PID 1. PID 1 has no default SIGTERM action, so without
+tini the eserver under qemu ignores `docker stop` until the 10 s SIGKILL. A run killed
+before `t.Cleanup` (Ctrl-C, `-timeout`) leaves its containers running and its network
+holding the pinned subnet. The next run's `reapLeftovers` removes them, or run
+`scripts/docker-interop-clean.sh` (`--images` also drops the built images).
+
 ---
 
 ## 2. How the rig is built
