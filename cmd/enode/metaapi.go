@@ -17,6 +17,7 @@ import (
 	"enode/config"
 	"enode/contentfilter"
 	"enode/ed2k"
+	"enode/internal/netbind"
 	"enode/logging"
 	"enode/meta"
 	"enode/metaapi"
@@ -87,7 +88,7 @@ func buildMetaAPI(ctx context.Context, cfg config.Config, engine, servedFiles st
 			Timeout: 20 * time.Second,
 			Transport: &http.Transport{
 				Proxy:               http.ProxyFromEnvironment,
-				DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				DialContext:         netbind.DialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
 				ForceAttemptHTTP2:   true,
 				MaxIdleConns:        64,
 				MaxIdleConnsPerHost: 16,

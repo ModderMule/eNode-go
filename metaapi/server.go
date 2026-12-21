@@ -16,6 +16,7 @@ import (
 	"enode/accounts"
 	"enode/internal/connectsrv"
 	"enode/internal/handoff"
+	"enode/internal/netbind"
 	"enode/internal/ratelimit"
 	"enode/logging"
 
@@ -132,6 +133,7 @@ func (s *Server) Start() error {
 		} else {
 			s.httpAddr = ln.Addr()
 		}
+		ln = netbind.PinListener(ln)
 		if s.tls != nil {
 			ln = tls.NewListener(ln, srv.TLSConfig)
 		}

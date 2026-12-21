@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"enode/internal/connectsrv"
+	"enode/internal/netbind"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -45,10 +46,10 @@ type ClientConfig struct {
 // it also passes a proxy that speaks only HTTP/1.1. Calls are bounded by their
 // context.
 func NewClient(cfg ClientConfig) metav1connect.ServerSearchClient {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	dial := netbind.DialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second})
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
+		DialContext:           dial,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
@@ -64,7 +65,7 @@ func NewClient(cfg ClientConfig) metav1connect.ServerSearchClient {
 			if err != nil {
 				return nil, err
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(cfg.DialIP.String(), port))
+			return dial(ctx, network, net.JoinHostPort(cfg.DialIP.String(), port))
 		}
 	}
 	if pin := strings.TrimSpace(cfg.Fingerprint); pin != "" {

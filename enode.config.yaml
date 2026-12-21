@@ -1,6 +1,6 @@
 name: "eNode-go"
 description: "emule-qt.org"
-address: ""
+address: "" # bind address; "" = every address of both families. Outbound connections leave from it too (docs/ipv6-multi-address.md)
 dynIp: "auto"
 testUrls:
   - "https://4.ipw.cn"

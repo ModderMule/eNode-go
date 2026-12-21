@@ -21,6 +21,7 @@ import (
 	"enode/config"
 	"enode/ed2k"
 	"enode/internal/handoff"
+	"enode/internal/netbind"
 	"enode/logging"
 	"enode/memguard"
 	"enode/meta"
@@ -131,6 +132,9 @@ func run(ctx context.Context, configPath string) error {
 	// The config exactly as the file had it, before dynIp is replaced by its resolved
 	// value below: a config reload compares the file against this.
 	bootFileCfg := cfg
+	// Outbound dials leave from the bind address, the dynIp probe below included.
+	// See internal/netbind.
+	netbind.SetSource(cfg.Address)
 
 	resolvedDynIP, resolvedByURL, err := resolveDynIPValue(cfg.DynIP, cfg.TestURLs, 0)
 	if err != nil {
@@ -288,7 +292,14 @@ func run(ctx context.Context, configPath string) error {
 	// running several servers on their own IPs is one of the others'. Peers key servers
 	// by source IP, so they would file us as that server. Replies already leave from
 	// the address they arrived on.
-	udpCfg.SourceIPv4 = udpSourceIPv4(cfg.Address, advertisedIP, localInterfaceIPs())
+	// The same IPv4, or the bind address when it is one, is what outbound dials leave
+	// from and the only local IPv4 the HTTP and gRPC listeners serve (internal/netbind).
+	ownV4 := ownIPv4(cfg.Address, advertisedIP, localInterfaceIPs())
+	netbind.PinIPv4(ownV4)
+	if ownV4 != nil {
+		logging.Infof("net: outbound connections leave from %s; meta api and server link listeners ignore other local IPv4s", netbind.Source())
+	}
+	udpCfg.SourceIPv4 = udpSourceIPv4(cfg.Address, ownV4)
 	// Same address pins the listeners: what arrives on another local IPv4 belongs to
 	// another server and is dropped (ed2k.ForeignLocalIPv4).
 	tcpCfg.PinIPv4 = udpCfg.SourceIPv4
@@ -1323,19 +1334,38 @@ func loadUDPSecret(cfg config.Config) ([]byte, error) {
 	return secret, nil
 }
 
-// udpSourceIPv4 is the IPv4 source for the listeners' own sends: the advertised IP,
-// when the bind is a wildcard (a bound socket already sends from its address), the
-// platform can pin it and a local interface holds it (behind 1:1 NAT it is not ours
-// to send from). nil keeps the kernel's choice.
-func udpSourceIPv4(bindAddress, advertisedIP string, local []net.IP) net.IP {
+// udpSourceIPv4 is the IPv4 source for the listeners' own sends: own, the server's
+// own IPv4 (ownIPv4), when the bind is a wildcard (a bound socket already sends from
+// its address) and the platform can pin it. nil keeps the kernel's choice.
+func udpSourceIPv4(bindAddress string, own net.IP) net.IP {
 	if !ed2k.IPv4SourcePinning {
 		return nil
 	}
 	if bind := net.ParseIP(bindAddress); bindAddress != "" && (bind == nil || !bind.IsUnspecified()) {
 		return nil
 	}
+	return own
+}
+
+// ownIPv4 is the server's own IPv4: the bind address when it is an IPv4, otherwise,
+// on a wildcard bind, the advertised IP when a local interface holds it (behind 1:1
+// NAT it is not ours to send from). Loopback never counts: it reaches nothing off the
+// host. nil when there is none.
+func ownIPv4(bindAddress, advertisedIP string, local []net.IP) net.IP {
+	if bindAddress != "" {
+		bind := net.ParseIP(bindAddress)
+		if bind == nil {
+			return nil
+		}
+		if !bind.IsUnspecified() {
+			if v4 := bind.To4(); v4 != nil && !v4.IsLoopback() {
+				return v4
+			}
+			return nil
+		}
+	}
 	ip := net.ParseIP(advertisedIP).To4()
-	if ip == nil {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
 		return nil
 	}
 	for _, l := range local {
@@ -1343,6 +1373,6 @@ func udpSourceIPv4(bindAddress, advertisedIP string, local []net.IP) net.IP {
 			return ip
 		}
 	}
-	logging.Infof("udp: advertised IP %s is not on a local interface, IPv4 sends use the kernel's source choice", ip)
+	logging.Infof("net: advertised IP %s is not on a local interface, the kernel picks the IPv4 source", ip)
 	return nil
 }

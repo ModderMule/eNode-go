@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"enode/ed3k/ident"
+	"enode/internal/netbind"
 	"enode/storage"
 )
 
@@ -284,8 +285,7 @@ func (b *bridge) sweepLocked(now time.Time, force bool) {
 }
 
 func tcpReachable(ctx context.Context, ep netip.AddrPort) error {
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "tcp4", ep.String())
+	c, err := netbind.DialContext(&net.Dialer{})(ctx, "tcp4", ep.String())
 	if err != nil {
 		return err
 	}

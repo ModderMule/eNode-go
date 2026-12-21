@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"enode/ed2k"
+	"enode/internal/netbind"
 	"enode/logging"
 )
 
@@ -186,7 +187,7 @@ func newDynIPClient(timeout time.Duration) *http.Client {
 // used, so forcing the network is what makes the reply the one we can actually
 // use — for every URL in the list, not just Cloudflare's.
 func newDynIPClientNet(timeout time.Duration, forceNetwork string) *http.Client {
-	dialer := &net.Dialer{Timeout: timeout}
+	dial := netbind.DialContext(&net.Dialer{Timeout: timeout})
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
@@ -194,7 +195,7 @@ func newDynIPClientNet(timeout time.Duration, forceNetwork string) *http.Client 
 				if network == "tcp" {
 					network = forceNetwork
 				}
-				return dialer.DialContext(ctx, network, addr)
+				return dial(ctx, network, addr)
 			},
 		},
 	}

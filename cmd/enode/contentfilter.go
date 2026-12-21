@@ -12,6 +12,7 @@ import (
 	"enode/config"
 	"enode/contentfilter"
 	"enode/ed2k"
+	"enode/internal/netbind"
 	"enode/storage"
 )
 
@@ -90,6 +91,8 @@ func runUpdateFilters(ctx context.Context, configPath string, out io.Writer) err
 	if err != nil {
 		return fmt.Errorf("config load failed: %w", err)
 	}
+	netbind.SetSource(cfg.Address)
+	netbind.PinIPv4(ownIPv4(cfg.Address, firstRoutableIP(cfg.Address, cfg.DynIP), localInterfaceIPs()))
 	if !cfg.Filter.Update.Enabled {
 		return errors.New("filter.update.enabled is false; nothing to update")
 	}

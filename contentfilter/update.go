@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"enode/internal/netbind"
 	"enode/logging"
 )
 
@@ -101,7 +102,7 @@ func NewUpdater(cfg UpdateConfig, onInstalled func()) *Updater {
 			Timeout: 120 * time.Second,
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
-				DialContext:           (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
+				DialContext:           netbind.DialContext(&net.Dialer{Timeout: 15 * time.Second}),
 				TLSHandshakeTimeout:   15 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
 			},

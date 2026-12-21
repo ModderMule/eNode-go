@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"enode/internal/netbind"
+
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
@@ -27,10 +29,9 @@ import (
 // that size plus its framing, and never less than the 16 MiB default, which also
 // bounds Search replies and Subscribe batches.
 func NewClient(baseURL, token string, maxMetafileBytes int) metav1connect.MetaIngestClient {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	httpTransport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         dialer.DialContext,
+		DialContext:         netbind.DialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        256,
 		MaxIdleConnsPerHost: 64,

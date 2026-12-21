@@ -11,6 +11,7 @@ import (
 
 	"enode/internal/connectsrv"
 	"enode/internal/handoff"
+	"enode/internal/netbind"
 	"enode/logging"
 
 	"connectrpc.com/connect/v2"
@@ -66,6 +67,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server search listen %s: %w", s.http.Addr, err)
 	}
 	s.addr = ln.Addr()
+	ln = netbind.PinListener(ln)
 	go func() {
 		var err error
 		if s.tls != nil {

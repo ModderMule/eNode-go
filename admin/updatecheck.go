@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"enode/internal/netbind"
 	"enode/logging"
 )
 
@@ -50,7 +51,8 @@ func NewUpdateChecker(current string) *UpdateChecker {
 		current: current,
 		repoURL: ReleaseRepoURL,
 		client: &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: netbind.Transport(),
 			// The redirect target is the answer; following it would fetch a whole page.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},

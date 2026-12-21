@@ -97,3 +97,36 @@ filtered. Stale entries elsewhere then fail their pings and age out.
 Other platforms keep the kernel's choice for IPv4. There, set `address` to the
 instance's IPv4 (the listeners then bind IPv4 only), or rewrite the source with an
 `iptables -t nat ... -m owner --uid-owner <user> -j SNAT` rule.
+
+## Which address outbound connections come from
+
+When `address` names one address, every outbound TCP connection the server starts
+leaves from it (`internal/netbind`): the `dynIp`/`dynIp6` probes, server-search
+links, the meta daemons, the account steps, the filter-list updates, the update
+check and the ed3k bridge reachability probe. The HighID dial-back already did this
+(see the table above). A loopback `address` leaves the source to the kernel.
+
+An empty or wildcard `address` uses the server's own IPv4 instead: the advertised
+IP (`dynIp`), when a local interface holds it and it is not loopback. On a host
+running several servers on their own IPs (`dynIp: "176.116.0.51"` and
+`"176.116.0.62"`) each server's outbound connections then leave from its own IP.
+Behind 1:1 NAT the advertised IP is on no interface, and the kernel picks the source.
+IPv6 dials keep the kernel's choice on a wildcard bind.
+
+That same IPv4 (or the IPv4 `address`) also pins the meta API gRPC and HTTP
+listeners and the server-link listener, as the ed2k listeners are on Linux: a
+connection that arrives on another local IPv4 is closed, because it was meant for
+another server on this host. Loopback and IPv6 connections are always served, so a
+reverse proxy on `127.0.0.1` keeps working. A client on the LAN that uses the host's
+private IPv4 is refused, as it is on the ed2k port. The admin listener is not pinned:
+it has its own `bindIP`.
+
+A connection still leaves unbound when the address cannot carry it: to a loopback
+destination (a meta daemon on `127.0.0.1` stays reachable), and to a destination or
+forced network of the other family, such as the `dynIp6` probe of a server bound to
+an IPv4 address. A host name gets the bound address and is then dialled at its
+addresses of that family only.
+
+The source is set at startup: changing `address` needs a restart, as for the
+listeners. Binding an interface by name, as eMuleQt's `bindAddress` can, is not
+offered: a server's address is fixed and known to its peers, so an address is enough.

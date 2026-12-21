@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"enode/config"
+	"enode/internal/netbind"
 	"enode/logging"
 	"enode/storage"
 )
@@ -90,7 +91,7 @@ func New(cfg Config, store storage.AccountStore, reg Registry, stepCfgs []config
 			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
 				Proxy:               http.ProxyFromEnvironment,
-				DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				DialContext:         netbind.DialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
 				ForceAttemptHTTP2:   true,
 				MaxIdleConns:        64,
 				MaxIdleConnsPerHost: 16,
