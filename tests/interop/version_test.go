@@ -151,6 +151,7 @@ type wireTag struct {
 	Type uint8
 	Code uint8
 	Str  string
+	Raw  []byte // the value as it sits on the wire, whatever the type
 }
 
 // decodeTagBlock reads <count:4 LE> followed by count tags, each
@@ -195,6 +196,7 @@ func decodeTagBlock(t *testing.T, label string, b []byte) []wireTag {
 		if off+width > len(b) {
 			t.Fatalf("%s: tag %d of %d runs %d byte(s) past the end", label, i, count, off+width-len(b))
 		}
+		tag.Raw = b[off : off+width]
 		off += width
 		tags = append(tags, tag)
 	}

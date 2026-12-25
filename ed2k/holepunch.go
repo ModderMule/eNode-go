@@ -158,6 +158,9 @@ func (s *ServerRuntime) holePunchIPv6Features() uint8 {
 	features := NattIPv6Keepalive
 	if cfg.SupportCrypt && s.udp().UDPPortObf != 0 {
 		features |= NattIPv6Obfuscated
+		if s.foreignCallbackEnabled() {
+			features |= NattIPv6Foreign
+		}
 	}
 	return features
 }

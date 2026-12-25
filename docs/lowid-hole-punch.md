@@ -18,6 +18,7 @@ Config: `natTraversal.holePunch`, default on. It needs `tcp.allowLowIDs`, not
 | Login tag `0xF9` | `kad port << 16 \| client UDP port` | announced UDP port |
 | `OP_SERVERIDENT` tag `0xA7`, uint8 | `0x01` | proof `0x9F` taken over IPv6, 54-byte `0x61` |
 | | `0x02` | obfuscated UDP over IPv6, key bound to the client's /64 |
+| | `0x04` | foreign callback over IPv6, [below](#foreign-callback-over-ipv6). Also in the extended `OP_SERVER_DESC_RES` |
 | `OP_SERVERIDENT` tags `0xAF`, `0xAE` | hash | the server's IPv6. aMule reads `0xAE` only |
 
 `0xA7` is sent only when the server advertises its own IPv6.
@@ -56,6 +57,33 @@ IPv4, so a client should leave a few seconds between the two.
   10/s); over it, it is ignored. At most 1024 pairs run timers at once; past that a request
   gets one `0x61`.
 
+## Foreign callback over IPv6
+
+A LowID client of another server reaches one of ours over IPv6 (eNode-go#5,
+ed2k-server#70). It helps when a carrier NAT gives each destination another port, so the
+IPv4 punch misses. The IPv4 form is in
+[`server-client-communication.md`](server-client-communication.md) (UDP `0xA6`).
+
+Offered (bit `0x04`) with `natTraversal.foreignCallback` and `natTraversal.holePunch` on, the
+server's own IPv6 known and an obfuscated UDP port. No config key of its own.
+
+1. **Offer**: the extended `OP_SERVER_DESC_RES` (UDP `0xA3`) adds `0xAE` (hash, the server's
+   IPv6) and `0xA7` (uint8, the bits above). Without bit `0x04` neither tag is sent there.
+2. **Request**, UDP over IPv6, obfuscated with the key of the requester's /64:
+   `0xA6 <target ID 4><0 4><crypt 1><requester hash 16>`. The hash is required.
+3. **Wake**, TCP to the target: the 54-byte `0x61` with IPv4, TCP and UDP port 0, role 1, peer
+   ID `0xFFFFFFFF`, the requester's hash, crypt bits and IPv6 endpoint. The own endpoint is
+   filled as above.
+4. **Answer**, UDP to the requester at once, again after 1.2 s and 3 s:
+   `0xA7 <0 4><0 2><target ID 4><crypt 1><target hash 16><target IPv6 16><target UDP6 2>`.
+   Crypt has `0x80` when both support the crypt layer and one asks for it.
+
+Refused without an answer: a plain or short request, a requester logged in here, a target
+that is not connected or sent no proof `0x9F` over IPv6 in the last 10 minutes, crypt
+settings that cannot meet, and a limit reached. Limits: requests per /64
+(`foreignBurst`/`foreignPerMinute`), 60 different target IDs per /48 in 10 minutes whether
+they exist or not, 6 wake-ups a minute per target, shared with IPv4.
+
 A process handover carries the token, the proof counter and the announced port, so the
 client's proofs stay valid. The endpoints themselves come back with the next `0x9F`.
 
@@ -64,5 +92,7 @@ client's proofs stay valid. The endpoints themselves come back with the next `0x
 - It also tries the last UDP port seen from the client's address. eNode-go does not: eMule
   sends global queries from another socket than the one that punches.
 - After a `0x62` it repeats the request twice. eNode-go stops there.
+- Foreign callback over IPv6: a requester whose hash is logged in here is refused, as over
+  IPv4. ed2k-server answers it.
 - A HighID target that is not connected gets reason 1; a connection from that address counts
   as the target.

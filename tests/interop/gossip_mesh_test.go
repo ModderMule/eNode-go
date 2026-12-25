@@ -81,7 +81,7 @@ func TestGossipBetweenTwoENodes(t *testing.T) {
 // to pass on runs where B was not `working` at all.
 func TestGossipPropagatesThroughEserver(t *testing.T) {
 	pool := requireInterop(t)
-	network := newNetwork(t, pool, false)
+	network := newNetwork(t, pool, true) // dual-stack, so our 0xa3 carries 0xAE/0xA7
 
 	eserver := startEserver(t, pool, network, eserverOptions{})
 
@@ -90,6 +90,7 @@ func TestGossipPropagatesThroughEserver(t *testing.T) {
 	nodeB := startEnode(t, pool, network, enodeOptions{
 		Name: "enode-b", SeedIP: eserver.ip, SeedPort: eserverTCPPort,
 	})
+	requireNattIPv6Tags(t, nodeB)
 	defer func() {
 		// Both nodes send eserver their list here, so this is where a list naming the
 		// requester would show. Ahead of the dump below so a hit is dumped too.

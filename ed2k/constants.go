@@ -373,7 +373,8 @@ const (
 	// may send the 36-byte proof form of OpNatKeepalive.
 	TagNatProof uint8 = 0xa9
 	// TagNattIPv6 is ed2k-server's ST_NATT_IPV6 (andrey23127/ed2k-server#69), a uint8 of
-	// NattIPv6* bits, sent with TagNatToken by a server that announces its own IPv6.
+	// NattIPv6* bits, sent with TagNatToken by a server that announces its own IPv6. Also
+	// in the extended OP_SERVER_DESC_RES, with TagModIPv6, when NattIPv6Foreign is set.
 	TagNattIPv6 uint8 = 0xa7
 	// TagMetaAPI* are the enode.meta.v1 OP_SERVERIDENT discovery tags: where the
 	// client-facing Meta API (docs/meta-api.md) listens, which contract version it
@@ -455,7 +456,15 @@ const (
 	// NattIPv6Obfuscated: obfuscated UDP works over IPv6, with the key in the status
 	// reply bound to the client's /64 (deriveUDPKey).
 	NattIPv6Obfuscated uint8 = 0x02
+	// NattIPv6Foreign: the foreign callback (FlagForeignCallback) also works over IPv6
+	// (ModderMule/eNode-go#5, andrey23127/ed2k-server#70). Only with NattIPv6Obfuscated.
+	NattIPv6Foreign uint8 = 0x04
 )
+
+// ForeignIPv6PeerID is the peer ID in the OpHolePunchInfo that wakes the target of a
+// foreign IPv6 callback, ed2k-server's FOREIGN_V6_PEER_ID. Not 0: eMuleQt can match that
+// to a request of its own.
+const ForeignIPv6PeerID uint32 = 0xffffffff
 
 // IPv6CallbackBit is IPV6CB_CALLBACK, bit 0 of the TagIPv6Callback feature byte and
 // of the OpIPv6CallbackOptIn payload.

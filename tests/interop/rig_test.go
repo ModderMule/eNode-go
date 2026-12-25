@@ -302,21 +302,17 @@ func startEserver(t *testing.T, pool *dockertest.Pool, network *dockertest.Netwo
 		env = append(env, "IPFILTER="+opts.IPFilter)
 	}
 
-	n := runContainer(t, pool, network, "eserver", eserverImage, env, []string{
-		"4661/tcp", "4661/udp", "4665/udp", "4669/udp", "4673/udp", "4675/udp",
-	})
-
 	// eserver binds its client listener last, so a successful dial means the UDP sockets
 	// are up too. Under qemu-i386 startup takes a few seconds.
-	if err := pool.Retry(func() error {
+	n := runReachable(t, pool, network, "eserver", eserverImage, env, []string{
+		"4661/tcp", "4661/udp", "4665/udp", "4669/udp", "4673/udp", "4675/udp",
+	}, func(n *node) error {
 		c, err := net.DialTimeout("tcp", net.JoinHostPort(n.hostIP(), n.hostPort("4661/tcp")), 2*time.Second)
 		if err != nil {
 			return err
 		}
 		return c.Close()
-	}); err != nil {
-		t.Fatalf("eserver never accepted a TCP connection: %v\nlogs:\n%s", err, n.logs())
-	}
+	})
 	t.Logf("output: eserver up at %s:%d (host tcp %s)", n.ip, eserverTCPPort, n.hostPort("4661/tcp"))
 	return n
 }
@@ -357,30 +353,12 @@ func startEnode(t *testing.T, pool *dockertest.Pool, network *dockertest.Network
 		env = append(env, "IPFILTER="+opts.IPFilter)
 	}
 
-	// eNode serves within a second of its start. A container whose port forward Docker
-	// Desktop never connects stays silent for its whole life, so it is replaced.
-	const attempts = 3
-	quick := *pool
-	quick.MaxWait = time.Minute
-	var n *node
-	for attempt := 1; ; attempt++ {
-		n = runContainer(t, pool, network, label, enodeImage, env, []string{
-			"5555/tcp", "5565/tcp", "4560/tcp", "5559/udp", "5567/udp", "5569/udp",
-		})
-		err := quick.Retry(func() error {
-			_, err := n.stats()
-			return err
-		})
-		if err == nil {
-			break
-		}
-		if attempt == attempts {
-			t.Fatalf("%s never served /stats.json in %d containers: %v\nlogs:\n%s", label, attempts, err, n.logs())
-		}
-		t.Logf("output: %s container %d of %d never served /stats.json (%v), starting another\nlogs:\n%s",
-			label, attempt, attempts, err, n.logs())
-		_ = pool.Purge(n.resource)
-	}
+	n := runReachable(t, pool, network, label, enodeImage, env, []string{
+		"5555/tcp", "5565/tcp", "4560/tcp", "5559/udp", "5567/udp", "5569/udp",
+	}, func(n *node) error {
+		_, err := n.stats()
+		return err
+	})
 	t.Logf("output: %s up at %s:%d (admin http %s:%s)", label, n.ip, enodeTCPPort, n.hostIP(), n.hostPort("4560/tcp"))
 	return n
 }
@@ -696,6 +674,64 @@ func buildEserverImage(t *testing.T, pool *dockertest.Pool, binary string) error
 		return fmt.Errorf("%w\nbuild output:\n%s", err, tail(out.String(), 40))
 	}
 	t.Logf("output: built %s in %s", eserverImage, time.Since(start).Round(time.Second))
+	return nil
+}
+
+// runReachable is runContainer for a server the test reaches through published ports. It
+// returns once every exposed port is published and ready succeeds, and replaces a container
+// that never gets there: Docker Desktop now and then leaves one without its ports, or never
+// connects its forward, for as long as it lives. A container that stops is not replaced,
+// because that is the server failing and not Docker.
+func runReachable(t *testing.T, pool *dockertest.Pool, network *dockertest.Network,
+	label, image string, env, exposed []string, ready func(*node) error) *node {
+	t.Helper()
+	const (
+		attempts = 3
+		wait     = time.Minute
+	)
+	for attempt := 1; ; attempt++ {
+		n := runContainer(t, pool, network, label, image, env, exposed)
+		var err error
+		for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+			// The ports first: hostPort, which ready goes through, fails the test without them.
+			if err = n.refreshPorts(exposed); err == nil {
+				err = ready(n)
+			}
+			if err == nil {
+				return n
+			}
+		}
+		if attempt == attempts {
+			t.Fatalf("%s unreachable in %d containers: %v\nlogs:\n%s", label, attempts, err, n.logs())
+		}
+		t.Logf("output: %s container %d of %d unreachable after %s (%v), starting another\nlogs:\n%s",
+			label, attempt, attempts, wait, err, n.logs())
+		if err := pool.Purge(n.resource); err != nil {
+			t.Logf("output: remove unreachable %s: %v", label, err)
+		}
+	}
+}
+
+// refreshPorts re-inspects the container and returns an error while any exposed port has no
+// host port. It fails the test if the container has stopped.
+func (n *node) refreshPorts(exposed []string) error {
+	n.t.Helper()
+	c, err := n.pool.Client.InspectContainer(n.resource.Container.ID)
+	if _, gone := err.(*dc.NoSuchContainer); gone {
+		n.t.Fatalf("%s stopped and was removed before it was reachable", n.label)
+	}
+	if err != nil {
+		return fmt.Errorf("inspect: %w", err)
+	}
+	if !c.State.Running {
+		n.t.Fatalf("%s stopped before it was reachable: %s\nlogs:\n%s", n.label, c.State.String(), n.logs())
+	}
+	n.resource.Container = c
+	for _, id := range exposed {
+		if port := n.resource.GetPort(id); port == "" || port == "0" {
+			return fmt.Errorf("port %s not published", id)
+		}
+	}
 	return nil
 }
 

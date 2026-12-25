@@ -3546,6 +3546,8 @@ func (s *ServerRuntime) udpServDescRes(b *Buffer, remote *net.UDPAddr, conn UDPR
 		DynIP:        s.udp().DynIP,
 		ServerSearch: s.udp().ServerSearch,
 		Ed3k:         s.udp().Ed3k,
+		ServerIPv6:   s.tcp().ServerIPv6,
+		NattIPv6:     s.holePunchIPv6Features(),
 	})
 	if err != nil {
 		return

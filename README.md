@@ -42,7 +42,8 @@ Protocol doc: [Server <=> Client Communication (OP_ meanings)](docs/server-clien
   `0x9F` endpoint goes back to the requester in `0xA7` (after 3 s without a `0x9F`, its
   last known UDP port). Per source address a burst of 10, then 60/min
   (`natTraversal.foreignBurst`/`foreignPerMinute`), at most 60 distinct targets per
-  10 min; per target 6 wake-ups/min.
+  10 min; per target 6 wake-ups/min. Also over IPv6 when the server advertises its own
+  IPv6 ([`docs/lowid-hole-punch.md`](docs/lowid-hole-punch.md#foreign-callback-over-ipv6)).
 - ed2k-server's LowID↔LowID hole punch (`natTraversal.holePunch`, default on, TCP flag
   `0x20000`, TCP `0x60`/`0x61`/`0x62`), as eMuleQt and aMule use it: both clients get each
   other's UDP endpoint over TCP and punch. With the Lugdunum callback on also its extension

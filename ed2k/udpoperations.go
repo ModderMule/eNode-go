@@ -31,6 +31,12 @@ type UDPConfig struct {
 	// Ed3k is the ed3k:node link of the server's index node, appended to the extended
 	// OP_SERVER_DESC_RES as ST_ED3K (TagEd3k) when set.
 	Ed3k string
+	// ServerIPv6 and NattIPv6 are appended to the extended OP_SERVER_DESC_RES as
+	// ST_IPV6 (TagModIPv6) and ST_NATT_IPV6 (TagNattIPv6), which tell a client of
+	// another server that the foreign callback works over IPv6 here. Only when
+	// ServerIPv6 is 16 bytes and NattIPv6 has NattIPv6Foreign.
+	ServerIPv6 []byte
+	NattIPv6   uint8
 }
 
 // ServerSearchAdvert is where a server's server-to-server search service is: the
@@ -237,6 +243,11 @@ func BuildServerDescResPacket(challenge uint32, cfg UDPConfig) (*Buffer, error) 
 	}
 	if cfg.Ed3k != "" {
 		tags = append(tags, Tag{Type: TypeString, Code: TagEd3k, Data: cfg.Ed3k})
+	}
+	if len(cfg.ServerIPv6) == 16 && cfg.NattIPv6&NattIPv6Foreign != 0 {
+		tags = append(tags,
+			Tag{Type: TypeHash, Code: TagModIPv6, Data: cfg.ServerIPv6},
+			Tag{Type: TypeUint8, Code: TagNattIPv6, Data: cfg.NattIPv6})
 	}
 	pack := []PacketItem{
 		{Type: TypeUint8, Value: OpServerDescRes},

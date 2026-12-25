@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -29,6 +30,10 @@ import (
 // its source goes to the requester in UDP 0xa7, always with B's hash, resent at +1.2 s
 // and +3 s. No keepalive within 3 s: the 0xa7 carries B's last known UDP port instead.
 // A Lugdunum-only B dials the requester itself; the requester gets nothing.
+//
+// Over IPv6 (eNode-go#5, ed2k-server#70; NattIPv6Foreign): the same 0xa6, its hash
+// required. The target must have proved an IPv6 endpoint with a 0x9F; it is woken with the
+// 54-byte 0x61, and the requester gets the 45-byte 0xa7 at once, with the same resends.
 //
 // NAT-T token (ed2k-server 0.9.88): a session with the extension gets 16 random bytes
 // in OP_SERVERIDENT. A 0x9F carrying a proof of it (HMAC, rising counter) is believed
@@ -56,7 +61,7 @@ const natCallbackPerRequesterPerMinute = 60
 // times. The per-address rate is config (UDPRuntimeConfig.ForeignPerMinute/Burst).
 const (
 	natForeignPerTargetPerMinute = 6
-	// Distinct targets one source address (IPv4, or IPv6 /64) may name per window.
+	// Distinct targets one source address (IPv4, or IPv6 /48) may name per window.
 	natForeignMaxTargetsPerAddress = 60
 	natForeignTargetWindow         = 10 * time.Minute
 	// natForeignMaxPerTarget caps pending requesters per target; the oldest goes.
@@ -184,6 +189,21 @@ func BuildNatCallbackNotice(requesterIPv4 uint32, requesterPort uint16, requeste
 	return body
 }
 
+// BuildNatCallbackNoticeIPv6 builds the UDP 0xa7 body that answers a foreign callback over
+// IPv6: <0 4><0 2><target ID 4><crypt flags 1><target hash 16><target IPv6 16><target UDP
+// port 2 LE>. cryptFlags goes out as given: the hash always follows, and 0x80 only says to
+// use the crypt layer.
+func BuildNatCallbackNoticeIPv6(target netip.AddrPort, targetID uint32, cryptFlags byte, hash []byte) []byte {
+	body := make([]byte, 45)
+	binary.LittleEndian.PutUint32(body[6:10], targetID)
+	body[10] = cryptFlags
+	copy(body[11:27], hash)
+	ip := target.Addr().As16()
+	copy(body[27:43], ip[:])
+	binary.LittleEndian.PutUint16(body[43:45], target.Port())
+	return body
+}
+
 // BuildNatCallbackRequestedPacket builds TCP 0x37 (OpNatCallbackRequested) with
 // the BuildNatCallbackNotice body.
 func BuildNatCallbackRequestedPacket(requesterIPv4 uint32, requesterPort uint16, requesterID uint32, cryptFlags byte, hash []byte) (*Buffer, error) {
@@ -235,8 +255,7 @@ func (s *ServerRuntime) udpNatCallbackRequest(b *Buffer, remote *net.UDPAddr, co
 		logging.Debugf("nat callback ignored remote=%s enabled=%t obfuscated=%t", remote, s.natCallbackEnabled(), obfuscated)
 		return
 	}
-	srcIPv4, ok := IPv4ToUint32LE(NormalizeIP(remote.IP))
-	if !ok || remote.Port <= 0 || remote.Port > 0xffff {
+	if remote.Port <= 0 || remote.Port > 0xffff {
 		return
 	}
 	targetID, err := b.GetUInt32LE()
@@ -245,6 +264,14 @@ func (s *ServerRuntime) udpNatCallbackRequest(b *Buffer, remote *net.UDPAddr, co
 	}
 	requesterID, err := b.GetUInt32LE()
 	if err != nil {
+		return
+	}
+	srcIPv4, ok := IPv4ToUint32LE(NormalizeIP(remote.IP))
+	if !ok {
+		// Over IPv6 only the foreign form exists.
+		if requesterID == 0 {
+			s.udpForeignCallbackRequestIPv6(b, remote, conn, targetID, module)
+		}
 		return
 	}
 	if requesterID == 0 {
@@ -426,12 +453,96 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 	}
 }
 
+// udpForeignCallbackRequestIPv6 is udpForeignCallbackRequest for a request that came over
+// IPv6: 0xa6 <target ID 4><0 4><crypt 1><hash 16>, the hash required. Only a target with a
+// fresh IPv6 0x9F endpoint is asked; that also shows it knows 0x61, so no login bit is
+// needed. The requester's address is proven by the key of its /64. Every refusal is silent.
+func (s *ServerRuntime) udpForeignCallbackRequestIPv6(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, targetID uint32, module string) {
+	if s.holePunchIPv6Features()&NattIPv6Foreign == 0 {
+		return
+	}
+	addr, ok := netip.AddrFromSlice(nativeIPv6(remote.IP))
+	if !ok {
+		return
+	}
+	crypt, err := b.GetUInt8()
+	if err != nil {
+		return
+	}
+	crypt &= 0x07
+	requesterHash := foreignRequesterHash(b)
+	if requesterHash == nil {
+		logging.Debugf("foreign callback over IPv6 without a user hash ignored remote=%s", remote)
+		return
+	}
+	if s.sessionByHash(requesterHash) != nil {
+		logging.Debugf("foreign callback from a connected user ignored remote=%s", remote)
+		return
+	}
+	key := addressKey(remote.IP)
+	s.observeUDPQuerier(key)
+	cfg := s.udp()
+	if !s.natCallback.allowForeignAddress(key, cfg.ForeignPerMinute, cfg.ForeignBurst) {
+		s.blocks.rateLimited.Add(1)
+		logging.Debugf("foreign callback rate limited remote=%s", remote)
+		return
+	}
+	now := time.Now()
+	// Per /48 and before the target check, as ed2k-server: a /48 has 65536 /64s, so a
+	// sweep over LowIDs could change its /64 at will.
+	if !s.natCallback.allowForeignNamed(foreignSweepKey(remote.IP), targetID, now) {
+		s.blocks.rateLimited.Add(1)
+		logging.Debugf("foreign callback too many targets remote=%s target=%d", remote, targetID)
+		return
+	}
+	view, ok := s.natCallbackPeer(targetID)
+	if !ok || view.client.closing() {
+		logging.Debugf("foreign callback target not connected remote=%s target=%d", remote, targetID)
+		return
+	}
+	target := s.holePunchPeerOf(view.client)
+	if !target.udp6.IsValid() {
+		logging.Debugf("foreign callback target without an IPv6 endpoint remote=%s target=%d", remote, targetID)
+		return
+	}
+	if !natCryptCompatible(crypt, target.crypt) {
+		logging.Debugf("foreign callback crypt mismatch remote=%s target=%d crypt=%d target_crypt=%d",
+			remote, targetID, crypt, target.crypt)
+		return
+	}
+	if !s.natCallback.allowForeignTarget(targetID) {
+		s.blocks.rateLimited.Add(1)
+		logging.Debugf("foreign callback target rate limited remote=%s target=%d", remote, targetID)
+		return
+	}
+	wake, err := BuildHolePunchInfoPacket(HolePunchInfo{
+		PeerHash: requesterHash, Role: 1, PeerID: ForeignIPv6PeerID, PeerCrypt: crypt,
+		OwnIPv4: target.own.ipv4, OwnUDP: target.own.port,
+		PeerUDP6: netip.AddrPortFrom(addr, uint16(remote.Port)),
+	})
+	if err != nil || !s.enqueueUDPTCPWrite(target.client, wake) {
+		return // the target would not punch, so the requester's dial would miss
+	}
+	flags, useCrypt, _ := NatCallbackCrypt(target.crypt, crypt)
+	if useCrypt {
+		flags |= natCallbackNoticeFlagHash
+	}
+	notice := BuildNatCallbackNoticeIPv6(target.udp6, targetID, flags, target.hash)
+	logging.Debugf("foreign callback over IPv6 requester=%s target=%d endpoint=%s crypt=%t", remote, targetID, target.udp6, useCrypt)
+	send := func() { s.sendNatCallbackNotice(conn, remote, notice, module) }
+	send()
+	for _, d := range natForeignResends {
+		s.natCallback.afterResend(d, send)
+	}
+}
+
 // udpNatKeepalive handles OpNatKeepalive <user hash 16>[<counter 4><mac 16>] from the
 // session logged in under that hash (see checkKeepalive for what is believed). An
 // IPv4 source is the target's UDP endpoint: every foreign requester waiting for that
 // LowID gets UDP 0xa7 with it, and it is kept for the 3 s fallback of later requests and
 // for the hole punch, whose waiting requests it releases. Over IPv6 only the proof form
-// counts, and only for the hole punch's IPv6 endpoint: 0xa7 carries IPv4.
+// counts. It fills the IPv6 endpoint that the hole punch and the foreign callback over IPv6
+// hand out, and answers no waiting requester: over IPv6 none waits.
 func (s *ServerRuntime) udpNatKeepalive(b *Buffer, remote *net.UDPAddr, obfuscated bool, module string) {
 	if !s.foreignCallbackEnabled() && !s.holePunchEnabled() || remote.Port <= 0 || remote.Port > 0xffff {
 		return
@@ -609,18 +720,22 @@ func (c *tcpClient) natCallbackViewLocked() natCallbackPeerView {
 	}
 }
 
-// sendNatCallbackUDP sends UDP 0xa7 to the address the target's own 0xa6 came from,
+// sendNatCallbackUDP is sendNatCallbackNotice to an IPv4 endpoint kept from an earlier
+// datagram.
+func (s *ServerRuntime) sendNatCallbackUDP(conn UDPReplyConn, recent natCallbackRecent, notice []byte, module string) {
+	s.sendNatCallbackNotice(conn, &net.UDPAddr{IP: v4FromUint32(recent.ipv4), Port: int(recent.port)}, notice, module)
+}
+
+// sendNatCallbackNotice sends UDP 0xa7 to the address the receiver's own 0xa6 came from,
 // obfuscated with the key this server gives that IP. The marker byte avoids every
 // value a client UDP socket reads as eMule or Kad, because the notice arrives on the
-// client socket the target sent its 0xa6 from.
-func (s *ServerRuntime) sendNatCallbackUDP(conn UDPReplyConn, recent natCallbackRecent, notice []byte, module string) {
-	ip := v4FromUint32(recent.ipv4)
-	addr := &net.UDPAddr{IP: ip, Port: int(recent.port)}
+// client socket the receiver sent its 0xa6 from.
+func (s *ServerRuntime) sendNatCallbackNotice(conn UDPReplyConn, addr *net.UDPAddr, notice []byte, module string) {
 	data := make([]byte, 0, 2+len(notice))
 	data = append(data, PrED2K, OpNatCallbackRequestedUDP)
 	data = append(data, notice...)
 	LogUDPRaw(module, "send", addr.String(), data)
-	crypt := NewUDPCrypt(true, deriveUDPKey(s.udpSecret(), ip))
+	crypt := NewUDPCrypt(true, deriveUDPKey(s.udpSecret(), addr.IP))
 	if _, err := conn.WriteToUDP(crypt.EncryptForClientSocket(data), addr); err != nil {
 		logging.Debugf("nat callback udp notice failed remote=%s err=%v", addr, err)
 	}
@@ -1062,4 +1177,10 @@ func foreignRequesterHash(b *Buffer) []byte {
 		return nil
 	}
 	return append([]byte(nil), raw...)
+}
+
+// foreignSweepKey is the key of the distinct-target cap for an IPv6 requester, its /48.
+// The suffix keeps it apart from the addressKey form IPv4 uses.
+func foreignSweepKey(ip net.IP) string {
+	return ip.Mask(net.CIDRMask(48, 128)).String() + "/48"
 }

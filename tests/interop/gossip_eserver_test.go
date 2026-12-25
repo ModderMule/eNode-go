@@ -2,6 +2,7 @@ package interop
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -59,12 +60,13 @@ const eserverPlainRegistrationRefusal = "ignore non obfuscated OP_SERVER_LIST_RE
 // fill in from a reply we merely decoded; only its records prove it accepted us.
 func TestGossipWithLugdunumEserver(t *testing.T) {
 	pool := requireInterop(t)
-	network := newNetwork(t, pool, false)
+	network := newNetwork(t, pool, true) // dual-stack, so our 0xa3 carries 0xAE/0xA7
 
 	// eserver first, so eNode can be handed a seed address. It starts with no seed of its
 	// own: everything it learns about us must come from our registration or from `ask`.
 	eserver := startEserver(t, pool, network, eserverOptions{})
 	enode := startEnode(t, pool, network, enodeOptions{Name: "enode", SeedIP: eserver.ip, SeedPort: eserverTCPPort})
+	requireNattIPv6Tags(t, enode)
 	defer func() {
 		if t.Failed() || os.Getenv("ENODE_INTEROP_LOGS") == "1" {
 			t.Logf("output: eserver log:\n%s", eserver.logs())
@@ -310,4 +312,42 @@ func lineContaining(haystack, needle string) string {
 		}
 	}
 	return ""
+}
+
+// requireNattIPv6Tags fails unless n's extended 0xa3 offers the foreign callback over IPv6:
+// ST_IPV6 (0xAE) with the node's own address and ST_NATT_IPV6 (0xA7) with bit 0x04.
+//
+// The eserver cases call it so that eserver accepting our 0xa3 means it accepted one with
+// these tags in it. They are left out without a public IPv6, so on an IPv4-only network
+// those cases would pass without eserver ever seeing them.
+func requireNattIPv6Tags(t *testing.T, n *node) {
+	t.Helper()
+	if n.ip6 == "" {
+		t.Fatalf("%s has no IPv6 address, so it cannot offer the callback over IPv6: is the network dual-stack?", n.label)
+	}
+	// <challenge:4> after the opcode is what selects the extended reply.
+	req := []byte{ed2k.PrED2K, ed2k.OpServerDescReq, 0x0B, 0xAD, 0xC0, 0xDE}
+	addr := net.JoinHostPort(n.hostIP(), n.hostPort("5559/udp"))
+	body := expectDescRes(t, "extended 0xa3", probeServerDesc(t, addr, req, "extended OP_SERVER_DESC_REQ"))
+	if len(body) < 4 {
+		t.Fatalf("extended 0xa3 is %d bytes after the opcode, too short for the echoed challenge", len(body))
+	}
+
+	var addr6, features []byte
+	for _, tag := range decodeTagBlock(t, "extended 0xa3", body[4:]) {
+		switch tag.Code {
+		case ed2k.TagModIPv6:
+			addr6 = tag.Raw
+		case ed2k.TagNattIPv6:
+			features = tag.Raw
+		}
+	}
+	t.Logf("output: %s (v6 %s) 0xa3 has ST_IPV6=% x ST_NATT_IPV6=% x", n.label, n.ip6, addr6, features)
+	if !net.IP(addr6).Equal(net.ParseIP(n.ip6)) {
+		t.Fatalf("ST_IPV6 (0xAE) in the 0xa3 of %s is % x, want %s", n.label, addr6, n.ip6)
+	}
+	if len(features) != 1 || features[0]&ed2k.NattIPv6Foreign == 0 {
+		t.Fatalf("ST_NATT_IPV6 (0xA7) in the 0xa3 of %s is % x, want one byte with bit 0x%02x",
+			n.label, features, ed2k.NattIPv6Foreign)
+	}
 }

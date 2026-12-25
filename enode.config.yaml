@@ -740,7 +740,8 @@ natTraversal:
   # requester ID 0 naming one of our LowIDs; we wake it with TCP 0x37 and send the
   # requester its endpoint (UDP 0xA7) once its UDP 0x9F arrives, or after 3 s with
   # its last known UDP port. Advertises UDP flag 0x100000 in every status reply.
-  # Needs lugdunumCallback. Default on.
+  # Needs lugdunumCallback. With holePunch and the server's own IPv6 it also works over
+  # IPv6. Default on.
   foreignCallback: true
   # Foreign callback requests per source address (IPv4, or IPv6 /64): a burst of
   # foreignBurst, then foreignPerMinute per minute. foreignPerMinute 0 is off;

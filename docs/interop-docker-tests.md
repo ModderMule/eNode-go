@@ -74,7 +74,7 @@ holding the pinned subnet. The next run's `reapLeftovers` removes them, or run
 | Shared Go helpers | `rig_test.go` |
 | Hand-rolled eD2K client | `client_test.go` |
 
-Three decisions are load-bearing.
+Four decisions are load-bearing.
 
 **Each container resolves its own address.** `dockertest` builds an empty
 `EndpointConfig`, so it cannot pin a container IP — addresses come from the network's pool.
@@ -89,6 +89,12 @@ is also not in eserver's own `conf/ipfilter.srv`, which blocks `172.16.0.0/10` �
 future run with that filter loaded will not silently deny the peer. The IPv6 case uses
 `2001:db8:4661::/64`: a ULA would fail `ed2k.IsPublicIPv6`, since Go's `IsPrivate` covers
 `fc00::/7`, and the server would then refuse to advertise any IPv6 at all.
+
+**A container Docker never makes reachable is replaced.** Docker Desktop now and then leaves
+a container without its published ports, or never connects the forward, for as long as it
+lives. `runReachable` gives each container one minute to publish every port and answer, and
+starts up to three; each replacement is logged as `unreachable after 1m0s`. A container that
+*stops* fails the test at once, because that is the server and not Docker.
 
 **eserver's console is driven through a FIFO.** Its console is on stdin and it cannot
 daemonise, but `dockertest` never sets `OpenStdin`, so `docker attach` is unavailable. The
@@ -118,6 +124,13 @@ the entire server-to-server trace. `sverbose=1` works. Everything in that file i
 ### A · `TestGossipWithLugdunumEserver` — both directions
 
 eserver starts unseeded; eNode seeds from it; `ask` forces the reverse probe.
+
+The network is dual-stack, although eserver itself only speaks IPv4. With a public IPv6 our
+extended `0xa3` also carries `ST_IPV6` (`0xAE`) and `ST_NATT_IPV6` (`0xA7`), the offer of the
+foreign callback over IPv6, and eserver has to tolerate both. `requireNattIPv6Tags` checks
+up front that they are on the wire; on an IPv4-only network they are left out and the case
+would pass without testing that. Case C does the same for enode-b. The callback itself is
+covered by unit tests only.
 
 Our side is asserted from `/stats.json` (`gossipVerified`) and from `data/server.met`.
 eserver's side is asserted from its **live table**, read with `vs`, and the row proves each
