@@ -17,13 +17,13 @@ import (
 // an OP_SERVERDESCRES reply.
 func verifiedHandler(t *testing.T) *ed2k.GossipHandler {
 	t.Helper()
-	peer := net.ParseIP("192.0.2.10")
+	peer := ed2k.PeerAddr{IP: net.ParseIP("192.0.2.10"), Port: 4661}
 	handler := ed2k.NewGossipHandler(ed2k.GossipConfig{
 		SelfIPv4:    net.ParseIP("198.51.100.1"),
 		SelfPort:    4661,
 		MaxServers:  16,
 		MaxFailures: 3,
-	}, []ed2k.PeerAddr{{IP: peer, Port: 4661}})
+	}, []ed2k.PeerAddr{peer})
 	if !handler.NoteDescription(peer, "peer one", "a peer") {
 		t.Fatal("could not promote the seed to an advertisable state")
 	}

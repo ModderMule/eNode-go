@@ -90,19 +90,22 @@ func TestLoginEd3k(t *testing.T) {
 
 func TestGossipNoteEd3k(t *testing.T) {
 	g := newTestGossipWithPeer(t)
-	ip := net.ParseIP("203.0.113.5")
+	var addr PeerAddr
+	for _, p := range g.peers {
+		addr = p.Addr
+	}
 	peer := func() *PeerServer {
 		for _, p := range g.peers {
 			return p
 		}
 		return nil
 	}
-	g.NoteEd3k(ip, testEd3kLink)
+	g.NoteEd3k(addr, testEd3kLink)
 	t.Logf("valid link -> peer.Ed3k=%q, admitted peers with ed3k: %d", peer().Ed3k, len(g.Ed3kPeers()))
 	if peer().Ed3k != testEd3kLink {
 		t.Fatal("link not recorded")
 	}
-	g.NoteEd3k(ip, "ed3k:node?id=nothex")
+	g.NoteEd3k(addr, "ed3k:node?id=nothex")
 	if peer().Ed3k != "" {
 		t.Fatal("invalid link kept")
 	}

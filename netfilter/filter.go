@@ -57,7 +57,9 @@ type Filter struct {
 	ipfSize    atomic.Int64
 	geo        *GeoIP
 	cfg        Config
-	stats      struct {
+	// onChange is called after a list in use was replaced; see OnChange.
+	onChange atomic.Pointer[func()]
+	stats    struct {
 		blockedIP  atomic.Int64
 		blockedGeo atomic.Int64
 	}
@@ -93,6 +95,7 @@ func New(ctx context.Context, cfg Config) (*Filter, error) {
 
 	if cfg.GeoIPEnabled {
 		f.geo = NewGeoIP(cfg.GeoIPDatabase, cfg.BlockedCountries, cfg.Account, cfg.UpdateDays)
+		f.geo.changed = f.changed
 		if len(f.geo.denied) == 0 {
 			logging.Warnf("geoip: enabled but filter.geoip.blockedCountries is empty; no address will be blocked by country")
 		}
@@ -120,6 +123,16 @@ func (f *Filter) Blocked(ip net.IP) (bool, string) {
 		return true, "geoip " + desc
 	}
 	return false, ""
+}
+
+// OnChange has fn called whenever the range list or the country database was replaced
+// by a newly read one, on the goroutine that read it. The server uses it to close the
+// sessions of addresses that are blocked now.
+func (f *Filter) OnChange(fn func()) {
+	if f == nil {
+		return
+	}
+	f.onChange.Store(&fn)
 }
 
 // Stats reports how many addresses each half has refused, for the admin surface.
@@ -286,5 +299,13 @@ func (f *Filter) storeIPFilter(ipf *IPFilter) {
 			f.ipfModNano.Store(st.ModTime().UnixNano())
 			f.ipfSize.Store(st.Size())
 		}
+	}
+	f.changed()
+}
+
+// changed tells the OnChange callback, if one is set.
+func (f *Filter) changed() {
+	if fn := f.onChange.Load(); fn != nil && *fn != nil {
+		(*fn)()
 	}
 }

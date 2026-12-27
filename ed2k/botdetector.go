@@ -12,7 +12,8 @@ import (
 // signs of an automated querier: a rate no user produces, and gaps between queries
 // too even to be a person. It only observes. A flagged address is listed for the
 // operator and keeps being throttled by udp.rateLimitPerIPPerMinute like any other;
-// nothing is banned or dropped here.
+// nothing is banned or dropped here. botsources.go adds the rules for source requests
+// over TCP and UDP.
 
 const (
 	// botWindow is the sliding window the rate and the gaps are measured over.
@@ -99,10 +100,7 @@ func (d *botDetector) record(source string, cfg BotDetectionConfig) bool {
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.epoch.IsZero() {
-		d.epoch = now
-	}
-	monoNs := int64(now.Sub(d.epoch))
+	monoNs := d.monoLocked(now)
 	d.pruneLocked(now, monoNs)
 
 	tr := d.trackers[source]
@@ -155,6 +153,27 @@ func (d *botDetector) record(source string, cfg BotDetectionConfig) bool {
 	return true
 }
 
+// note lists a source a rule of askDetector matched. Kept beside the source's rate
+// detection, if it has one, so neither hides the other.
+func (d *botDetector) note(source, rule, reason string) {
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(now, d.monoLocked(now))
+	key := source + " " + rule
+	det := d.detections[key]
+	if det == nil {
+		if len(d.detections) >= botMaxSources {
+			return
+		}
+		det = &BotDetection{Source: source, FirstSeen: now}
+		d.detections[key] = det
+	}
+	det.Detections++
+	det.Reason = reason
+	det.LastSeen = now
+}
+
 // snapshot returns copies of the detections, highest rate first.
 func (d *botDetector) snapshot() []BotDetection {
 	if d == nil {
@@ -170,9 +189,20 @@ func (d *botDetector) snapshot() []BotDetection {
 		if out[i].QueriesPerMinute != out[j].QueriesPerMinute {
 			return out[i].QueriesPerMinute > out[j].QueriesPerMinute
 		}
-		return out[i].Source < out[j].Source
+		if out[i].Source != out[j].Source {
+			return out[i].Source < out[j].Source
+		}
+		return out[i].Reason < out[j].Reason
 	})
 	return out
+}
+
+// monoLocked is now in nanoseconds since the epoch, which the first use sets.
+func (d *botDetector) monoLocked(now time.Time) int64 {
+	if d.epoch.IsZero() {
+		d.epoch = now
+	}
+	return int64(now.Sub(d.epoch))
 }
 
 // pruneLocked drops idle windows and expired detections, at most once per window.

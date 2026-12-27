@@ -163,7 +163,7 @@ func TestPhase2SendsRawUnencryptedPingToPlus12(t *testing.T) {
 		t.Errorf("first byte 0x%02x is a protocol constant: the peer would read this as a plaintext frame", f.data[0])
 	}
 	// The challenge must have been recorded, or the reply cannot be decrypted.
-	p, ok := g.PeerByIP(net.ParseIP("203.0.113.5"))
+	p, ok := peerAt(g, net.ParseIP("203.0.113.5"))
 	if !ok {
 		t.Fatal("peer vanished")
 	}
@@ -189,7 +189,7 @@ func TestPhase3And4AreObfuscatedAndUseAdvertisedPort(t *testing.T) {
 	const advertised = 9999 // deliberately not 4661+14
 	addr := PeerAddr{IP: net.ParseIP("203.0.113.5"), Port: 4661}
 	g.SetOurChallenge(addr, 0xAABBCCDD)
-	g.NoteStatRes(addr.IP, StatResFields{
+	g.NoteStatRes(addr, StatResFields{
 		Challenge: 0xAABBCCDD, Extended: true,
 		ServerKey: key, UDPPortObf: advertised, TCPPortObf: 4661,
 	}, true)
@@ -255,7 +255,7 @@ func TestPhase3SkipsIPv6RequestWithoutTheFlag(t *testing.T) {
 			flags = FlagIPv6
 		}
 		g.SetOurChallenge(addr, 1)
-		g.NoteStatRes(addr.IP, StatResFields{
+		g.NoteStatRes(addr, StatResFields{
 			Challenge: 1, Extended: true, ServerKey: 0x11, UDPPortObf: 4675, UDPFlags: flags,
 		}, true)
 		g.RunRound(testClientCfg(main, gossip))
@@ -296,7 +296,7 @@ func TestPhase3SendsNoUnsolicitedStatRes(t *testing.T) {
 
 	addr := PeerAddr{IP: net.ParseIP("203.0.113.5"), Port: 4661}
 	g.SetOurChallenge(addr, 1)
-	g.NoteStatRes(addr.IP, StatResFields{Challenge: 1, Extended: true, ServerKey: 0x22, UDPPortObf: 4675}, true)
+	g.NoteStatRes(addr, StatResFields{Challenge: 1, Extended: true, ServerKey: 0x22, UDPPortObf: 4675}, true)
 	// The peer has registered with us and we hold its key — the exact state that used to
 	// trigger an echo.
 	g.NoteRegistration(addr.IP, 4661, true)
@@ -360,7 +360,7 @@ func TestRoundSkipsParkedPeers(t *testing.T) {
 		before := len(main.frames()) + len(gossip.frames())
 		g.RunRound(cfg)
 		after := len(main.frames()) + len(gossip.frames())
-		p, _ := g.PeerByIP(net.ParseIP("203.0.113.5"))
+		p, _ := peerAt(g, net.ParseIP("203.0.113.5"))
 		t.Logf("round %d: frames sent=%d failures=%d parked=%v", round, after-before, p.Failures, p.Parked(2))
 	}
 	// Rounds 1 and 2 send and the peer parks after 2 failures. Every later round is
@@ -370,7 +370,7 @@ func TestRoundSkipsParkedPeers(t *testing.T) {
 	if total != 9 {
 		t.Fatalf("sent %d frames, want 9 (3 per round for 2 rounds, then 3 on the retry round)", total)
 	}
-	if p, _ := g.PeerByIP(net.ParseIP("203.0.113.5")); !p.Parked(2) {
+	if p, _ := peerAt(g, net.ParseIP("203.0.113.5")); !p.Parked(2) {
 		t.Fatal("an unanswered retry must leave the peer parked")
 	}
 }
@@ -388,9 +388,9 @@ func TestRoundIncrementsFailuresClearedByInbound(t *testing.T) {
 
 	for range 5 {
 		g.RunRound(cfg)
-		g.NoteVerified(ip) // the peer answered
+		g.NoteVerified(PeerAddr{IP: ip, Port: 4661}) // the peer answered
 	}
-	p, _ := g.PeerByIP(ip)
+	p, _ := peerAt(g, ip)
 	t.Logf("input: 5 rounds, each answered; output: failures=%d parked=%v state=%s",
 		p.Failures, p.Parked(3), p.State)
 	if p.Failures != 0 {

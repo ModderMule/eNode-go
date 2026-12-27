@@ -35,6 +35,9 @@ type GeoIP struct {
 	account *WebServiceAccount
 	// updateDays drives the refresh ticker. Zero means DefaultUpdateDays.
 	updateDays int
+	// changed, when set, is called after a new database was swapped in. Set before
+	// Start.
+	changed func()
 }
 
 // WebServiceAccount holds MaxMind download credentials. AccountID is a string here
@@ -165,6 +168,9 @@ func (g *GeoIP) reloadDatabase() error {
 	g.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
+	}
+	if g.changed != nil {
+		g.changed()
 	}
 	return nil
 }

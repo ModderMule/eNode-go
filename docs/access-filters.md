@@ -1,4 +1,4 @@
-# Access filters — IP ranges and GeoIP
+# Access filters — IP ranges, GeoIP and content
 
 Who may talk to this server at all. Two independent, optional layers in the
 `netfilter` package:
@@ -7,6 +7,9 @@ Who may talk to this server at all. Two independent, optional layers in the
 - **country blocking** from a MaxMind GeoLite2 database.
 
 Both are off by default: each needs operator-supplied data no default can invent.
+
+A third layer, the **content filter**, judges files instead of addresses and can ban who
+offers them (§4).
 
 ---
 
@@ -121,6 +124,11 @@ restart. A failed reload keeps the previous list: an operator mid-edit must not
 accidentally disable filtering, and a truncated read at the wrong moment is exactly how
 that would happen.
 
+Once a new list or country database is in use, every connected TCP session is checked
+against it and closed if its address is blocked now (`access-filter` in the log). The
+same happens to the sessions taken over in a handover. UDP needs nothing: each datagram
+is checked as it arrives.
+
 A **missing** file at startup is fatal. The operator named it, so silently serving
 everyone they meant to block is the wrong failure mode.
 
@@ -189,22 +197,50 @@ startup has to detect and repair.
 
 ---
 
-## 4. What this deliberately does not do
+## 4. Content filter and publisher bans
 
-The Rust `ed2k-server` also carries a **behavioural** bot/scanner detector. We implement
-only the static half, on purpose — the two solve different problems, and the dynamic one
-is documented rather than ported. See
-[`ed2k-server-rust-comparison.local.md`](ed2k-server-rust-comparison.local.md) §7.2 for
-how its detector works and why a static range list cannot substitute for it: flood sources
-rotate addresses, so the addresses worth banning are not knowable in advance and belong in
-a time-boxed in-memory ban rather than in a hand-curated file.
+The `contentfilter` package decides which files the server indexes and serves. All of it
+is off by default and configured under `filter`.
 
-Also absent: content filtering, publisher banning by user hash, and per-country welcome
-messages (eserver's `welcome.xx`).
+| Key | Refuses | Counts against the publisher |
+|---|---|---|
+| `keywords` | files with one of the words in their name | yes, `keywordBanThreshold` |
+| `hashBanlist` | listed file hashes | yes, `banThreshold` |
+| `hashFilter` | listed file hashes (decoys, takedown requests) | no |
+| `hashWhitelist` | nothing: overrides the three above | |
+| `localLists` | the operator's own additions to the three hash lists | as the list they add to |
+
+A refused file is not indexed on publish and is left out of search results. Source
+requests for a listed hash return nothing. They carry no name, so a file indexed before
+its keyword was added still answers them until it leaves the index. A search for one of
+the keywords returns nothing. `filter.update` can download signed hash lists.
+
+**Bans.** A session is disconnected, and its user hash and address refused at login for
+`banMinutes`, when it has offered
+
+- *more than* `banThreshold` (3) different ban-list files, or
+- `keywordBanThreshold` (5) different files refused for a keyword.
+
+0 turns either rule off. Unlike a blocked address, a banned client gets a server message
+saying why. Bans are kept in `banFile` across a restart. The admin dashboard lists, adds
+and lifts them, see [admin-status-dashboard.md](admin-status-dashboard.md).
 
 ---
 
-## 5. Operational notes
+## 5. What this deliberately does not do
+
+It does not judge behaviour. `udp.botDetection` does that, and only observes: it lists
+addresses whose UDP queries, or source requests over TCP and UDP, look automated, and
+blocks none of them (see [admin-status-dashboard.md](admin-status-dashboard.md)). The Rust
+`ed2k-server` can also throttle or ban them; that half is not ported. A static range list
+cannot replace it: flood sources rotate addresses, so the ones worth banning are not known
+in advance.
+
+Also absent: per-country welcome messages (eserver's `welcome.xx`).
+
+---
+
+## 6. Operational notes
 
 - `filter.ipfilter.file` stays in the repo root — it is operator-supplied. The GeoIP
   database lives under `data/` because the server downloads it, and `data/` is gitignored.

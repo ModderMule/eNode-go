@@ -149,7 +149,10 @@ udp:
   # the admin UI's Bots tab. It only observes: nothing is banned or dropped, and a
   # listed address stays subject to rateLimitPerIPPerMinute like any other. An address
   # is listed above floodQueriesPerMinute, or above minQueriesPerMinute when the gaps
-  # between its queries vary by less than maxIntervalStddevMs.
+  # between its queries vary by less than maxIntervalStddevMs. With it on, source
+  # requests over TCP and UDP are also counted by file, with fixed thresholds: an
+  # address that walks a long list of files, or asks for the same few many times a
+  # minute, is listed too.
   botDetection:
     enabled: true
     minQueriesPerMinute: 200

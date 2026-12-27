@@ -435,6 +435,13 @@ Three places apply it, because peers arrive by three routes:
 - `advertisableServers` collapses what is left across both sources when it builds
   `OP_SERVERLIST`.
 
+Several servers may share one address, so a UDP reply is matched to its server and not
+just to the address: by the challenge it echoes (`0x97`, `0xA3`), since each server was
+sent its own, otherwise by its source port (`PeerFrom`: the advertised obfuscated port,
+then tcp+14, +12, +4). An encrypted reply is tried with the key of each server there. A
+server alone at its address is accepted from any port, because a NAT may change it. If
+the port fits none of several servers, the sender counts as unknown.
+
 The canonicalization matters for IPv6: an operator who writes `2001:DB8::1` in the
 config and a peer that reports `2001:db8::1` are the same server, and comparing the
 raw strings would advertise it twice.

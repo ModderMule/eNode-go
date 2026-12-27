@@ -591,7 +591,7 @@ func TestMongoClientHashIndexUsed(t *testing.T) {
 	}
 }
 
-// GetSources on a popular file must read MaxWireSources index keys, not every source
+// GetSources on a popular file must read sourceCandidates index keys, not every source
 // of the file: the plan has to use the source lookup index and must not sort in
 // memory.
 func TestMongoSourceLookupUsesIndex(t *testing.T) {
@@ -655,8 +655,8 @@ func TestMongoSourceLookupUsesIndex(t *testing.T) {
 	if strings.Contains(plan, `"SORT"`) {
 		t.Errorf("winning plan sorts in memory instead of reading the index in order")
 	}
-	if n := keys.AsInt64(); n > MaxWireSources {
-		t.Errorf("examined %d index keys, want at most %d", n, MaxWireSources)
+	if n := keys.AsInt64(); n > sourceCandidates {
+		t.Errorf("examined %d index keys, want at most %d", n, sourceCandidates)
 	}
 	if got := len(engine.GetSources(fileHash, 4096)); got != MaxWireSources {
 		t.Errorf("GetSources returned %d sources, want %d", got, MaxWireSources)

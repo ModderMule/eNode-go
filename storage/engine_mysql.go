@@ -725,13 +725,7 @@ func (m *MySQLEngine) GetSources(fileHash []byte, fileSize uint64) []Source {
 		return nil
 	}
 	rows, err := m.query(
-		`SELECT c.id_ed2k, c.port, c.hash, c.crypt_options, c.ipv6, c.ipv6_reachable
-		 FROM sources s
-		 INNER JOIN clients c ON c.id = s.id_client
-		 INNER JOIN files f ON f.id = s.id_file
-		 WHERE f.hash = ? AND f.size = ? AND s.online = 1 AND c.online = 1
-		 ORDER BY s.time_offer DESC
-		 LIMIT 255`,
+		sqlSourceLookup("f.hash = ? AND f.size = ?"),
 		fileHash, fileSize,
 	)
 	if err != nil {
@@ -747,13 +741,7 @@ func (m *MySQLEngine) GetSourcesByHash(fileHash []byte) []Source {
 		return nil
 	}
 	rows, err := m.query(
-		`SELECT c.id_ed2k, c.port, c.hash, c.crypt_options, c.ipv6, c.ipv6_reachable
-		 FROM sources s
-		 INNER JOIN clients c ON c.id = s.id_client
-		 INNER JOIN files f ON f.id = s.id_file
-		 WHERE f.hash = ? AND s.online = 1 AND c.online = 1
-		 ORDER BY s.time_offer DESC
-		 LIMIT 255`,
+		sqlSourceLookup("f.hash = ?"),
 		fileHash,
 	)
 	if err != nil {
@@ -792,14 +780,19 @@ func (m *MySQLEngine) GetSourcesBatch(keys []SourceLookupKey) map[SourceLookupKe
 	rows, err := m.query(
 		`SELECT hash, size, id_ed2k, port, user_hash, crypt_options, ipv6, ipv6_reachable
 		 FROM (
+		  SELECT newest.*, ROW_NUMBER() OVER (PARTITION BY hash, size ORDER BY `+sqlSourceDirect+` DESC, rn) AS pick
+		  FROM (
 		   SELECT f.hash, f.size, c.id_ed2k, c.port, c.hash AS user_hash, c.crypt_options, c.ipv6, c.ipv6_reachable,
 		          ROW_NUMBER() OVER (PARTITION BY f.id ORDER BY s.time_offer DESC) AS rn
 		   FROM files f
 		   INNER JOIN sources s ON s.id_file = f.id AND s.online = 1
 		   INNER JOIN clients c ON c.id = s.id_client AND c.online = 1
 		   WHERE f.hash IN (`+sqlPlaceholders(len(hashArgs))+`)
+		  ) newest
+		  WHERE rn <= `+strconv.Itoa(sourceCandidates)+`
 		 ) ranked
-		 WHERE rn <= `+strconv.Itoa(MaxWireSources),
+		 WHERE pick <= `+strconv.Itoa(MaxWireSources)+`
+		 ORDER BY pick`,
 		hashArgs...,
 	)
 	if err != nil {
@@ -872,14 +865,19 @@ func (m *MySQLEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Source 
 	rows, err := m.query(
 		`SELECT hash, id_ed2k, port, user_hash, crypt_options, ipv6, ipv6_reachable
 		 FROM (
+		  SELECT newest.*, ROW_NUMBER() OVER (PARTITION BY hash ORDER BY `+sqlSourceDirect+` DESC, rn) AS pick
+		  FROM (
 		   SELECT f.hash, c.id_ed2k, c.port, c.hash AS user_hash, c.crypt_options, c.ipv6, c.ipv6_reachable,
 		          ROW_NUMBER() OVER (PARTITION BY f.hash ORDER BY s.time_offer DESC) AS rn
 		   FROM files f
 		   INNER JOIN sources s ON s.id_file = f.id AND s.online = 1
 		   INNER JOIN clients c ON c.id = s.id_client AND c.online = 1
 		   WHERE f.hash IN (`+sqlPlaceholders(len(hashArgs))+`)
+		  ) newest
+		  WHERE rn <= `+strconv.Itoa(sourceCandidates)+`
 		 ) ranked
-		 WHERE rn <= `+strconv.Itoa(MaxWireSources),
+		 WHERE pick <= `+strconv.Itoa(MaxWireSources)+`
+		 ORDER BY pick`,
 		hashArgs...,
 	)
 	if err != nil {
@@ -2568,4 +2566,26 @@ func applyIndexMigration(ctx context.Context, db *sql.DB, stmts []string) error 
 	}
 	logging.Infof("mysql: migration done in %s", time.Since(begin).Round(time.Millisecond))
 	return nil
+}
+
+// sqlSourceDirect is 1 for a source that can be connected to directly; see
+// sourceCandidates.
+var sqlSourceDirect = "(id_ed2k > " + strconv.Itoa(maxLowID) + " OR ipv6_reachable = 1)"
+
+// sqlSourceLookup selects the sources of the files where matches, in the projection
+// scanSources reads: the newest sourceCandidates, which the id_file_online_time index
+// returns in order, then the best MaxWireSources of those.
+func sqlSourceLookup(where string) string {
+	return `SELECT id_ed2k, port, hash, crypt_options, ipv6, ipv6_reachable
+		 FROM (
+		   SELECT c.id_ed2k, c.port, c.hash, c.crypt_options, c.ipv6, c.ipv6_reachable, s.time_offer
+		   FROM sources s
+		   INNER JOIN clients c ON c.id = s.id_client
+		   INNER JOIN files f ON f.id = s.id_file
+		   WHERE ` + where + ` AND s.online = 1 AND c.online = 1
+		   ORDER BY s.time_offer DESC
+		   LIMIT ` + strconv.Itoa(sourceCandidates) + `
+		 ) newest
+		 ORDER BY ` + sqlSourceDirect + ` DESC, time_offer DESC
+		 LIMIT ` + strconv.Itoa(MaxWireSources)
 }

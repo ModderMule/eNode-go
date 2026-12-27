@@ -8,6 +8,16 @@ import (
 
 const minZlibPayloadOnSend = 128
 
+const (
+	// searchResultOverhead is the row count and the more-results byte.
+	searchResultOverhead = 4 + 1
+	// searchRowFixedBytes is the most a row takes beside its text: hash, ID, port and
+	// tag count, then 12 tags of a type, a 3-byte name and at most a uint32 each.
+	searchRowFixedBytes = 16 + 4 + 2 + 4 + 12*8
+	// searchRowMetaBytes is the same for the 13 meta tags, one of which is a uint64.
+	searchRowMetaBytes = 13 * 12
+)
+
 type ServerConfig struct {
 	Name        string
 	Description string
@@ -244,24 +254,8 @@ func buildSearchResultPacketRaw(files []storage.File, moreAvailable bool) (*Buff
 		PacketItem{Type: TypeUint8, Value: OpSearchResult},
 		PacketItem{Type: TypeUint32, Value: uint32(len(files))},
 	)
-	for _, file := range files {
-		AddFile(&pack, SharedFile{
-			Name:       file.Name,
-			Size:       file.Size,
-			Type:       file.Type,
-			Sources:    file.Sources,
-			Completed:  file.Completed,
-			Title:      file.Title,
-			Artist:     file.Artist,
-			Album:      file.Album,
-			Runtime:    file.Runtime,
-			Bitrate:    file.Bitrate,
-			Codec:      file.Codec,
-			Hash:       file.Hash,
-			SourceID:   file.SourceID,
-			SourcePort: file.SourcePort,
-			Meta:       file.Meta,
-		})
+	for i := range files {
+		AddFile(&pack, searchResultRow(&files[i]))
 	}
 	more := uint8(0)
 	if moreAvailable {
@@ -628,4 +622,50 @@ func capWireSources(sources []storage.Source) []storage.Source {
 		return sources[:storage.MaxWireSources]
 	}
 	return sources
+}
+
+// searchResultRow is file as a search result carries it.
+func searchResultRow(file *storage.File) SharedFile {
+	return SharedFile{
+		Name:       file.Name,
+		Size:       file.Size,
+		Type:       file.Type,
+		Sources:    file.Sources,
+		Completed:  file.Completed,
+		Title:      file.Title,
+		Artist:     file.Artist,
+		Album:      file.Album,
+		Runtime:    file.Runtime,
+		Bitrate:    file.Bitrate,
+		Codec:      file.Codec,
+		Hash:       file.Hash,
+		SourceID:   file.SourceID,
+		SourcePort: file.SourcePort,
+		Meta:       file.Meta,
+	}
+}
+
+// searchPageRows is how many of files go in the next OP_SEARCHRESULT: at most
+// storage.MaxSearchPage, and no more than fit storage.MaxSearchPageBytes. At least one,
+// so paging always moves on.
+func searchPageRows(files []storage.File) int {
+	limit := min(len(files), storage.MaxSearchPage)
+	size := searchResultOverhead
+	for i := range limit {
+		size += searchRowMaxBytes(&files[i])
+		if size > storage.MaxSearchPageBytes {
+			return max(i, 1)
+		}
+	}
+	return limit
+}
+
+// searchRowMaxBytes is an upper bound of what AddFile writes for a row. A bound, so a
+// page is measured without encoding it twice.
+func searchRowMaxBytes(f *storage.File) int {
+	n := searchRowFixedBytes + len(f.Name) + len(f.Type) + len(f.Title) + len(f.Artist) + len(f.Album) + len(f.Codec)
+	if m := f.Meta; m != nil {
+		n += searchRowMetaBytes + len(m.FilePath) + len(m.CatalogID) + len(m.Indexer) + len(m.Magnet)
+	}
+	return n
 }

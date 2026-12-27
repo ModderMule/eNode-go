@@ -43,7 +43,7 @@ func TestReloadConfigEndpoint(t *testing.T) {
 		t.Fatalf("GET must not reload: %d", code)
 	}
 
-	w := do(s, "POST", "/api/reload-config", "", writeHdr("http://admin.local"))
+	w := do(s, "POST", "/api/reload-config", "", writeHdr("http://localhost:4560"))
 	var res ReloadResult
 	_ = json.Unmarshal(w.Body.Bytes(), &res)
 	t.Logf("input: same-origin POST /api/reload-config from loopback")

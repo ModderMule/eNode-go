@@ -27,6 +27,13 @@ import (
 // Headers that say a request was relayed but not for whom (Via,
 // X-Forwarded-Proto, X-Forwarded-Host) never vouch for anyone: a local proxy that
 // sends only those could be relaying any visitor from the internet.
+//
+// The Host must be localhost or an IP address too. A web page can re-point its own
+// DNS name at 127.0.0.1 (DNS rebinding); the browser on this machine then sends the
+// page's requests here from loopback, same-origin, so neither the peer address nor
+// the Origin check tells them from the operator. The Host still carries the page's
+// name. A request under any other name is treated like one from another machine: it
+// needs the credentials, which a browser never sends for a foreign name by itself.
 
 // appendedClientHeaders name the relayed client, the local proxy's hop last.
 var appendedClientHeaders = []string{"X-Forwarded-For", "Forwarded"}
@@ -49,6 +56,15 @@ func IsLocalRequest(r *http.Request) bool {
 	ip := net.ParseIP(ratelimit.PeerIP(r.RemoteAddr))
 	if ip == nil || !ip.IsLoopback() {
 		return false
+	}
+	if !isLocalHostName(r.Host) {
+		return false
+	}
+	// A local proxy may send its own address as Host and the visitor's here.
+	for _, h := range r.Header.Values("X-Forwarded-Host") {
+		if !isLocalHostName(h) {
+			return false
+		}
 	}
 	named := false
 	for _, h := range appendedClientHeaders {
@@ -123,7 +139,7 @@ func (s *Server) guard(sensitive bool, next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 			case sensitive:
-				http.Error(w, "administration is available from loopback, or with admin.username and admin.password configured",
+				http.Error(w, "administration is available from loopback (opened as localhost or 127.0.0.1), or with admin.username and admin.password configured",
 					http.StatusForbidden)
 				return
 			}
@@ -163,6 +179,23 @@ func sameOriginWrite(r *http.Request) bool {
 	}
 	u, err := url.Parse(origin)
 	return err == nil && u.Host == r.Host
+}
+
+// isLocalHostName reports whether a Host header names this machine in a way no DNS
+// record can fake: localhost, or an IP address. An empty one is no browser's.
+func isLocalHostName(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	_, ok := parseForwardedAddr(host)
+	return ok
 }
 
 // lastForwardedClient is the right-most client an appended header names: the

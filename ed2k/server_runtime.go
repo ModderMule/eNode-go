@@ -143,7 +143,7 @@ type UDPRuntimeConfig struct {
 	// RateLimitPerIPPerMinute caps UDP searches and source requests per address
 	// (IPv6 per /64); 0 is off. See config udp.rateLimitPerIPPerMinute.
 	RateLimitPerIPPerMinute int
-	// BotDetection is udp.botDetection: which UDP queriers are listed as bots.
+	// BotDetection is udp.botDetection: which queriers are listed as bots.
 	BotDetection BotDetectionConfig
 	// ForeignPerMinute and ForeignBurst limit foreign callback requests per address
 	// (natTraversal.foreignPerMinute / foreignBurst); ForeignPerMinute 0 is off.
@@ -229,8 +229,10 @@ type ServerRuntime struct {
 	boost atomic.Pointer[StatsBoost]
 	// usersCeilingWarned is when warnUsersOverCeiling last logged, in Unix nanoseconds.
 	usersCeilingWarned atomic.Int64
-	// bots lists the UDP queriers that look automated; it observes and refuses nothing.
+	// bots lists the queriers that look automated; it observes and refuses nothing.
 	bots *botDetector
+	// asks counts source requests over TCP and UDP for the bot rules in botsources.go.
+	asks *askDetector
 	// blocks counts what the runtime itself refused, for the admin surface.
 	blocks blockCounters
 	// liveMu guards live, every TCP session with a running read loop, logged in or
@@ -343,6 +345,7 @@ func NewServerRuntime(tcp TCPRuntimeConfig, udp UDPRuntimeConfig, store storage.
 		// A disabled limiter allows everything, so a zero config costs one branch.
 		udpLimiter:      ratelimit.New(udp.RateLimitPerIPPerMinute),
 		bots:            newBotDetector(),
+		asks:            newAskDetector(),
 		readCache:       newReadCache(store),
 		asyncDisconnect: isRemoteStorage(store),
 	}
@@ -399,6 +402,27 @@ func (s *ServerRuntime) blockedPeer(ip net.IP) (bool, string) {
 		return false, ""
 	}
 	return s.Filter.Blocked(ip)
+}
+
+// CloseBlockedSessions closes every TCP session whose address the access filter refuses
+// now, and returns how many. Accepting is the only other place the filter meets a TCP
+// client, so without this a newly listed address stays on until it reconnects. Called
+// when the filter's lists change.
+func (s *ServerRuntime) CloseBlockedSessions() int {
+	closed := 0
+	for _, c := range s.liveSessions() {
+		blocked, reason := s.blockedPeer(c.peerIP)
+		if !blocked {
+			continue
+		}
+		logging.Debugf("tcp session closed remote=%s reason=%s", c.remoteHost(), reason)
+		c.closeWithReason("access-filter")
+		closed++
+	}
+	if closed > 0 {
+		logging.Infof("access filter: closed %d session(s) from addresses it now blocks", closed)
+	}
+	return closed
 }
 
 // TCPHandler serves one accepted connection until it ends.
@@ -2130,6 +2154,7 @@ func (c *tcpClient) handleGetSources(data *Buffer, obfuscated bool) {
 	if !ok {
 		return
 	}
+	c.server.observeSourceAsk(c.peerIP, hash)
 	var sources []storage.Source
 	if !c.server.withheldHash(hash) {
 		sources = c.lookupGetSources(hash, fileSize)
@@ -2154,6 +2179,7 @@ func (c *tcpClient) handleGetSourcesIPv6(data *Buffer) {
 	if !ok {
 		return
 	}
+	c.server.observeSourceAsk(c.peerIP, hash)
 	var sources []storage.Source
 	if !c.server.withheldHash(hash) {
 		sources = c.server.v6PublishableSources(c.lookupGetSources(hash, fileSize))
@@ -2231,6 +2257,8 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 		c.sendSearchPage(nil)
 		return
 	}
+	// After the content filter, which judges every term the client sent.
+	expr = storage.NarrowHashSearch(expr)
 	if seeds, ok := storage.FindRelated(expr); ok {
 		// Not merged with meta or mirrored rows: those have no users to relate.
 		files := c.server.relatedSearch(expr, seeds)
@@ -2278,14 +2306,12 @@ func (c *tcpClient) sendSearchPage(files []storage.File) {
 	c.sendSearchPageUntil(files, time.Now().Add(c.server.tcp().MoreResultsTTL))
 }
 
-// sendSearchPageUntil sends the first storage.MaxSearchPage of files, keeps at most
+// sendSearchPageUntil sends the first page of files (see searchPageRows), keeps at most
 // MoreResultsMax of the remainder for OP_QUERY_MORE_RESULT until expires, and sets the
 // more-results flag accordingly.
 func (c *tcpClient) sendSearchPageUntil(files []storage.File, expires time.Time) {
-	page, rest := files, []storage.File(nil)
-	if len(files) > storage.MaxSearchPage {
-		page, rest = files[:storage.MaxSearchPage], files[storage.MaxSearchPage:]
-	}
+	rows := searchPageRows(files)
+	page, rest := files[:rows], files[rows:]
 	// Assigned before the send so a write error cannot leave a stale page pending.
 	c.keepPendingResults(rest, expires)
 	c.sendSearchResult(page, c.pendingCount() > 0)
@@ -3329,6 +3355,7 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 			continue
 		}
 		seen[hk] = struct{}{}
+		s.observeSourceAsk(NormalizeIP(remote.IP), hash)
 		if s.withheldHash(hash) {
 			continue
 		}
@@ -3355,7 +3382,7 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 
 func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, crypt *UDPCrypt, module string) {
 	format := s.udpSourceFormat(remote)
-	keys := s.parseUDPGetSources2Keys(b)
+	keys := s.parseUDPGetSources2Keys(b, NormalizeIP(remote.IP))
 	if len(keys) == 0 {
 		return
 	}
@@ -3377,7 +3404,7 @@ func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn 
 // format. Payload matches OP_GLOBGETSOURCES2 (repeated hash+size). Sending this
 // opcode is the opt-in, so the extended reply is safe on any arrival family.
 func (s *ServerRuntime) udpGlobGetSourcesIPv6(b *Buffer, remote *net.UDPAddr, conn UDPReplyConn, crypt *UDPCrypt, module string) {
-	keys := s.parseUDPGetSources2Keys(b)
+	keys := s.parseUDPGetSources2Keys(b, NormalizeIP(remote.IP))
 	if len(keys) == 0 {
 		return
 	}
@@ -3395,7 +3422,7 @@ func (s *ServerRuntime) udpGlobGetSourcesIPv6(b *Buffer, remote *net.UDPAddr, co
 	}
 }
 
-func (s *ServerRuntime) parseUDPGetSources2Keys(b *Buffer) []storage.SourceLookupKey {
+func (s *ServerRuntime) parseUDPGetSources2Keys(b *Buffer, from net.IP) []storage.SourceLookupKey {
 	var seen map[storage.SourceLookupKey]struct{}
 	keys := make([]storage.SourceLookupKey, 0, min(b.Remaining()/20, maxUDPGetSourcesHashes))
 	for n := 0; n < maxUDPGetSourcesHashes && b.Pos()+20 <= len(b.Bytes()); n++ {
@@ -3425,6 +3452,7 @@ func (s *ServerRuntime) parseUDPGetSources2Keys(b *Buffer) []storage.SourceLooku
 			continue
 		}
 		seen[key] = struct{}{}
+		s.observeSourceAsk(from, hash)
 		if s.withheldHash(key.Hash[:]) {
 			continue
 		}
@@ -3519,7 +3547,7 @@ func (s *ServerRuntime) udpCryptPingReply(data []byte, remote *net.UDPAddr, conn
 	if err != nil {
 		return
 	}
-	s.gossip().NoteInboundPingChallenge(remote.IP, challenge)
+	s.gossip().NoteInboundPingChallenge(remote, challenge)
 	reply := NewUDPCrypt(true, challenge).Encrypt(packet.Bytes())
 	if logging.DebugEnabled() {
 		LogUDPRaw(module, "send", remote.String(), reply)
@@ -3564,7 +3592,11 @@ func (s *ServerRuntime) udpGlobSearchReq(b *Buffer, remote *net.UDPAddr, conn UD
 	// asked for meta rows: it gets the pseudo-hash ones only when they go to every
 	// client. Kad rows are plain eD2K files and it gets those regardless.
 	// A related search is TCP only (see relatedsearch.go).
-	if s.queryBlocked(expr) || isRelatedSearch(expr) {
+	if s.queryBlocked(expr) {
+		return
+	}
+	expr = storage.NarrowHashSearch(expr)
+	if isRelatedSearch(expr) {
 		return
 	}
 	metaCh, cancelMeta := s.startMetaSearch(expr, false, true)
@@ -3600,7 +3632,11 @@ func (s *ServerRuntime) udpGlobSearchReq3(b *Buffer, remote *net.UDPAddr, conn U
 	}
 	flags := udpSearchFlags(tags)
 	metaCapable := flags&SrvCapUDPMetaSearch != 0
-	if s.queryBlocked(expr) || isRelatedSearch(expr) {
+	if s.queryBlocked(expr) {
+		return
+	}
+	expr = storage.NarrowHashSearch(expr)
+	if isRelatedSearch(expr) {
 		return
 	}
 	// SrvCapUDPNoMeta declines every catalogue row: the client already holds them
@@ -3636,7 +3672,7 @@ func (s *ServerRuntime) peerReplyCrypt(remote *net.UDPAddr, crypt *UDPCrypt) *UD
 	if crypt == nil || crypt.Status != CsEncrypting {
 		return crypt
 	}
-	if key, ok := s.gossip().ReplyKeyFor(remote.IP); ok {
+	if key, ok := s.gossip().ReplyKeyFor(remote); ok {
 		return NewUDPCrypt(true, key)
 	}
 	return crypt

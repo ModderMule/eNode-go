@@ -244,7 +244,7 @@ All of this is soft state that rebuilds itself:
 - **The gossip peer table.** The successor reads `server.met` at boot, so it misses peers
   learned since the last persist.
 - **Spam-detector observations of current sessions.** Its verdict log persists.
-- **Rate limiters, the UDP bot detector, admin counters and uptime, meta-search caches.**
+- **Rate limiters, the bot detector, admin counters and uptime, meta-search caches.**
   All start from zero.
 - **In-flight HTTP requests** on the admin dashboard, Meta API or server search. Both
   processes serve those sockets until the old one exits, so a request still running in

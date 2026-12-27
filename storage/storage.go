@@ -24,6 +24,17 @@ const (
 // wire-format ceiling, not a tuning knob.
 const MaxWireSources = 255
 
+// sourceCandidates is how many of a file's newest sources an engine looks at to pick
+// the MaxWireSources it returns. Sources that can be connected to directly — a HighID,
+// or an IPv6 address that passed the dial-back — come first, newest first, and LowID
+// ones fill up the rest. Most sessions are LowID, and a LowID requester cannot use a
+// LowID source at all, so the plain newest 255 of a popular file could hold next to
+// nothing it can reach. Bounded, so that file does not cost a read of all its sources.
+const sourceCandidates = 800
+
+// maxLowID is the highest client ID that is a LowID.
+const maxLowID = 0x00FFFFFF
+
 // MaxSearchResults is the most files FindBySearch may return for one query.
 //
 // Unlike MaxWireSources this *is* a tuning knob: OP_SEARCHRESULT carries its count in a
@@ -43,6 +54,14 @@ const searchRankScan = 20000
 // historical 255 so a single reply is byte-for-byte the size it always was; the rest of
 // the set is delivered through OP_QUERY_MORE_RESULT.
 const MaxSearchPage = 255
+
+// MaxSearchPageBytes is the most payload one OP_SEARCHRESULT may carry, before
+// compression; rows past it go to the next page. A client drops the whole page when it
+// cannot unpack it. eMule's limit is 250,000 bytes (srchybrid/ServerSocket.cpp:687), but
+// its unpack loop doubles a buffer of ten times the packed size and stops at the last
+// step below the limit (srchybrid/Packets.cpp:215), so a page that packs well can fail
+// from half of it on. Half always fits. 255 ordinary rows take about 40,000.
+const MaxSearchPageBytes = 125_000
 
 // offerBatchSize is how many offered files the DB engines write per multi-row
 // statement. A conforming eMule offers at most 200 files per OP_OFFERFILES
@@ -1136,8 +1155,9 @@ func (m *MemoryEngine) eachSourceLocked(head uint32, fn func(*memSource)) {
 }
 
 // capSourcesLocked returns up to MaxWireSources of a hash's sources offered at size
-// (0: any size), newest first. The MySQL and MongoDB engines get this from their
-// ORDER BY time_offer DESC LIMIT 255. The memory engine used to return everything,
+// (0: any size): of the newest sourceCandidates those that can be connected to directly,
+// then the LowID ones, each newest first. The MySQL and MongoDB engines pick the same
+// in their queries. The memory engine used to return everything,
 // which overflowed the count byte at 256, and then the oldest 255, so the newer
 // sources of a popular file were never handed out. The list is in offer order: a
 // new source and a re-offer are appended at the end.
@@ -1148,14 +1168,27 @@ func (m *MemoryEngine) capSourcesLocked(head uint32, size uint64) []Source {
 		more = m.more[head]
 	}
 	out := make([]Source, 0, min(len(more)+1, MaxWireSources))
-	matches := func(s *memSource) bool { return size == 0 || s.size == 0 || s.size == size }
-	for i := len(more) - 1; i >= 0 && len(out) < MaxWireSources; i-- {
-		if matches(&more[i]) {
-			out = append(out, more[i].source())
+	var low []*memSource
+	seen := 0
+	take := func(s *memSource) {
+		if size != 0 && s.size != 0 && s.size != size {
+			return
+		}
+		seen++
+		if s.id > maxLowID || s.flags&srcIPv6Reachable != 0 {
+			out = append(out, s.source())
+		} else if len(low) < MaxWireSources {
+			low = append(low, s)
 		}
 	}
-	if rec.first.peer != nil && len(out) < MaxWireSources && matches(&rec.first) {
-		out = append(out, rec.first.source())
+	for i := len(more) - 1; i >= 0 && len(out) < MaxWireSources && seen < sourceCandidates; i-- {
+		take(&more[i])
+	}
+	if rec.first.peer != nil && len(out) < MaxWireSources && seen < sourceCandidates {
+		take(&rec.first)
+	}
+	for _, s := range low[:min(len(low), MaxWireSources-len(out))] {
+		out = append(out, s.source())
 	}
 	return out
 }

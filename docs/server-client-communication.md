@@ -94,8 +94,11 @@ big-endian.
 lookup — the same reason MySQL keeps `hash` first in the unique pair. Each source
 records the size it was offered at, so `GetSources(hash, size)` and the search counters
 see only that size's sources, as MySQL and MongoDB do; the size-less 0x9a lookup gets
-them all. Sources come back newest offer first (a re-offer counts as new), matching the
-DB engines' `time_offer DESC`.
+them all. Of the newest 800 sources (a re-offer counts as new) a lookup returns at most 255:
+first those that can be connected to directly, a HighID or an IPv6 that passed the
+dial-back, then the LowID ones, each group newest first. A LowID requester cannot use a
+LowID source, and most sessions are LowID, so the plain newest 255 of a popular file
+could hold hardly any it can reach. Every engine does the same (`sourceCandidates`).
 
 **A zero-size offer is refused.** If `FT_FILESIZE` is absent, or present but not an
 integer, the parsed size is `0` and the record is dropped before it reaches storage, with
@@ -397,7 +400,8 @@ its value must be `0x00` or `0x01`. Two trailing bytes, or a `0x02`, are logged 
 unexpected AddData and the flag is left false — so the client's More button never appears.
 The byte is therefore always emitted, `0x00` meaning "that was everything".
 
-Results are paged at `storage.MaxSearchPage` (255) per packet, with the remainder held on
+Results are paged at `storage.MaxSearchPage` (255) per packet, or earlier when the rows
+reach `storage.MaxSearchPageBytes` (125,000 bytes unpacked), with the remainder held on
 the connection and served by `OP_QUERY_MORE_RESULT`. The engines' fetch ceiling is
 `storage.MaxSearchResults` (1000): previously it was also 255, i.e. the same number as the
 page size, so a deeper result set was silently truncated with no way for a client to ask
@@ -426,28 +430,29 @@ is ignored:
 | `magnet:?xt=ed2k:HASH`, `magnet:?xt=urn:ed2k:HASH`, `magnet:?xt=urn:ed2khash:HASH` | the hash, any size |
 
 The leaf is a per-file predicate in the ordinary tree, so it combines with AND, OR,
-NOT and the search window's filters, and every one of them is applied. It is answered
+NOT and the search window's filters; which of those count is below. It is answered
 over TCP and over UDP (`OP_GLOBSEARCHREQ`, `…REQ2`, `…REQ3`), by every storage engine.
 Web front ends use it to ask each server about one file; ed2k.shortypower.org
 (ed2k-stats) is an example.
 
-**This differs from Lugdunum.** eserver also reads a hash term anywhere in the tree,
+**Filters beside a hash are ignored, as on Lugdunum.** eserver reads a hash term anywhere in the tree,
 but then skips some of the conditions ANDed with it. Measured on 17.14 and 17.15 in the
 interop rig (2026-11-16), one published file `lovely tune.mp3`, Audio, 5 000 000 bytes,
 searched by its hash:
 
 | Combined with `ed2k::HASH` | eserver 17.14 / 17.15 | eNode-go |
 |---|---|---|
-| non-matching type (either order), size, or type AND size | file returned, filter ignored | no result |
-| `NOT <word in the name>` | file returned, NOT ignored | no result |
+| non-matching type (either order), size, or type AND size | file returned, filter ignored | the same |
+| `NOT <word in the name>` | file returned, NOT ignored | the same |
 | non-matching keyword or extension (`ext=pdf`) | no result | no result |
 | matching keyword AND non-matching type | no result | no result |
 | `OR <other word>` | both files | both files |
 
-Without a hash, eserver applies the same type, size and NOT filters normally. So an
-eMule user who pastes an ed2k link while a type is selected finds the file on eserver
-and not on eNode-go. eNode-go keeps the stricter reading on purpose: the client asked
-for both conditions.
+Without a hash, both servers apply the same type, size and NOT filters normally. So an
+eMule user who pastes an ed2k link while a type is still selected finds the file.
+eNode-go does it in `storage.NarrowHashSearch`: a hash on the AND path from the root,
+with only filters and NOTs beside it, is searched alone. The size inside a link belongs
+to the hash term and still counts. Until 2026-12-27 every condition was applied.
 
 **Related search.** `related::HASH[::HASH…]` or `related:SIZE:HASH`, up to 32 files,
 is sent by eMule's and eMuleQt's "Search related files". They offer that command only

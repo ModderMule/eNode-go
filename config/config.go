@@ -414,7 +414,8 @@ type UDPConfig struct {
 	TrackClientPorts bool `yaml:"trackClientPorts"`
 }
 
-// BotDetectionConfig is udp.botDetection. It only observes: a flagged address is
+// BotDetectionConfig is udp.botDetection. The thresholds are for UDP queries; Enabled
+// also turns on the rules for source requests over TCP and UDP. It only observes: a flagged address is
 // listed in the admin UI and stays subject to rateLimitPerIPPerMinute like any other.
 type BotDetectionConfig struct {
 	// Enabled is a pointer so an absent key means on.

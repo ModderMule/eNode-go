@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -186,7 +187,8 @@ const parkedRetryRounds = 8
 
 // maxInboundChallenges caps the crypt-ping challenges kept for the shared-socket layout.
 // Anyone can send a crypt-ping, so the map must not grow with the traffic.
-const maxInboundChallenges = 1024
+// Every sender takes two entries, see NoteInboundPingChallenge.
+const maxInboundChallenges = 2048
 
 // maxClientIPs and clientIPSweepCooldown bound GossipHandler.NoteClient so heavy
 // TCP accept traffic never triggers an O(N) global-lock scan on every accept.
@@ -494,6 +496,9 @@ func (g *GossipHandler) NoteRegistration(from net.IP, announcedPort uint16, obfu
 	}
 }
 
+// The Note functions below take the peer a reply came from as its eD2K endpoint, which
+// PeerFrom or the echoed challenge resolves from the datagram.
+
 // NoteStatRes records what a peer's OP_GLOBSERVSTATRES told us and advances it to
 // peerKeyed once we hold a ServerKey.
 //
@@ -501,14 +506,14 @@ func (g *GossipHandler) NoteRegistration(from net.IP, announcedPort uint16, obfu
 // challenge we sent. A reply that does not match is dropped: it is either a stale
 // datagram or a spoof, and adopting a ServerKey from it would make every later
 // obfuscated frame undecryptable at the far end.
-func (g *GossipHandler) NoteStatRes(from net.IP, fields StatResFields, challengeMatches bool) {
-	if g == nil || from == nil {
+func (g *GossipHandler) NoteStatRes(from PeerAddr, fields StatResFields, challengeMatches bool) {
+	if g == nil || from.IP == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	p := g.findByIPLocked(from)
+	p := g.peerLocked(from)
 	if p == nil {
 		logging.Debugf("gossip: received a pong from unknown server %s, ignoring", from)
 		return
@@ -540,14 +545,14 @@ func (g *GossipHandler) NoteStatRes(from net.IP, fields StatResFields, challenge
 // NoteDescription records a peer's name/description reply and advances it to
 // peerDescribed. A reply failing the sanity check leaves the peer where it is, matching
 // eserver's "received a bad name:desc reply from server %s:%d (bad name)/(bad desc)".
-func (g *GossipHandler) NoteDescription(from net.IP, name, desc string) bool {
-	if g == nil || from == nil {
+func (g *GossipHandler) NoteDescription(from PeerAddr, name, desc string) bool {
+	if g == nil || from.IP == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	p := g.findByIPLocked(from)
+	p := g.peerLocked(from)
 	if p == nil {
 		logging.Debugf("gossip: received a name:desc reply from unknown server %s", from)
 		return false
@@ -576,8 +581,8 @@ func (g *GossipHandler) NoteDescription(from net.IP, name, desc string) bool {
 // NoteServerSearch records where a peer says its server-to-server search service is.
 // An advert that is not a plain http(s) URL of a sane length is taken as none: the
 // value comes from the peer and is later dialled.
-func (g *GossipHandler) NoteServerSearch(from net.IP, advert ServerSearchAdvert) {
-	if g == nil || from == nil {
+func (g *GossipHandler) NoteServerSearch(from PeerAddr, advert ServerSearchAdvert) {
+	if g == nil || from.IP == nil {
 		return
 	}
 	g.mu.Lock()
@@ -585,7 +590,7 @@ func (g *GossipHandler) NoteServerSearch(from net.IP, advert ServerSearchAdvert)
 	if !validServerSearchAdvertWith(advert, g.cfg.AllowPrivatePeers) {
 		advert = ServerSearchAdvert{}
 	}
-	p := g.findByIPLocked(from)
+	p := g.peerLocked(from)
 	if p == nil || p.ServerSearch == advert {
 		return
 	}
@@ -597,8 +602,8 @@ func (g *GossipHandler) NoteServerSearch(from net.IP, advert ServerSearchAdvert)
 
 // NoteEd3k records the ed3k index node a peer advertises. A value that is not a
 // valid ed3k:node link is taken as none.
-func (g *GossipHandler) NoteEd3k(from net.IP, link string) {
-	if g == nil || from == nil {
+func (g *GossipHandler) NoteEd3k(from PeerAddr, link string) {
+	if g == nil || from.IP == nil {
 		return
 	}
 	if link != "" {
@@ -608,7 +613,7 @@ func (g *GossipHandler) NoteEd3k(from net.IP, link string) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	p := g.findByIPLocked(from)
+	p := g.peerLocked(from)
 	if p == nil || p.Ed3k == link {
 		return
 	}
@@ -643,8 +648,12 @@ func (g *GossipHandler) IsServer(ip net.IP) bool {
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	p := g.findByIPLocked(ip)
-	return p != nil && g.advertisableLocked(p)
+	for _, p := range g.peersAtLocked(ip) {
+		if g.advertisableLocked(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // SearchPeers returns copies of the admitted peers that advertise a server-to-server
@@ -668,13 +677,13 @@ func (g *GossipHandler) SearchPeers() []PeerServer {
 
 // NoteVerified marks a peer as having completed the obfuscated list exchange, the last
 // step before it may be advertised.
-func (g *GossipHandler) NoteVerified(from net.IP) {
-	if g == nil || from == nil {
+func (g *GossipHandler) NoteVerified(from PeerAddr) {
+	if g == nil || from.IP == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if p := g.findByIPLocked(from); p != nil {
+	if p := g.peerLocked(from); p != nil {
 		p.LastSeen = time.Now()
 		p.Failures = 0
 		g.promoteLocked(p, peerVerified)
@@ -707,8 +716,11 @@ func (g *GossipHandler) SetOurChallenge(addr PeerAddr, challenge uint32) {
 // Recorded for addresses not in the table yet as well, because a peer's first ping and
 // its first registration race and it will not ping again for an hour. That makes the map
 // writable by anyone, so it is capped; ReplyKeyFor only ever reads it for a known peer.
-func (g *GossipHandler) NoteInboundPingChallenge(from net.IP, challenge uint32) {
-	if g == nil || from == nil || challenge == 0 {
+//
+// Held per sender port as well as per address: two servers behind one address each ping
+// with their own challenge, and the second must not replace the first's.
+func (g *GossipHandler) NoteInboundPingChallenge(from *net.UDPAddr, challenge uint32) {
+	if g == nil || from == nil || from.IP == nil || challenge == 0 {
 		return
 	}
 	g.mu.Lock()
@@ -716,29 +728,36 @@ func (g *GossipHandler) NoteInboundPingChallenge(from net.IP, challenge uint32) 
 	if !g.sharesPingPortLocked() {
 		return
 	}
-	key := NormalizeIP(from).String()
-	if _, held := g.inboundChallenges[key]; !held && len(g.inboundChallenges) >= maxInboundChallenges {
-		for victim := range g.inboundChallenges {
-			delete(g.inboundChallenges, victim)
-			break
+	ip := NormalizeIP(from.IP)
+	for _, key := range []string{ip.String(), udpEndpoint(ip, from.Port)} {
+		if _, held := g.inboundChallenges[key]; !held && len(g.inboundChallenges) >= maxInboundChallenges {
+			for victim := range g.inboundChallenges {
+				delete(g.inboundChallenges, victim)
+				break
+			}
 		}
+		g.inboundChallenges[key] = challenge
 	}
-	g.inboundChallenges[key] = challenge
 }
 
 // ReplyKeyFor returns the key a reply to a peer server must be encrypted with when it
 // leaves the shared tcp+12 socket: that peer's last crypt-ping challenge. False in the
 // default layout, for an address that is not a peer, and for a peer that has not pinged.
-func (g *GossipHandler) ReplyKeyFor(to net.IP) (uint32, bool) {
-	if g == nil || to == nil {
+// The challenge the same port sent wins over the address's last one.
+func (g *GossipHandler) ReplyKeyFor(to *net.UDPAddr) (uint32, bool) {
+	if g == nil || to == nil || to.IP == nil {
 		return 0, false
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	if !g.sharesPingPortLocked() || g.findByIPLocked(to) == nil {
+	ip := NormalizeIP(to.IP)
+	if !g.sharesPingPortLocked() || len(g.peersAtLocked(ip)) == 0 {
 		return 0, false
 	}
-	challenge, ok := g.inboundChallenges[NormalizeIP(to).String()]
+	if challenge, ok := g.inboundChallenges[udpEndpoint(ip, to.Port)]; ok {
+		return challenge, true
+	}
+	challenge, ok := g.inboundChallenges[ip.String()]
 	return challenge, ok
 }
 
@@ -755,42 +774,41 @@ func (g *GossipHandler) SetPlainChallenge(addr PeerAddr, challenge uint32) {
 	}
 }
 
-// PingChallengesFor returns the phase-2 ping challenges a reply from a source address may
-// be keyed on: the outstanding one, then the one before it. The receive path needs them to
-// decrypt that peer's obf-ping reply, which is keyed on the challenge rather than on any
-// ServerKey, and every reply of a peer that shares its tcp+12 socket.
-func (g *GossipHandler) PingChallengesFor(ip net.IP) []uint32 {
+// PeersAt returns copies of the peers at an address, lowest port first. Usually one;
+// an operator can run several servers behind one address.
+func (g *GossipHandler) PeersAt(ip net.IP) []PeerServer {
 	if g == nil || ip == nil {
 		return nil
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	p := g.findByIPLocked(ip)
-	if p == nil {
-		return nil
-	}
-	out := make([]uint32, 0, 2)
-	for _, c := range []uint32{p.OurChallenge, p.PrevChallenge} {
-		if c != 0 {
-			out = append(out, c)
-		}
+	found := g.peersAtLocked(ip)
+	out := make([]PeerServer, 0, len(found))
+	for _, p := range found {
+		out = append(out, *p)
 	}
 	return out
 }
 
-// PeerByIP returns a copy of the peer at an address, for the receive path which knows
-// only the source IP.
-func (g *GossipHandler) PeerByIP(ip net.IP) (PeerServer, bool) {
-	if g == nil || ip == nil {
+// PeerFrom returns a copy of the peer a datagram came from. The only peer at an address
+// is taken whatever the source port, as a NAT may have changed it. Between several the
+// source port decides, by the ports each server sends from; none matching means the
+// sender is not known.
+func (g *GossipHandler) PeerFrom(from *net.UDPAddr) (PeerServer, bool) {
+	if g == nil || from == nil {
 		return PeerServer{}, false
 	}
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	p := g.findByIPLocked(ip)
-	if p == nil {
-		return PeerServer{}, false
+	peers := g.PeersAt(from.IP)
+	if len(peers) == 1 {
+		return peers[0], true
 	}
-	return *p, true
+	best, bestRank := PeerServer{}, 0
+	for i := range peers {
+		if rank := peers[i].sendsFrom(from.Port); rank > bestRank {
+			best, bestRank = peers[i], rank
+		}
+	}
+	return best, bestRank > 0
 }
 
 // Contactable returns copies of the peers that are not parked. Copies so a caller can
@@ -987,25 +1005,66 @@ func (g *GossipHandler) isSelfLocked(addr PeerAddr) bool {
 // senderIsKnownLocked reports whether we have at least exchanged a bootstrap ping with
 // this address, which is the bar for trusting a peer list from it.
 func (g *GossipHandler) senderIsKnownLocked(ip net.IP) bool {
-	p := g.findByIPLocked(ip)
-	return p != nil && p.State >= peerKeyed
-}
-
-// findByIPLocked locates a peer by IP alone. The receive path knows only the source
-// address, and a peer's source port for gossip is its obfuscated port rather than the
-// eD2K port it is keyed on, so the lookup cannot use the full endpoint.
-//
-// One server per IP is assumed. Two eD2K servers behind one address is possible in
-// principle but the protocol gives us no way to tell their datagrams apart, and eserver
-// has the same limitation.
-func (g *GossipHandler) findByIPLocked(ip net.IP) *PeerServer {
-	want := NormalizeIP(ip).String()
-	for _, p := range g.peers {
-		if p.Addr.IP.String() == want {
-			return p
+	for _, p := range g.peersAtLocked(ip) {
+		if p.State >= peerKeyed {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+// peerLocked returns the peer with an eD2K endpoint, or nil.
+func (g *GossipHandler) peerLocked(addr PeerAddr) *PeerServer {
+	addr.IP = NormalizeIP(addr.IP)
+	return g.peers[addr.String()]
+}
+
+// peersAtLocked returns the peers at an address, lowest port first.
+func (g *GossipHandler) peersAtLocked(ip net.IP) []*PeerServer {
+	want := NormalizeIP(ip)
+	var out []*PeerServer
+	for _, p := range g.peers {
+		if p.Addr.IP.Equal(want) {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Addr.Port < out[j].Addr.Port })
+	return out
+}
+
+// udpEndpoint is the inboundChallenges key of one sender port.
+func udpEndpoint(ip net.IP, port int) string {
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port))
+}
+
+// sendsFrom ranks how surely a server sends from a UDP port, 0 for not at all: the
+// obfuscated port it advertised, then the defaults derived from its eD2K port. Servers
+// a few ports apart overlap (one's tcp+12 is another's tcp+4), hence a rank.
+func (p *PeerServer) sendsFrom(port int) int {
+	base := int(p.Addr.Port)
+	switch {
+	case p.UDPPortObf != 0 && port == int(p.UDPPortObf):
+		return 4
+	case p.UDPPortObf == 0 && port == base+peerGossipOffset:
+		return 3
+	case port == base+peerObfPingOffset:
+		return 2
+	case port == base+peerMainUDPOffset:
+		return 1
+	}
+	return 0
+}
+
+// challenges are the phase-2 pings a reply of this peer may be keyed on: the
+// outstanding one, then the one before it.
+func (p *PeerServer) challenges() []uint32 {
+	out := make([]uint32, 0, 2)
+	for _, c := range []uint32{p.OurChallenge, p.PrevChallenge} {
+		if c != 0 {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // promoteLocked advances a peer's state, never regressing it. Monotonic because the

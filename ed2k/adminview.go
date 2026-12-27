@@ -228,7 +228,7 @@ func (s *ServerRuntime) BlockStats() BlockStats {
 	return st
 }
 
-// Bots returns the UDP queriers the bot detector has flagged, highest rate first.
+// Bots returns the queriers the bot rules have flagged, highest UDP rate first.
 func (s *ServerRuntime) Bots() []BotDetection {
 	return s.bots.snapshot()
 }

@@ -2,6 +2,7 @@ package ed2k
 
 import (
 	"net"
+	"slices"
 
 	"enode/logging"
 	"enode/storage"
@@ -62,19 +63,33 @@ func (s *ServerRuntime) GossipSearchPeers() []PeerServer {
 // Without these, both replies fell through to the crypt-ping heuristic or the
 // unsupported-protocol log and were silently dropped — so a peer never got past phase 2
 // and gossip could not complete against a real eserver.
+//
+// Every server at the address is tried: which one sent it is only known once a key fits.
 func (s *ServerRuntime) decryptPeerReply(data []byte, from net.IP) []byte {
 	g := s.gossip()
 	if g == nil {
 		return data
 	}
-	if peer, ok := g.PeerByIP(from); ok && peer.ServerKey != 0 {
-		if reply := NewUDPCrypt(true, peer.ServerKey).DecryptFromServer(data); len(reply) > 0 && reply[0] == PrED2K {
+	peers := g.PeersAt(from)
+	try := func(key uint32) []byte {
+		if reply := NewUDPCrypt(true, key).DecryptFromServer(data); len(reply) > 0 && reply[0] == PrED2K {
+			return reply
+		}
+		return nil
+	}
+	for i := range peers {
+		if peers[i].ServerKey == 0 {
+			continue
+		}
+		if reply := try(peers[i].ServerKey); reply != nil {
 			return reply
 		}
 	}
-	for _, challenge := range g.PingChallengesFor(from) {
-		if reply := NewUDPCrypt(true, challenge).DecryptFromServer(data); len(reply) > 0 && reply[0] == PrED2K {
-			return reply
+	for i := range peers {
+		for _, challenge := range peers[i].challenges() {
+			if reply := try(challenge); reply != nil {
+				return reply
+			}
 		}
 	}
 	return data
@@ -105,7 +120,7 @@ func (s *ServerRuntime) udpServerListReq(b *Buffer, remote *net.UDPAddr, conn UD
 	g.NoteRegistration(remote.IP, port, obfuscated)
 
 	if obfuscated {
-		s.sendPeerList(remote, conn, false, module)
+		s.sendPeerList(remote, PeerAddr{IP: NormalizeIP(remote.IP), Port: port}, conn, false, module)
 	}
 }
 
@@ -120,7 +135,11 @@ func (s *ServerRuntime) udpServerListReq2(remote *net.UDPAddr, conn UDPReplyConn
 		logging.Debugf("[module=%s] ignoring non-obfuscated peer-list request from %s", module, remote)
 		return
 	}
-	s.sendPeerList(remote, conn, wantIPv6, module)
+	var requester PeerAddr
+	if p, ok := s.gossip().PeerFrom(remote); ok {
+		requester = p.Addr
+	}
+	s.sendPeerList(remote, requester, conn, wantIPv6, module)
 }
 
 // udpServerListRes handles OP_SERVER_LIST_RES (0xA1) and OP_SERVER_LIST_RES_IPV6 (0xA8):
@@ -167,24 +186,33 @@ func (s *ServerRuntime) udpGlobServStatRes(b *Buffer, remote *net.UDPAddr, obfus
 	if g == nil {
 		return
 	}
-	peer, known := g.PeerByIP(remote.IP)
-	if !known {
-		logging.Debugf("[module=%s] received a pong from unknown server %s chl=%x %d users, %d files",
-			module, remote, fields.Challenge, fields.Users, fields.Files)
-		return
-	}
-	var matches bool
-	if obfuscated {
-		matches = fields.Challenge == peer.OurChallenge ||
-			(peer.PlainChallenge != 0 && fields.Challenge == peer.PlainChallenge)
-	} else {
+	if !obfuscated {
 		// Plaintext 0x97 cannot establish a ServerKey or advance a peer to peerKeyed;
 		// only a matching plain phase-1 challenge counts as a liveness pong.
 		fields.Extended = false
 		fields.ServerKey = 0
-		matches = peer.PlainChallenge != 0 && fields.Challenge == peer.PlainChallenge
 	}
-	g.NoteStatRes(remote.IP, fields, matches)
+	// The echoed challenge names the server among several at one address, whatever port
+	// the reply came from: each was sent its own.
+	matches := func(p *PeerServer) bool {
+		return obfuscated && fields.Challenge == p.OurChallenge ||
+			p.PlainChallenge != 0 && fields.Challenge == p.PlainChallenge
+	}
+	peers := g.PeersAt(remote.IP)
+	for i := range peers {
+		if matches(&peers[i]) {
+			g.NoteStatRes(peers[i].Addr, fields, true)
+			return
+		}
+	}
+	if len(peers) == 0 {
+		logging.Debugf("[module=%s] received a pong from unknown server %s chl=%x %d users, %d files",
+			module, remote, fields.Challenge, fields.Users, fields.Files)
+		return
+	}
+	if p, ok := g.PeerFrom(remote); ok {
+		g.NoteStatRes(p.Addr, fields, false)
+	}
 }
 
 // udpServerDescRes handles an inbound 0xA3 — a peer answering our name/description
@@ -204,34 +232,31 @@ func (s *ServerRuntime) udpServerDescRes(b *Buffer, remote *net.UDPAddr, obfusca
 	if g == nil {
 		return
 	}
-	peer, known := g.PeerByIP(remote.IP)
+	peer, known := g.PeerFrom(remote)
+	if d.HasChallenge {
+		// As in udpGlobServStatRes, the challenge names the server.
+		for _, p := range g.PeersAt(remote.IP) {
+			if slices.Contains(p.challenges(), d.Challenge) {
+				peer, known = p, true
+				break
+			}
+		}
+	}
 	if !known || peer.State < peerKeyed {
 		logging.Debugf("[module=%s] ignoring OP_SERVER_DESC_RES from unkeyed server %s", module, remote)
 		return
 	}
-	if d.HasChallenge {
-		challenges := g.PingChallengesFor(remote.IP)
-		if len(challenges) > 0 {
-			matched := false
-			for _, ch := range challenges {
-				if d.Challenge == ch {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				logging.Debugf("[module=%s] ignoring OP_SERVER_DESC_RES from %s: challenge 0x%08x mismatch",
-					module, remote, d.Challenge)
-				return
-			}
-		}
+	if sent := peer.challenges(); d.HasChallenge && len(sent) > 0 && !slices.Contains(sent, d.Challenge) {
+		logging.Debugf("[module=%s] ignoring OP_SERVER_DESC_RES from %s: challenge 0x%08x mismatch",
+			module, remote, d.Challenge)
+		return
 	}
 	// Only a reply that passed the admission test may say where the peer's search
 	// service is, and every reply says it afresh: a peer that stops advertising
 	// stops being called.
-	if g.NoteDescription(remote.IP, d.Name, d.Desc) {
-		g.NoteServerSearch(remote.IP, d.ServerSearch)
-		g.NoteEd3k(remote.IP, d.Ed3k)
+	if g.NoteDescription(peer.Addr, d.Name, d.Desc) {
+		g.NoteServerSearch(peer.Addr, d.ServerSearch)
+		g.NoteEd3k(peer.Addr, d.Ed3k)
 	}
 }
 
@@ -243,13 +268,16 @@ func (s *ServerRuntime) udpServerDescRes(b *Buffer, remote *net.UDPAddr, obfusca
 //
 // The requester itself is left out. It learns nothing from its own address, and a peer
 // without a dependable self-check takes the entry at face value: eserver added itself to
-// its table, pinged itself and counted the result among its working servers.
-func (s *ServerRuntime) sendPeerList(remote *net.UDPAddr, conn UDPReplyConn, wantIPv6 bool, module string) {
+// its table, pinged itself and counted the result among its working servers. requester is
+// its eD2K endpoint, so another server at the same address stays listed; without a port
+// the requester is not known and every entry at the address is left out.
+func (s *ServerRuntime) sendPeerList(remote *net.UDPAddr, requester PeerAddr, conn UDPReplyConn, wantIPv6 bool, module string) {
 	g := s.gossip()
 	if g == nil {
 		return
 	}
-	peers := withoutPeerIP(g.Verified(), remote.IP)
+	requester.IP = remote.IP
+	peers := withoutPeer(g.Verified(), requester)
 	var packet *Buffer
 	var err error
 	if wantIPv6 {
@@ -367,13 +395,13 @@ func ParseServerDesc(b *Buffer) (ServerDesc, error) {
 	return ServerDesc{Name: name, Desc: desc}, nil
 }
 
-// withoutPeerIP returns peers minus every entry at ip. Matched on the address alone, as
-// findByIPLocked does: one server per IP is what the rest of the peer table assumes.
-func withoutPeerIP(peers []PeerAddr, ip net.IP) []PeerAddr {
-	want := NormalizeIP(ip).String()
+// withoutPeer returns peers minus self, or minus every entry at its address when its port
+// is 0.
+func withoutPeer(peers []PeerAddr, self PeerAddr) []PeerAddr {
+	ip := NormalizeIP(self.IP)
 	out := make([]PeerAddr, 0, len(peers))
 	for _, p := range peers {
-		if NormalizeIP(p.IP).String() != want {
+		if !p.IP.Equal(ip) || self.Port != 0 && p.Port != self.Port {
 			out = append(out, p)
 		}
 	}

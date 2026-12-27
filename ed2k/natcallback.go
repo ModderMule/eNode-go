@@ -661,6 +661,23 @@ func (s *ServerRuntime) observeUDPQuerier(key string) {
 	}
 }
 
+// observeSourceAsk feeds the scanner and hammer rules, which only observe. A peer server
+// asks on behalf of its own clients, which looks exactly like a scanner, so it is never
+// listed.
+func (s *ServerRuntime) observeSourceAsk(ip net.IP, hash []byte) {
+	if !s.udp().BotDetection.Enabled {
+		return
+	}
+	rule, reason := s.asks.record(ip, hash)
+	if rule == "" || s.IsGossipServer(ip) {
+		return
+	}
+	key := addressKey(ip)
+	s.bots.note(key, rule, reason)
+	s.blocks.bots.Add(1)
+	logging.Warnf("source requests look automated source=%s %s (observed only, not blocked)", key, reason)
+}
+
 // hasConnectionFrom reports whether a TCP connection from ip's address is open here.
 func (s *ServerRuntime) hasConnectionFrom(ip net.IP) bool {
 	key := addressKey(NormalizeIP(ip))

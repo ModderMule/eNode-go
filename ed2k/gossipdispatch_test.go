@@ -76,7 +76,7 @@ func TestDispatchObfuscatedRegistrationVerifies(t *testing.T) {
 	}
 	feed(t, rt, conn, "203.0.113.5", pkt.Bytes(), true)
 
-	p, ok := g.PeerByIP(net.ParseIP("203.0.113.5"))
+	p, ok := peerAt(g, net.ParseIP("203.0.113.5"))
 	stats := g.Stats()
 	t.Logf("input: obfuscated 0xA0 from 203.0.113.5 announcing port 4661")
 	t.Logf("output: known=%v state=%s verified=%d rejectedPlaintext=%d", ok, p.State, len(g.Verified()), stats.RejectedPlaintext)
@@ -106,7 +106,7 @@ func TestDispatchPlaintextRegistrationDoesNotVerify(t *testing.T) {
 	// Same listener (enableCrypt=true), but sent in the clear.
 	feed(t, rt, conn, "203.0.113.6", pkt.Bytes(), false)
 
-	p, ok := g.PeerByIP(net.ParseIP("203.0.113.6"))
+	p, ok := peerAt(g, net.ParseIP("203.0.113.6"))
 	stats := g.Stats()
 	t.Logf("input: PLAINTEXT 0xA0 on the obfuscated listener")
 	t.Logf("output: known=%v state=%s verified=%d rejectedPlaintext=%d",
@@ -160,7 +160,7 @@ func TestDispatchStatResKeysPeer(t *testing.T) {
 		UDPPortObf: 4675, TCPPortObf: 4661, UDPServerKey: 0xBAD1,
 	}, 0, 0, 0)
 	feed(t, rt, conn, "203.0.113.8", bad.Bytes(), true)
-	p, _ := g.PeerByIP(addr.IP)
+	p, _ := peerAt(g, addr.IP)
 	t.Logf("input: 0x97 echoing 0xDEADBEEF where we sent 0xFEEDFACE")
 	t.Logf("output: state=%s ServerKey=0x%08x", p.State, p.ServerKey)
 	if p.State != peerSeen || p.ServerKey != 0 {
@@ -172,7 +172,7 @@ func TestDispatchStatResKeysPeer(t *testing.T) {
 		UDPPortObf: 4675, TCPPortObf: 4661, UDPServerKey: 0xC0FFEE,
 	}, 0, 0, 0)
 	feed(t, rt, conn, "203.0.113.8", good.Bytes(), true)
-	p, _ = g.PeerByIP(addr.IP)
+	p, _ = peerAt(g, addr.IP)
 	t.Logf("input: 0x97 echoing the correct 0xFEEDFACE")
 	t.Logf("output: state=%s ServerKey=0x%08x portUDPOBF=%d", p.State, p.ServerKey, p.UDPPortObf)
 	if p.State != peerKeyed {
@@ -209,7 +209,7 @@ func TestDispatchDescResPromotesPeer(t *testing.T) {
 			}
 			feed(t, rt, conn, "203.0.113.9", pkt.Bytes(), true)
 
-			p, _ := g.PeerByIP(addr.IP)
+			p, _ := peerAt(g, addr.IP)
 			t.Logf("input: %s-form 0xA3 with name=%q desc=%q", form, "lugdunum-ref", "reference server")
 			t.Logf("output: state=%s name=%q desc=%q", p.State, p.Name, p.Desc)
 			if p.State != peerDescribed {
@@ -612,7 +612,7 @@ func TestInboundPingChallengesAreCapped(t *testing.T) {
 	_, g := dispatchRuntime(t, true, func(c *GossipConfig) { c.UDPPortObf = 5567 })
 	const senders = maxInboundChallenges + 500
 	for i := range senders {
-		g.NoteInboundPingChallenge(net.IPv4(10, 1, byte(i>>8), byte(i)), uint32(i+1))
+		g.NoteInboundPingChallenge(&net.UDPAddr{IP: net.IPv4(10, 1, byte(i>>8), byte(i)), Port: 4673}, uint32(i+1))
 	}
 	g.mu.RLock()
 	held := len(g.inboundChallenges)

@@ -264,3 +264,29 @@ func TestGossipNotesConnectingClients(t *testing.T) {
 		t.Error("expected the client-IP rejection to be counted")
 	}
 }
+
+// TestCloseBlockedSessions: an address listed after its client logged in loses the
+// session, and only that one.
+func TestCloseBlockedSessions(t *testing.T) {
+	rt := NewServerRuntime(TCPRuntimeConfig{}, UDPRuntimeConfig{}, storage.NewMemoryEngine())
+	add := func(ip string) (*tcpClient, *recordingConn) {
+		conn := &recordingConn{}
+		c := newTCPClient(rt, conn, false)
+		c.peerIP = net.ParseIP(ip)
+		rt.trackSession(c)
+		return c, conn
+	}
+	blocked, blockedConn := add("203.0.113.7")
+	kept, keptConn := add("203.0.113.8")
+	defer rt.untrackSession(blocked)
+	defer rt.untrackSession(kept)
+	before := rt.CloseBlockedSessions()
+	rt.SetAccessFilter(&stubFilter{blockIP: "203.0.113.7"})
+	n := rt.CloseBlockedSessions()
+	t.Logf("input: two sessions, then 203.0.113.7 is listed")
+	t.Logf("output: closed before=%d after=%d; blocked session closes=%d reason=%q, other closes=%d",
+		before, n, blockedConn.closed, blocked.getCloseReason(), keptConn.closed)
+	if before != 0 || n != 1 || blockedConn.closed != 1 || keptConn.closed != 0 || blocked.getCloseReason() != "access-filter" {
+		t.Fatal("want exactly the listed address closed")
+	}
+}

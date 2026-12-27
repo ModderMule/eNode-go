@@ -15,7 +15,7 @@ import (
 func TestAuditRegressionAdminSecurityHeadersProxyAndScrub(t *testing.T) {
 	// 1. Extra proxy headers must disqualify loopback.
 	for _, hdr := range []string{"CF-Connecting-IP", "Via", "X-Forwarded-Proto", "True-Client-IP"} {
-		r := httptest.NewRequest(http.MethodGet, "/api/accounts", nil)
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:4560/api/accounts", nil)
 		r.RemoteAddr = "127.0.0.1:12345"
 		r.Header.Set(hdr, "something")
 		if IsLocalRequest(r) {
@@ -41,7 +41,7 @@ func TestAuditRegressionAdminSecurityHeadersProxyAndScrub(t *testing.T) {
 		}
 	})
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/stats.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://localhost:4560/stats.json", nil)
 	req.RemoteAddr = "203.0.113.50:50000" // non-loopback, no credentials
 	s.http.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -62,7 +62,7 @@ func TestAuditRegressionAdminSecurityHeadersProxyAndScrub(t *testing.T) {
 
 	// Loopback operator still gets full URLs and error strings.
 	recLocal := httptest.NewRecorder()
-	reqLocal := httptest.NewRequest(http.MethodGet, "/stats.json", nil)
+	reqLocal := httptest.NewRequest(http.MethodGet, "http://localhost:4560/stats.json", nil)
 	reqLocal.RemoteAddr = "127.0.0.1:50000"
 	s.http.Handler.ServeHTTP(recLocal, reqLocal)
 	var st LiveStats

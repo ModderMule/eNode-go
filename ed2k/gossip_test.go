@@ -35,7 +35,7 @@ func keyPeer(t *testing.T, g *GossipHandler, ip string, port uint16) PeerAddr {
 	g.peers[addr.String()] = &PeerServer{Addr: addr, State: peerSeen}
 	g.mu.Unlock()
 	g.SetOurChallenge(addr, 0xAABBCCDD)
-	g.NoteStatRes(addr.IP, StatResFields{
+	g.NoteStatRes(addr, StatResFields{
 		Challenge: 0xAABBCCDD, Extended: true,
 		ServerKey: 0x12345678, UDPPortObf: port + 14, TCPPortObf: port,
 	}, true)
@@ -44,7 +44,7 @@ func keyPeer(t *testing.T, g *GossipHandler, ip string, port uint16) PeerAddr {
 
 func peerState_(t *testing.T, g *GossipHandler, addr PeerAddr) peerState {
 	t.Helper()
-	p, ok := g.PeerByIP(addr.IP)
+	p, ok := peerAt(g, addr.IP)
 	if !ok {
 		t.Fatalf("peer %s not in the table", addr)
 	}
@@ -291,7 +291,7 @@ func TestStateMachineProgression(t *testing.T) {
 	t.Logf("phase 0: state=%s verified=%d", peerState_(t, g, addr), len(g.Verified()))
 
 	g.SetOurChallenge(addr, 0xDEADBEEF)
-	g.NoteStatRes(addr.IP, StatResFields{
+	g.NoteStatRes(addr, StatResFields{
 		Challenge: 0xDEADBEEF, Extended: true,
 		ServerKey: 0xCAFEBABE, UDPPortObf: 4675, TCPPortObf: 4661,
 	}, true)
@@ -304,7 +304,7 @@ func TestStateMachineProgression(t *testing.T) {
 	// advertisable here rather than waiting for a list exchange. Requiring the list would be
 	// unsatisfiable for a peer with an empty table — confirmed against eserver 17.14, which
 	// answers our obfuscated 0xA2 with its identity and sends no list at all.
-	if !g.NoteDescription(addr.IP, "peer-name", "peer description") {
+	if !g.NoteDescription(addr, "peer-name", "peer description") {
 		t.Fatal("a valid name:desc reply must be accepted")
 	}
 	t.Logf("phase 4 (name:desc): state=%s advertisable=%d", peerState_(t, g, addr), len(g.Verified()))
@@ -318,7 +318,7 @@ func TestStateMachineProgression(t *testing.T) {
 
 	// A list exchange is strictly better evidence and moves the peer to the top state, but
 	// changes nothing about whether it is advertised.
-	g.NoteVerified(addr.IP)
+	g.NoteVerified(addr)
 	t.Logf("phase 3 (list exchange): state=%s advertisable=%d", peerState_(t, g, addr), len(g.Verified()))
 	if got := peerState_(t, g, addr); got != peerVerified {
 		t.Fatalf("state = %s, want verified", got)
@@ -339,12 +339,12 @@ func TestStateMachineProgression(t *testing.T) {
 func TestPromoteNeverRegresses(t *testing.T) {
 	g := testGossip(t, nil)
 	addr := keyPeer(t, g, "203.0.113.30", 4661)
-	g.NoteVerified(addr.IP)
+	g.NoteVerified(addr)
 	if got := peerState_(t, g, addr); got != peerVerified {
 		t.Fatalf("state = %s, want verified", got)
 	}
 	// A late stat reply would otherwise demote this peer back to keyed.
-	g.NoteStatRes(addr.IP, StatResFields{
+	g.NoteStatRes(addr, StatResFields{
 		Challenge: 0xAABBCCDD, Extended: true, ServerKey: 0x99, UDPPortObf: 4675,
 	}, true)
 	got := peerState_(t, g, addr)
@@ -365,10 +365,10 @@ func TestNoteStatResRejectsBadChallenge(t *testing.T) {
 	g.mu.Unlock()
 	g.SetOurChallenge(addr, 0x11111111)
 
-	g.NoteStatRes(addr.IP, StatResFields{
+	g.NoteStatRes(addr, StatResFields{
 		Challenge: 0x22222222, Extended: true, ServerKey: 0xBAD,
 	}, false)
-	p, _ := g.PeerByIP(addr.IP)
+	p, _ := peerAt(g, addr.IP)
 	t.Logf("input: reply echoing 0x22222222 where we sent 0x11111111 (challengeMatches=false)")
 	t.Logf("output: state=%s ServerKey=0x%08x", p.State, p.ServerKey)
 	if p.State != peerSeen {
@@ -390,10 +390,10 @@ func TestNoteStatResShortFormDoesNotKey(t *testing.T) {
 	g.mu.Unlock()
 	g.SetOurChallenge(addr, 0x55AA0001)
 
-	g.NoteStatRes(addr.IP, StatResFields{
+	g.NoteStatRes(addr, StatResFields{
 		Challenge: 0x55AA0001, Users: 100, Files: 2000, Extended: false,
 	}, true)
-	p, _ := g.PeerByIP(addr.IP)
+	p, _ := peerAt(g, addr.IP)
 	t.Logf("input: short-form 0x97 (no ServerKey), challenge matches")
 	t.Logf("output: state=%s users=%d files=%d ServerKey=0x%08x", p.State, p.Users, p.Files, p.ServerKey)
 	if p.State != peerSeen {
@@ -434,7 +434,7 @@ func TestNoteDescriptionScreensNameAndDesc(t *testing.T) {
 		t.Run(c.label, func(t *testing.T) {
 			g := testGossip(t, nil)
 			addr := keyPeer(t, g, "203.0.113.60", 4661)
-			ok := g.NoteDescription(addr.IP, c.name, c.desc)
+			ok := g.NoteDescription(addr, c.name, c.desc)
 			got := peerState_(t, g, addr)
 			t.Logf("input: name=%q desc=%q", truncate(c.name), truncate(c.desc))
 			t.Logf("output: accepted=%v state=%s", ok, got)
@@ -481,7 +481,7 @@ func TestNoteRegistrationPlaintextDoesNotVerify(t *testing.T) {
 	from := net.ParseIP("203.0.113.71")
 	g.NoteRegistration(from, 4661, false)
 
-	p, ok := g.PeerByIP(from)
+	p, ok := peerAt(g, from)
 	stats := g.Stats()
 	t.Logf("input: 0xA0 from %s, obfuscated=false", from)
 	t.Logf("output: known=%v state=%s verified=%d rejectedPlaintext=%d",
@@ -521,7 +521,7 @@ func TestParkingAndRevival(t *testing.T) {
 
 	for i := 1; i <= 3; i++ {
 		g.NoteRoundFailure(addr)
-		p, _ := g.PeerByIP(addr.IP)
+		p, _ := peerAt(g, addr.IP)
 		t.Logf("failure %d: failures=%d parked=%v contactable=%d",
 			i, p.Failures, p.Parked(3), len(g.Contactable()))
 	}
@@ -533,8 +533,8 @@ func TestParkingAndRevival(t *testing.T) {
 	}
 
 	// An inbound frame revives it.
-	g.NoteVerified(addr.IP)
-	p, _ := g.PeerByIP(addr.IP)
+	g.NoteVerified(addr)
+	p, _ := peerAt(g, addr.IP)
 	t.Logf("after an inbound frame: failures=%d parked=%v contactable=%d",
 		p.Failures, p.Parked(3), len(g.Contactable()))
 	if p.Failures != 0 || len(g.Contactable()) != 1 {
@@ -548,8 +548,8 @@ func TestParkingAndRevival(t *testing.T) {
 func TestParkedPeerIsNotAdvertised(t *testing.T) {
 	g := testGossip(t, func(c *GossipConfig) { c.MaxFailures = 3 })
 	addr := keyPeer(t, g, "203.0.113.81", 4661)
-	g.NoteDescription(addr.IP, "peer", "desc")
-	g.NoteVerified(addr.IP)
+	g.NoteDescription(addr, "peer", "desc")
+	g.NoteVerified(addr)
 	t.Logf("input: %s verified; advertised=%v entries=%d stats=%+v",
 		addr, g.Verified(), len(g.VerifiedEntries()), g.Stats())
 	if len(g.Verified()) != 1 || len(g.VerifiedEntries()) != 1 || g.Stats().Verified != 1 {
@@ -573,7 +573,7 @@ func TestParkedPeerIsNotAdvertised(t *testing.T) {
 	}
 
 	// Any inbound frame puts it straight back, with nothing to re-earn.
-	g.NoteDescription(addr.IP, "peer", "desc")
+	g.NoteDescription(addr, "peer", "desc")
 	t.Logf("after an inbound frame: advertised=%v entries=%d stats=%+v",
 		g.Verified(), len(g.VerifiedEntries()), g.Stats())
 	if len(g.Verified()) != 1 || len(g.VerifiedEntries()) != 1 || g.Stats().Verified != 1 {
@@ -610,7 +610,7 @@ func TestVerifiedIsOrderedByFreshness(t *testing.T) {
 	g := testGossip(t, nil)
 	for _, ip := range []string{"203.0.113.1", "203.0.113.2", "203.0.113.3"} {
 		addr := keyPeer(t, g, ip, 4661)
-		g.NoteVerified(addr.IP)
+		g.NoteVerified(addr)
 		time.Sleep(2 * time.Millisecond) // distinct LastVerified stamps
 	}
 	got := g.Verified()
@@ -629,14 +629,14 @@ func TestNilHandlerIsInert(t *testing.T) {
 	g.AddLocalIP(net.ParseIP("1.2.3.4"))
 	g.NoteClient(net.ParseIP("1.2.3.4"))
 	g.NoteRegistration(net.ParseIP("1.2.3.4"), 4661, true)
-	g.NoteStatRes(net.ParseIP("1.2.3.4"), StatResFields{}, true)
-	g.NoteVerified(net.ParseIP("1.2.3.4"))
+	g.NoteStatRes(PeerAddr{IP: net.ParseIP("1.2.3.4"), Port: 4661}, StatResFields{}, true)
+	g.NoteVerified(PeerAddr{IP: net.ParseIP("1.2.3.4"), Port: 4661})
 	g.NoteRoundFailure(PeerAddr{IP: net.ParseIP("1.2.3.4"), Port: 4661})
 	g.SetOurChallenge(PeerAddr{IP: net.ParseIP("1.2.3.4"), Port: 4661}, 1)
-	_, ok := g.PeerByIP(net.ParseIP("1.2.3.4"))
+	_, ok := peerAt(g, net.ParseIP("1.2.3.4"))
 	t.Logf("nil handler: verified=%v entries=%v contactable=%v snapshot=%v peerFound=%v desc=%v merged=%d stats=%+v",
 		g.Verified(), g.VerifiedEntries(), g.Contactable(), g.Snapshot(), ok,
-		g.NoteDescription(net.ParseIP("1.2.3.4"), "n", "d"),
+		g.NoteDescription(PeerAddr{IP: net.ParseIP("1.2.3.4"), Port: 4661}, "n", "d"),
 		g.MergePeerList(net.ParseIP("1.2.3.4"), []PeerAddr{{IP: net.ParseIP("5.6.7.8"), Port: 1}}, true),
 		g.Stats())
 }

@@ -436,6 +436,7 @@ func run(ctx context.Context, configPath string) error {
 	if accessFilter != nil {
 		defer accessFilter.Close()
 		runtime.SetAccessFilter(accessFilter)
+		accessFilter.OnChange(func() { runtime.CloseBlockedSessions() })
 		ed3kNode.setAccessFilter(func(addr netip.Addr) bool {
 			blocked, _ := accessFilter.Blocked(net.IP(addr.AsSlice()))
 			return blocked

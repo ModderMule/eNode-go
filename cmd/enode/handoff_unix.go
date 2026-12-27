@@ -152,6 +152,8 @@ func (i *sessionImporter) Start() {
 	// inherited sessions already.
 	i.d.runtime.ReleaseOrphanedRows()
 	i.restored.Start()
+	// This process may have read newer access lists than its predecessor had.
+	i.d.runtime.CloseBlockedSessions()
 	i.d.tcpGate.Open()
 	i.d.udpGate.Open()
 	if i.d.startAux != nil {

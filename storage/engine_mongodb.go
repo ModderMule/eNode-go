@@ -683,24 +683,12 @@ func (m *MongoDBEngine) GetSourcesBatch(keys []SourceLookupKey) map[SourceLookup
 		{{Key: "$group", Value: bson.M{
 			"_id": bson.M{"hash": "$file_hash", "size": "$file_size"},
 			"client_hashes": bson.M{"$topN": bson.M{
-				"n":      MaxWireSources,
+				"n":      sourceCandidates,
 				"sortBy": bson.M{"time_offer": -1},
 				"output": "$client_hash",
 			}},
 		}}},
-		{{Key: "$lookup", Value: bson.M{
-			"from":         "clients",
-			"localField":   "client_hashes",
-			"foreignField": "hash",
-			"pipeline": mongo.Pipeline{
-				{{Key: "$match", Value: bson.M{"online": true}}},
-				{{Key: "$project", Value: bson.M{
-					"_id": 0, "id_ed2k": 1, "port": 1, "hash": 1,
-					"crypt_options": 1, "ipv6": 1, "ipv6_reachable": 1,
-				}}},
-			},
-			"as": "clients",
-		}}},
+		mongoBatchClientLookup(),
 	}
 	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
 		options.Aggregate().SetBatchSize(int32(len(orTerms)+1)))
@@ -806,24 +794,12 @@ func (m *MongoDBEngine) GetSourcesByHashes(hashes [][]byte) map[[16]byte][]Sourc
 		{{Key: "$group", Value: bson.M{
 			"_id": "$file_hash",
 			"client_hashes": bson.M{"$topN": bson.M{
-				"n":      MaxWireSources,
+				"n":      sourceCandidates,
 				"sortBy": bson.M{"time_offer": -1},
 				"output": "$client_hash",
 			}},
 		}}},
-		{{Key: "$lookup", Value: bson.M{
-			"from":         "clients",
-			"localField":   "client_hashes",
-			"foreignField": "hash",
-			"pipeline": mongo.Pipeline{
-				{{Key: "$match", Value: bson.M{"online": true}}},
-				{{Key: "$project", Value: bson.M{
-					"_id": 0, "id_ed2k": 1, "port": 1, "hash": 1,
-					"crypt_options": 1, "ipv6": 1, "ipv6_reachable": 1,
-				}}},
-			},
-			"as": "clients",
-		}}},
+		mongoBatchClientLookup(),
 	}
 	cur, err := m.db.Collection("sources").Aggregate(ctx, pipeline,
 		options.Aggregate().SetBatchSize(int32(len(in)+1)))
@@ -2332,7 +2308,7 @@ var mongoIndexes = []mongoIndex{
 	// so an existing deployment would need its sources collection cleared.
 	{collection: "sources", name: "file_hash_1_file_size_1_client_hash_1", keys: bson.D{{Key: "file_hash", Value: 1}, {Key: "file_size", Value: 1}, {Key: "client_hash", Value: 1}}, unique: true},
 	// GetSources: {file_hash, file_size, online: true} newest offer first, answered
-	// by an index scan that stops after MaxWireSources keys. Without it a popular
+	// by an index scan that stops after sourceCandidates keys. Without it a popular
 	// file's every source was read and sorted in memory on each request. It replaces
 	// file_hash_1_file_size_1, which is its prefix and is in obsoleteMongoIndexes,
 	// so a database created before has it dropped on the next start.
@@ -2520,18 +2496,18 @@ func logMongoAddFileError(file File, clientInfo ClientInfo, err error) {
 		file.Hash, file.Size, clientInfo.Hash, file.Name, file.Type, err)
 }
 
-// sourceLookupPipeline selects the newest MaxWireSources sources matching match and
-// joins each to its client.
+// sourceLookupPipeline joins the newest sourceCandidates sources matching match to
+// their clients and returns the best MaxWireSources of them: see sourceCandidates.
 //
-// Sorted by time_offer alone. Both callers match online: true, so the online sort
+// The first sort is by time_offer alone. Both callers match online: true, so the online sort
 // key that used to lead ordered nothing, and without it
 // file_hash_1_file_size_1_online_1_time_offer_-1 returns the documents already in
-// order: MaxWireSources index keys read instead of every source of a popular file.
+// order: sourceCandidates index keys read instead of every source of a popular file.
 func sourceLookupPipeline(match bson.M) mongo.Pipeline {
 	return mongo.Pipeline{
 		{{Key: "$match", Value: match}},
 		{{Key: "$sort", Value: bson.D{{Key: "time_offer", Value: -1}}}},
-		{{Key: "$limit", Value: int64(MaxWireSources)}},
+		{{Key: "$limit", Value: int64(sourceCandidates)}},
 		{{Key: "$lookup", Value: bson.M{
 			"from":         "clients",
 			"localField":   "client_hash",
@@ -2540,6 +2516,10 @@ func sourceLookupPipeline(match bson.M) mongo.Pipeline {
 		}}},
 		{{Key: "$unwind", Value: "$client"}},
 		{{Key: "$match", Value: bson.M{"client.online": true}}},
+		{{Key: "$addFields", Value: bson.M{"direct": mongoSourceDirect("$client.")}}},
+		{{Key: "$sort", Value: bson.D{{Key: "direct", Value: -1}, {Key: "time_offer", Value: -1}}}},
+		{{Key: "$limit", Value: int64(MaxWireSources)}},
+		{{Key: "$project", Value: bson.M{"client": 1}}},
 	}
 }
 
@@ -2780,4 +2760,39 @@ func (m *MongoDBEngine) syncIndexes(ctx context.Context) {
 	if err != nil {
 		logging.Errorf("mongodb ensure indexes failed: %v", err)
 	}
+}
+
+// mongoSourceDirect is true for a client that can be connected to directly; see
+// sourceCandidates. prefix is where its fields are, such as "$client.".
+func mongoSourceDirect(prefix string) bson.M {
+	return bson.M{"$or": bson.A{
+		bson.M{"$gt": bson.A{prefix + "id_ed2k", maxLowID}},
+		bson.M{"$eq": bson.A{prefix + "ipv6_reachable", true}},
+	}}
+}
+
+// mongoBatchClientLookup joins a group's client_hashes, newest offer first, to the
+// clients and keeps the best MaxWireSources of them, in the order sourceLookupPipeline
+// returns.
+func mongoBatchClientLookup() bson.D {
+	return bson.D{{Key: "$lookup", Value: bson.M{
+		"from":         "clients",
+		"localField":   "client_hashes",
+		"foreignField": "hash",
+		"let":          bson.M{"newest": "$client_hashes"},
+		"pipeline": mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"online": true}}},
+			{{Key: "$addFields", Value: bson.M{
+				"direct": mongoSourceDirect("$"),
+				"age":    bson.M{"$indexOfArray": bson.A{"$$newest", "$hash"}},
+			}}},
+			{{Key: "$sort", Value: bson.D{{Key: "direct", Value: -1}, {Key: "age", Value: 1}}}},
+			{{Key: "$limit", Value: int64(MaxWireSources)}},
+			{{Key: "$project", Value: bson.M{
+				"_id": 0, "id_ed2k": 1, "port": 1, "hash": 1,
+				"crypt_options": 1, "ipv6": 1, "ipv6_reachable": 1,
+			}}},
+		},
+		"as": "clients",
+	}}}
 }

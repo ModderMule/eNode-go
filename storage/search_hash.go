@@ -115,6 +115,21 @@ func FindRelated(expr *SearchExpr) ([]FileKey, bool) {
 	return nil, false
 }
 
+// NarrowHashSearch returns the hash leaf of a search for one file by its hash, and any
+// other search as it is. Whoever searches by hash knows which file they want, so a type,
+// size or availability filter still set in the search window must not hide it, nor a
+// NOT. The size inside a link belongs to the hash term and still counts.
+//
+// The hash has to stand on the AND path from the root. A keyword ANDed with it was typed
+// on purpose, so then every term applies, as it does for a hash under an OR. Lugdunum
+// 17.14 and 17.15 answer the same way, measured in docs/server-client-communication.md.
+func NarrowHashSearch(expr *SearchExpr) *SearchExpr {
+	if leaf, alone := hashAmongFilters(expr); leaf != nil && alone {
+		return leaf
+	}
+	return expr
+}
+
 // MatchRelatedFilter reports whether file passes the constraints AND-ed with a
 // related leaf. The related leaf itself prunes, so a tree that is only the leaf
 // constrains nothing and every related file passes.
@@ -182,4 +197,33 @@ func hexHash(s string) ([]byte, bool) {
 		return nil, false
 	}
 	return b, true
+}
+
+// hashAmongFilters finds the hash leaf on the AND path of expr. alone is false when
+// anything but filters and NOTs stands beside it.
+func hashAmongFilters(expr *SearchExpr) (leaf *SearchExpr, alone bool) {
+	if expr == nil {
+		return nil, true
+	}
+	switch expr.Kind {
+	case SearchHash:
+		return expr, true
+	case SearchAnd:
+		left, leftAlone := hashAmongFilters(expr.Left)
+		right, rightAlone := hashAmongFilters(expr.Right)
+		if left != nil && right != nil {
+			return left, false
+		}
+		if left == nil {
+			left = right
+		}
+		return left, leftAlone && rightAlone
+	case SearchAndNot:
+		return hashAmongFilters(expr.Left)
+	case SearchText, SearchOr, SearchRelated:
+		return nil, false
+	case SearchString:
+		return nil, expr.TagType != searchTypeText
+	}
+	return nil, true
 }

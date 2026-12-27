@@ -57,7 +57,7 @@ func do(s *Server, method, path, remote string, mutate func(*http.Request)) *htt
 	} else {
 		body = strings.NewReader("")
 	}
-	r := httptest.NewRequest(method, "http://admin.local"+path, body)
+	r := httptest.NewRequest(method, "http://localhost:4560"+path, body)
 	r.RemoteAddr = "127.0.0.1:5000"
 	if remote != "" {
 		r.RemoteAddr = remote
@@ -82,7 +82,7 @@ func TestIsLocalRequest(t *testing.T) {
 		{"192.0.2.7:1", "", false},
 	}
 	for _, c := range cases {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:4560/", nil)
 		r.RemoteAddr = c.remote
 		if c.header != "" {
 			r.Header.Set(c.header, "203.0.113.9")
@@ -118,7 +118,7 @@ func TestIsLocalRequestThroughLocalProxy(t *testing.T) {
 		{"remote peer with loopback xff", "192.0.2.7:1", map[string]string{"X-Forwarded-For": "127.0.0.1"}, false},
 	}
 	for _, c := range cases {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:4560/", nil)
 		r.RemoteAddr = c.remote
 		for k, v := range c.headers {
 			r.Header.Set(k, v)
@@ -196,7 +196,7 @@ func TestAdminWritesNeedHeaderAndSameOrigin(t *testing.T) {
 	if code := do(s, "POST", "/api/accounts/1/disable", "", hdr("https://evil.example")).Code; code != 403 || fa.disabled {
 		t.Fatalf("cross-origin write: %d disabled=%v", code, fa.disabled)
 	}
-	w := do(s, "POST", "/api/accounts/1/disable", "", hdr("http://admin.local"))
+	w := do(s, "POST", "/api/accounts/1/disable", "", hdr("http://localhost:4560"))
 	var d AccountDetail
 	_ = json.Unmarshal(w.Body.Bytes(), &d)
 	t.Logf("input: same-origin disable output: %d state=%s", w.Code, d.State)

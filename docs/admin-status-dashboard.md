@@ -204,7 +204,7 @@ Meta API accounts.
 | Peers | the gossip peer table (name, address, users, files, state, last seen, who told us) and the static server list | `GET /api/peers` |
 | Filter | what the IP filter, the country filter and the content filter have loaded and refused; their data files | `GET /api/filter` |
 | Bans | the user hashes and addresses refused at login, with the reason and their expiry | `GET /api/bans` |
-| Bots | addresses whose UDP queries look automated | `GET /api/bots` |
+| Bots | addresses whose UDP queries, or source requests over TCP and UDP, look automated | `GET /api/bots` |
 | Spam | offered files that scored as spam or fake, and the sessions whose share looks like spam; see [spam-detection.md](spam-detection.md) | `GET /api/spam` |
 | Blocks | how often each kind of refusal happened since the start | `GET /api/blocks` |
 | Health | the filters' data files (present, size, age, entries) and the last 100 warnings and errors | `GET /api/health` |
@@ -319,7 +319,7 @@ The dashboard is **loopback-only by default**. Access rules (`admin/auth.go`):
 
 | Client | Credentials configured | Status tab, `/stats.json` | Every other tab, its API and every action |
 |---|---|---|---|
-| loopback (and no proxy header) | either | yes, no login | yes, no login |
+| loopback, opened as `localhost` or an IP address (and no proxy header) | either | yes, no login | yes, no login |
 | anyone else | no | yes | **403** |
 | anyone else | yes | Basic auth | Basic auth |
 
@@ -331,6 +331,12 @@ or to a logged-in operator.
 - A request that reached loopback **through a proxy** (`X-Forwarded-For`, `Forwarded`,
   `X-Real-IP`, `X-Forwarded-Host`) is *not* treated as local, so a reverse proxy on the
   same machine cannot open the dashboard to the internet by accident.
+- A loopback request must also name this machine in its `Host`: `localhost` or an IP
+  address, on any port. A web page can point its own DNS name at `127.0.0.1` (DNS
+  rebinding) and have the operator's browser call the dashboard from loopback, with a
+  matching `Origin`; only the `Host` gives it away. Under any other name, such as an
+  entry in `/etc/hosts` or a proxy that forwards its public `Host`, the request counts as
+  one from another machine and needs the credentials.
 - Non-loopback requests are rate-limited (120 per minute per address) and failed logins
   are logged. Credentials are compared in constant time. Basic auth sends the password
   with every request: expose the dashboard only over TLS (a reverse proxy, or an SSH
