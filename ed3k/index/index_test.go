@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"enode/ed3k/ed3kpb"
@@ -368,5 +370,117 @@ func TestStrictRecordFields(t *testing.T) {
 		if rejected != strict {
 			t.Errorf("strict=%v: rejected=%v", strict, rejected)
 		}
+	}
+}
+
+// TestAudioLangs is FileInfo.audio_langs against Query.audio_langs (§10.3) and
+// the size limits of both.
+func TestAudioLangs(t *testing.T) {
+	x := newIndex()
+	a := newPub(t, "81.2.3.4:4662")
+	target := token.KeywordTarget(0, "movie")
+	store := func(langs string) *ed3kpb.KadAnswer {
+		root := make([]byte, 32)
+		_, _ = rand.Read(root)
+		body, _ := proto.Marshal(&ed3kpb.Record{
+			Expires: uint64(now.Add(time.Hour).Unix()),
+			File:    &ed3kpb.FileInfo{Root: root, Size: 1000, Name: "movie.mkv", AudioLangs: langs},
+		})
+		ans, e := handle(t, x, &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_KEYWORD,
+			Store: &ed3kpb.Store{Files: []*ed3kpb.Signed{sig.Sign(a.priv, ed3kpb.Kind_KEYWORD, target[:], body)}}}, a.peer)
+		if e != nil {
+			t.Fatalf("store %q: %v", langs, e)
+		}
+		return ans
+	}
+	for _, l := range []string{"fr,pt-BR", "de", "", strings.Repeat("x", 64)} {
+		if ans := store(l); len(ans.Results) != 0 {
+			t.Fatalf("store %q: %v", l, ans.Results)
+		}
+	}
+	ans := store(strings.Repeat("x", 65))
+	t.Logf("65 B of languages -> %v", ans.Results)
+	if len(ans.Results) != 1 || ans.Results[0] != ed3kpb.StoreResult_REJECTED {
+		t.Fatalf("over 64 B: %v", ans.Results)
+	}
+	for _, c := range []struct {
+		asked string
+		want  int
+	}{{"", 4}, {"PT", 1}, {"pt-br", 1}, {"pt-PT", 0}, {"it, DE,fr", 2}, {"é", 0}, {strings.Repeat("y", 128), 0}} {
+		ans, e := handle(t, x, &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_KEYWORD,
+			Search: &ed3kpb.Query{AudioLangs: c.asked}}, a.peer)
+		t.Logf("asked %.20q -> %d files", c.asked, len(ans.GetFiles()))
+		if e != nil || len(ans.Files) != c.want {
+			t.Errorf("asked %q: got %d (%v), want %d", c.asked, len(ans.GetFiles()), e, c.want)
+		}
+	}
+	_, e := handle(t, x, &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_KEYWORD,
+		Search: &ed3kpb.Query{AudioLangs: strings.Repeat("y", 129)}}, a.peer)
+	t.Logf("asked 129 B -> %v", e)
+	if e == nil || e.Code != ed3kpb.Error_MALFORMED {
+		t.Fatalf("over 128 B: %v", e)
+	}
+}
+
+// TestRecordSizeLimits is the Size row of §10.7: at the limit a record is
+// stored, a byte over it REJECTED.
+func TestRecordSizeLimits(t *testing.T) {
+	x := newIndex()
+	a := newPub(t, "81.2.3.4:4662")
+	kw := token.KeywordTarget(0, "movie")
+	put := func(kind ed3kpb.Kind, rec *ed3kpb.Record, unknown int) bool {
+		target := kw[:]
+		if kind == ed3kpb.Kind_NOTE {
+			target = make([]byte, 16)
+			_, _ = rand.Read(target)
+		} else {
+			rec.File.Root = make([]byte, 32)
+			_, _ = rand.Read(rec.File.Root)
+			rec.File.Size, rec.File.Name = 1000, "movie.mkv"
+		}
+		rec.Expires = uint64(now.Add(time.Hour).Unix())
+		body, _ := proto.Marshal(rec)
+		s := sig.Sign(a.priv, kind, target, body)
+		if unknown > 0 { // field 100, bytes: 2 + 2 bytes of header
+			s.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, unknown)))
+		}
+		s.Key = 300 // not counted
+		st := &ed3kpb.Store{Files: []*ed3kpb.Signed{s}}
+		if kind == ed3kpb.Kind_NOTE {
+			st = &ed3kpb.Store{Note: s}
+		}
+		ans, e := handle(t, x, &ed3kpb.KadRequest{Target: target, Kind: kind, Store: st}, a.peer)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return len(ans.Results) == 0
+	}
+	for _, c := range []struct {
+		name  string
+		limit int
+		rec   func(string) *ed3kpb.Record
+	}{
+		{"artist", 128, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{Artist: s}} }},
+		{"album", 128, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{Album: s}} }},
+		{"title", 128, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{Title: s}} }},
+		{"codec", 32, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{Codec: s}} }},
+		{"audio_langs", 64, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{AudioLangs: s}} }},
+		{"note text", 512, func(s string) *ed3kpb.Record { return &ed3kpb.Record{Note: &ed3kpb.Note{Text: s}} }},
+		{"note nick", 64, func(s string) *ed3kpb.Record { return &ed3kpb.Record{Note: &ed3kpb.Note{Nick: s}} }},
+	} {
+		kind := ed3kpb.Kind_KEYWORD
+		if c.rec("").Note != nil {
+			kind = ed3kpb.Kind_NOTE
+		}
+		at, over := put(kind, c.rec(strings.Repeat("x", c.limit)), 0), put(kind, c.rec(strings.Repeat("x", c.limit+1)), 0)
+		t.Logf("%s: %d B stored=%v, %d B stored=%v", c.name, c.limit, at, c.limit+1, over)
+		if !at || over {
+			t.Errorf("%s: limit %d not kept", c.name, c.limit)
+		}
+	}
+	small, big := put(ed3kpb.Kind_KEYWORD, &ed3kpb.Record{File: &ed3kpb.FileInfo{}}, 200), put(ed3kpb.Kind_KEYWORD, &ed3kpb.Record{File: &ed3kpb.FileInfo{}}, 1000)
+	t.Logf("unknown field in Signed: 200 B stored=%v, 1000 B stored=%v", small, big)
+	if !small || big {
+		t.Error("1 KiB as received not kept")
 	}
 }

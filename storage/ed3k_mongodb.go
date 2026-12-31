@@ -102,6 +102,7 @@ type mongoEd3kKeyword struct {
 	Duration    int64    `bson:"duration"`
 	Bitrate     int64    `bson:"bitrate"`
 	Codec       string   `bson:"codec"`
+	Langs       []string `bson:"langs,omitempty"`
 	ED2K        []byte   `bson:"ed2k,omitempty"`
 	Host        string   `bson:"host"`
 	Site        string   `bson:"site"`
@@ -792,7 +793,7 @@ func (m *MongoDBEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte,
 			SetProjection(bson.M{
 				"_id": 0, "root": 1, "pubkey": 1, "publisher_id": 1, "signed": 1,
 				"ext": 1, "size": 1, "sources": 1, "duration": 1, "bitrate": 1,
-				"codec": 1, "ed2k": 1, "host": 1, "site": 1, "via_signer": 1,
+				"codec": 1, "langs": 1, "ed2k": 1, "host": 1, "site": 1, "via_signer": 1,
 				"stored_at": 1, "expires": 1,
 			}).
 			SetSort(bson.D{{Key: "page_key", Value: 1}}).SetSkip(int64(offset)).SetLimit(int64(limit+1)))
@@ -805,7 +806,7 @@ func (m *MongoDBEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte,
 	}
 	for _, d := range docs {
 		r := Ed3kKeyword{Target: target, Signed: d.Signed, Words: d.Words, Ext: d.Ext, Size: uint64(d.Size),
-			Sources: uint32(d.Sources), Duration: uint32(d.Duration), Bitrate: uint32(d.Bitrate), Codec: d.Codec,
+			Sources: uint32(d.Sources), Duration: uint32(d.Duration), Bitrate: uint32(d.Bitrate), Codec: d.Codec, Langs: d.Langs,
 			ED2K: d.ED2K, Host: d.Host, Site: d.Site, ViaSigner: d.ViaSigner,
 			StoredAt: time.UnixMilli(d.StoredAt), Expires: time.UnixMilli(d.Expires)}
 		copy(r.Root[:], d.Root)
@@ -1431,6 +1432,9 @@ func ed3kMongoKeywordFilter(target [16]byte, q Ed3kQuery, now time.Time) bson.M 
 	if q.Codec != "" {
 		f["codec"] = q.Codec
 	}
+	if len(q.Langs) > 0 {
+		f["langs"] = bson.M{"$in": q.Langs}
+	}
 	words := bson.M{}
 	if len(q.All) > 0 {
 		words["$all"] = q.All
@@ -1575,7 +1579,7 @@ func (m *MongoDBEngine) Ed3kTarget(ctx context.Context, kind uint8, target [16]b
 
 func (d mongoEd3kKeyword) keyword() Ed3kKeyword {
 	r := Ed3kKeyword{Signed: d.Signed, Words: d.Words, Ext: d.Ext, Size: uint64(d.Size), Sources: uint32(d.Sources),
-		Duration: uint32(d.Duration), Bitrate: uint32(d.Bitrate), Codec: d.Codec, ED2K: d.ED2K, Host: d.Host, Site: d.Site, ViaSigner: d.ViaSigner,
+		Duration: uint32(d.Duration), Bitrate: uint32(d.Bitrate), Codec: d.Codec, Langs: d.Langs, ED2K: d.ED2K, Host: d.Host, Site: d.Site, ViaSigner: d.ViaSigner,
 		StoredAt: time.UnixMilli(d.StoredAt), Expires: time.UnixMilli(d.Expires)}
 	copy(r.Target[:], d.Target)
 	copy(r.Root[:], d.Root)
@@ -1956,6 +1960,7 @@ func (m *MongoDBEngine) storeEd3kKeywordsSingleTarget(ctx context.Context, items
 			Duration:    int64(r.Duration),
 			Bitrate:     int64(r.Bitrate),
 			Codec:       r.Codec,
+			Langs:       r.Langs,
 			ED2K:        r.ED2K,
 			Host:        r.Host,
 			Site:        r.Site,

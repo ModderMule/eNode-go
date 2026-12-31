@@ -73,6 +73,16 @@ func CanonicalSize(s *ed3kpb.Signed) int {
 	return proto.Size(c)
 }
 
+// ReceivedSize is the other §10.7 measure of a Signed: as it came, unknown fields
+// included, without key.
+func ReceivedSize(s *ed3kpb.Signed) int {
+	n := proto.Size(s)
+	if s.GetKey() != 0 {
+		n -= proto.Size(&ed3kpb.Signed{Key: s.GetKey()})
+	}
+	return n
+}
+
 // CheckSigned applies the signature and size rules of §10.7 to a record stored
 // under (kind, target) by pub: at most 1 KiB, no alg 0, one signature per
 // algorithm, the Ed25519 one present and valid. Signatures of other algorithms

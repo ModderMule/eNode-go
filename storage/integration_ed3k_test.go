@@ -29,7 +29,38 @@ func TestMySQLEd3kStore(t *testing.T) {
 // not use anything MySQL-only.
 func TestMariaDBEd3kStore(t *testing.T) {
 	requireIntegration(t)
-	testEd3kStore(t, startMariaDB(t, "enode"))
+	engine := startMariaDB(t, "enode")
+	testEd3kStore(t, engine)
+
+	// a table of an older build gets the langs column; its records match a
+	// language once republished
+	ctx, now, target := context.Background(), time.Now().Truncate(time.Second), rnd16()
+	r := testKeyword(target, rnd32(), rnd32(), "up-site", now.Add(time.Hour))
+	r.Langs = Ed3kLangForms("pt-BR")
+	if res, err := engine.StoreEd3kKeyword(ctx, r, Ed3kLimits{}, now, nil); res != Ed3kStored || err != nil {
+		t.Fatalf("store: %v %v", res, err)
+	}
+	if _, err := engine.db.ExecContext(ctx, "ALTER TABLE ed3k_keywords DROP COLUMN langs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.InitEd3k(ctx); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	find := func(q Ed3kQuery) int {
+		p, err := engine.SearchEd3kKeywords(ctx, target, q, 0, 10, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(p.Records)
+	}
+	all, pt := find(Ed3kQuery{}), find(Ed3kQuery{Langs: []string{"pt"}})
+	r.Signed, r.Expires = []byte("republished"), r.Expires.Add(time.Hour)
+	res, err := engine.StoreEd3kKeyword(ctx, r, Ed3kLimits{}, now, nil)
+	again := find(Ed3kQuery{Langs: []string{"pt"}})
+	t.Logf("upgraded: %d held, %d in pt; republished (%v, %v): %d in pt", all, pt, res, err, again)
+	if all != 1 || pt != 0 || again != 1 {
+		t.Fatalf("upgrade: %d %d %d", all, pt, again)
+	}
 }
 
 func TestMongoEd3kStore(t *testing.T) {
@@ -112,6 +143,7 @@ func TestManticoreEd3kStore(t *testing.T) {
 		}
 		k.Size = uint64(r.IntN(1000))
 		k.Ext = []string{"mkv", "avi"}[r.IntN(2)]
+		k.Langs = Ed3kLangForms([]string{"", "en", "pt-BR,en", "de,fil"}[r.IntN(4)])
 		if res, err := m.StoreEd3kKeyword(ctx, k, Ed3kLimits{}, now, nil); res != Ed3kStored || err != nil {
 			t.Fatalf("store %d: %v %v", i, res, err)
 		}
@@ -127,6 +159,9 @@ func TestManticoreEd3kStore(t *testing.T) {
 		}
 		if r.IntN(3) == 0 {
 			q.MinSize, q.MaxSize = 100, 700
+		}
+		if r.IntN(3) == 0 {
+			q.Langs = [][]string{{"pt"}, {"en", "de"}, {"fi"}}[r.IntN(3)]
 		}
 		for off := 0; off < 30; off += 7 {
 			got, err := m.SearchEd3kKeywords(ctx, target, q, off, 7, now)

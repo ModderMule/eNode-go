@@ -42,7 +42,12 @@ const (
 	SignedLifetime = storage.Ed3kSignedLifetime // KEYWORD and NOTE
 	LifetimeSlack  = time.Hour                  // how far beyond the lifetime `expires` may be
 	MaxNoteText    = 512
+	MaxNoteNick    = 64 // bytes of Note.nick
 	MaxNameBytes   = 255
+	MaxMediaTag    = 128 // bytes of FileInfo.artist, album and title each
+	MaxCodec       = 32  // bytes of FileInfo.codec
+	MaxAudioLangs  = 64  // bytes of FileInfo.audio_langs
+	MaxQueryLangs  = 128 // bytes of Query.audio_langs
 	// DefaultRequestsPerMinute is the request rate per (host group, kind,
 	// search/store) before a store is BUSY and a search Error{BUSY}.
 	DefaultRequestsPerMinute = 120
@@ -231,7 +236,7 @@ func (x *Index) layout(req *ed3kpb.KadRequest) *ed3kpb.Error {
 	if req.Search != nil && req.Store != nil {
 		return malformed
 	}
-	if q := req.Search; q != nil && len(q.All)+len(q.None)+len(q.Exts) > MaxQueryTerms {
+	if q := req.Search; q != nil && (len(q.All)+len(q.None)+len(q.Exts) > MaxQueryTerms || len(q.AudioLangs) > MaxQueryLangs) {
 		return malformed
 	}
 	if s := req.Store; s != nil {
@@ -283,6 +288,7 @@ func (x *Index) search(ctx context.Context, req *ed3kpb.KadRequest, target [16]b
 		page, err := x.cfg.Store.SearchEd3kKeywords(ctx, target, storage.Ed3kQuery{
 			All: q.All, None: q.None, MinSize: q.MinSize, MaxSize: q.MaxSize, MinSources: q.MinSources, Ext: q.Ext,
 			Exts: q.Exts, MinDuration: q.MinDuration, MinBitrate: q.MinBitrate, Codec: codecOf(q.Codec),
+			Langs: storage.Ed3kLangTags(q.AudioLangs),
 		}, offset, MaxPerAnswer, now)
 		if err != nil {
 			return nil, nil, err
@@ -522,7 +528,7 @@ func (x *Index) prepareKeyword(s *ed3kpb.Signed, target [16]byte, level uint8, k
 	}
 	f := rec.File
 	if len(f.Name) == 0 || len(f.Name) > MaxNameBytes || !utf8.ValidString(f.Name) ||
-		len(f.Root) != 32 || (len(f.Ed2K) != 0 && len(f.Ed2K) != 16) {
+		len(f.Root) != 32 || (len(f.Ed2K) != 0 && len(f.Ed2K) != 16) || !mediaTagsFit(f) {
 		return zero, false
 	}
 	split := token.SplitName(f.Name)
@@ -534,7 +540,7 @@ func (x *Index) prepareKeyword(s *ed3kpb.Signed, target [16]byte, level uint8, k
 	}
 	r := storage.Ed3kKeyword{Target: target, Signed: canonicalSigned(s), Words: split.Words, Ext: split.Ext,
 		Size: f.Size, Sources: f.Sources, ED2K: f.Ed2K, Host: host, Site: site,
-		Duration: f.Duration, Bitrate: f.Bitrate, Codec: codecOf(f.Codec),
+		Duration: f.Duration, Bitrate: f.Bitrate, Codec: codecOf(f.Codec), Langs: storage.Ed3kLangForms(f.AudioLangs),
 		Expires: time.Unix(int64(rec.Expires), 0), ViaSigner: viaSigner}
 	copy(r.Root[:], f.Root)
 	copy(r.PubKey[:], key)
@@ -550,7 +556,7 @@ func (x *Index) storeNote(ctx context.Context, s *ed3kpb.Signed, target [16]byte
 		(x.cfg.StrictRecordFields && hasExtensionField(rec)) {
 		return reject
 	}
-	if rec.Note.Rating > 5 || len(rec.Note.Text) > MaxNoteText || !utf8.ValidString(rec.Note.Text) {
+	if rec.Note.Rating > 5 || len(rec.Note.Text) > MaxNoteText || len(rec.Note.Nick) > MaxNoteNick || !utf8.ValidString(rec.Note.Text) {
 		return reject
 	}
 	if x.cfg.Reject != nil && rec.Note.Text != "" && x.cfg.Reject(rec.Note.Text) {
@@ -578,7 +584,7 @@ func (x *Index) parseRecord(s *ed3kpb.Signed, lifetime time.Duration, now time.T
 	if rec.Expires > 1<<62 || !exp.After(now) || exp.After(now.Add(lifetime+LifetimeSlack)) {
 		return nil, false
 	}
-	if sig.CanonicalSize(s) > sig.MaxSigned {
+	if sig.CanonicalSize(s) > sig.MaxSigned || sig.ReceivedSize(s) > sig.MaxSigned {
 		return nil, false
 	}
 	return &rec, true
@@ -634,8 +640,12 @@ func hasRecordOf(kind ed3kpb.Kind, s *ed3kpb.Store) bool {
 	return false
 }
 
-// hasExtensionField reports whether a record carries a field of an extension
-// that is neither KEYWORD's nor NOTE's: on_air, joint, part, gates, alias.
+// mediaTagsFit applies the size limits of §10.7 to FileInfo's media tags.
+func mediaTagsFit(f *ed3kpb.FileInfo) bool {
+	return len(f.Artist) <= MaxMediaTag && len(f.Album) <= MaxMediaTag && len(f.Title) <= MaxMediaTag &&
+		len(f.Codec) <= MaxCodec && len(f.AudioLangs) <= MaxAudioLangs
+}
+
 // codecOf normalises FileInfo.codec for Query.codec; one longer than storage
 // takes counts as unknown.
 func codecOf(c string) string {
@@ -645,9 +655,13 @@ func codecOf(c string) string {
 	return c
 }
 
+// hasExtensionField reports whether a record carries a field of an extension
+// that is neither KEYWORD's nor NOTE's: on_air, joint, part, gates, alias, name,
+// claim, proxy, service.
 func hasExtensionField(r *ed3kpb.Record) bool {
 	return r.OnAir != nil || r.Joint != nil || r.Part != nil || r.Gates != nil ||
-		r.Alias != nil || r.Name != nil || r.Claim != nil
+		r.Alias != nil || r.Name != nil || r.Claim != nil ||
+		r.Proxy != nil || r.Service != nil
 }
 
 // usesSigner reports whether a Store of kind is checked under `signer`: the
@@ -665,7 +679,7 @@ func usesSigner(kind ed3kpb.Kind) bool {
 
 // otherRecords lists the record fields of kinds this node does not store: http
 // (4), head (5), members (7), sealed (9), anon (10), aliases (11), links (12),
-// names (13), mail (15).
+// names (13), mail (15), proxy (16), service (17).
 func otherRecords(s *ed3kpb.Store) []struct{} {
 	n := len(s.Http) + len(s.Members) + len(s.Aliases) + len(s.Links) + len(s.Names) + len(s.Mail)
 	if s.Head != nil {
@@ -675,6 +689,12 @@ func otherRecords(s *ed3kpb.Store) []struct{} {
 		n++
 	}
 	if s.Anon != nil {
+		n++
+	}
+	if s.Proxy != nil {
+		n++
+	}
+	if s.Service != nil {
 		n++
 	}
 	return make([]struct{}, n)

@@ -48,7 +48,8 @@ The `ed3k:` section is in every config file. The commented reference is
   carrier-grade NAT address (§4.6, §9.4). `recordsPerHost` and `recordsPerSite` are the
   bound over all targets that §11 makes a MUST for an index node.
 - `strictRecordFields` (default `false`): when on, a `KEYWORD` or `NOTE` record that also
-  carries a record field of an extension (`on_air`, `joint`, `part`, `gates`, `alias`) is
+  carries a record field of an extension (`on_air`, `joint`, `part`, `gates`, `alias`, `name`, `claim`,
+  `proxy`, `service`) is
   `REJECTED`. Off, such fields are allowed like fields the node does not know. Whether
   §10.7's "no other record field that this version defines" covers them is an open spec
   question.
@@ -92,7 +93,7 @@ every store `BUSY` once the store is full.
 **Manticore.** When `storage.manticore.enabled` is on, keyword searches that name words
 (`Query.all`) run on Manticore:
 - Each word is indexed as a hash token, so matches are exact and whole-word, as ed3k
-  wants (§10.3), whatever Manticore's charset.
+  wants (§10.3), whatever Manticore's charset. Audio languages are tokens of the same field.
 - The table is rebuilt at startup and after every rotation of the paging secret.
 - After each stored keyword record, the kept records of that file are copied over its
   documents.
@@ -157,8 +158,8 @@ root.
 | §5 framing | Frames with the 1 MiB limit and 10-byte varints. Magicless zstd decoded under the profile (exactly one frame, window and output ≤ 1 MiB, no dictionary held) and written under it when it pays. Hello on stream 0 within 30 s, no answers before it; a malformed one is answered `MALFORMED` and the connection closed once that is acknowledged. A request not whole within 30 s, a reset exchange or one half-closed without a byte fails alone; only a header that does not parse closes the connection. |
 | §6 identity | Node ID, `obf_id`, routing ID (CRC32C), §14.2 derived user hash, `ed3k:node` links. |
 | §8.2 addresses | Acceptable IPv4 is global unicast minus the listed blocks; acceptable IPv6 lies inside `2000::/3`, outside Teredo, 6to4, `2001:2::/48`, `2001:10::/28`, `2001:db8::/32` and `3fff::/20`. Private addresses only in a named network. |
-| §10.3 KadRequest | Check order, `want = 0`, paging by `H("ed3k v1 page", secret ‖ …)` with a 24 h secret, ≤ 100 per answer, ≤ 256 records per Store, `also` (≤ 256), the rate limit (store `BUSY` / search `Error{BUSY}`), `load` and `spill` in every answer of a stored kind (search, store and contacts-only). |
-| §10.7 signed records | Strict Ed25519 (canonical A and R, neither of small order, S < L, cofactorless), one signature per algorithm, unknown algorithms kept, ≤ 1 KiB measured canonically, expiry window, tokenizer check of the keyword, the "byte-identical ⇒ OLDER without verifying" shortcut (§11 Load). |
+| §10.3 KadRequest | Check order, `want = 0`, paging by `H("ed3k v1 page", secret ‖ …)` with a 24 h secret, ≤ 100 per answer, ≤ 256 records per Store, `also` (≤ 256), the rate limit (store `BUSY` / search `Error{BUSY}`), `load` and `spill` in every answer of a stored kind (search, store and contacts-only). `Query.audio_langs` (≤ 128 B) matches the languages a record states, regional forms included (`pt` finds `pt-BR`); a record stored before this field was known matches once it is republished. |
+| §10.7 signed records | Strict Ed25519 (canonical A and R, neither of small order, S < L, cofactorless), one signature per algorithm, unknown algorithms kept, ≤ 1 KiB both as received and measured canonically, media tags and note text and nick within their limits, expiry window, tokenizer check of the keyword, the "byte-identical ⇒ OLDER without verifying" shortcut (§11 Load). |
 | §10.8 keyword load | The 3-place rule by site and freshness, `signer` restrictions, per-key and per-site file limits, level size. |
 | §11 | Responsible for every target from the start, sources kept while the connection is open (renewed every 15 min by 30 min, released at close, and at start for what an earlier run kept), the node-wide bound per host and site. |
 | §9.4 / §9.5 | Reservations (one per leaf node ID, shared by its connections and ending with the last of them; per host / site / total; `ttl` at most the negotiated idle timeout), Punch forwarding over the leaf's own connection with observed endpoints and `seen`, a 5 s wait, forward limits (30/min per leaf, 3/min per initiator host and leaf), `NOT_FOUND`, `DENIED` for a forwarded Punch, `MALFORMED` for `seen > 2`. |

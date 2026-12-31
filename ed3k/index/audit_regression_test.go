@@ -60,7 +60,7 @@ func TestAuditRegressionDualStackBindSource(t *testing.T) {
 
 // TestAuditRegressionCodecQueryNormalizationAndExtensions pins Query.Codec
 // normalization, StrictRecordFields Name/Claim checks, usesSigner NAME/CLAIM,
-// and otherRecords accounting for Http/Links/Names/Mail.
+// and otherRecords accounting for Http/Links/Names/Mail/Proxy/Service.
 func TestAuditRegressionCodecQueryNormalizationAndExtensions(t *testing.T) {
 	x := New(Config{
 		Store:              storage.NewMemoryEngine(),
@@ -119,19 +119,21 @@ func TestAuditRegressionCodecQueryNormalizationAndExtensions(t *testing.T) {
 		}
 	}
 
-	// 4. otherRecords must account for Http/Links/Names/Mail (4 extra REJECTED entries).
+	// 4. otherRecords must account for Http/Links/Names/Mail/Proxy/Service (6 extra REJECTED entries).
 	ans, e = handle(t, x, &ed3kpb.KadRequest{
 		Target: target[:], Kind: ed3kpb.Kind_SOURCE,
 		Store: &ed3kpb.Store{
-			Source: &ed3kpb.Peer{},
-			Http:   []*ed3kpb.HttpSource{{}},
-			Links:  []*ed3kpb.HttpSource{{}},
-			Names:  []*ed3kpb.Signed{{}},
-			Mail:   [][]byte{{1, 2, 3}},
+			Source:  &ed3kpb.Peer{},
+			Http:    []*ed3kpb.HttpSource{{}},
+			Links:   []*ed3kpb.HttpSource{{}},
+			Names:   []*ed3kpb.Signed{{}},
+			Mail:    [][]byte{{1, 2, 3}},
+			Proxy:   &ed3kpb.Signed{},
+			Service: &ed3kpb.Signed{},
 		},
 	}, a.peer)
-	if e != nil || len(ans.Results) != 5 {
-		t.Fatalf("otherRecords missed Http/Links/Names/Mail: got %d results (%v), want 5", len(ans.GetResults()), ans.GetResults())
+	if e != nil || len(ans.Results) != 7 {
+		t.Fatalf("otherRecords missed Http/Links/Names/Mail/Proxy/Service: got %d results (%v), want 7", len(ans.GetResults()), ans.GetResults())
 	}
 	_ = context.Background()
 }

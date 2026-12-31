@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -307,17 +309,18 @@ func testEd3kStore(t *testing.T, s Ed3kStore) {
 
 	t.Run("keyword query", func(t *testing.T) {
 		target := rnd16()
-		mk := func(words []string, ext string, size uint64, sources, duration, bitrate uint32, codec string) {
+		mk := func(words []string, ext string, size uint64, sources, duration, bitrate uint32, codec, langs string) {
 			r := testKeyword(target, rnd32(), rnd32(), "q-site-"+fmt.Sprint(size), now.Add(time.Hour))
 			r.Words, r.Ext, r.Size, r.Sources = words, ext, size, sources
 			r.Duration, r.Bitrate, r.Codec = duration, bitrate, codec
+			r.Langs = Ed3kLangForms(langs)
 			if res, _ := s.StoreEd3kKeyword(ctx, r, Ed3kLimits{}, now, nil); res != Ed3kStored {
 				t.Fatalf("store: %v", res)
 			}
 		}
-		mk([]string{"big", "sleep", "mkv"}, "mkv", 100, 5, 6000, 2000, "h264")
-		mk([]string{"big", "lebowski", "avi"}, "avi", 200, 1, 0, 0, "")
-		mk([]string{"big", "sleep", "1946", "avi"}, "avi", 300, 9, 3000, 900, "xvid")
+		mk([]string{"big", "sleep", "mkv"}, "mkv", 100, 5, 6000, 2000, "h264", "de,pt-BR")
+		mk([]string{"big", "lebowski", "avi"}, "avi", 200, 1, 0, 0, "", "")
+		mk([]string{"big", "sleep", "1946", "avi"}, "avi", 300, 9, 3000, 900, "xvid", "fil,en")
 		cases := []struct {
 			name string
 			q    Ed3kQuery
@@ -338,6 +341,19 @@ func testEd3kStore(t *testing.T, s Ed3kStore) {
 			{"min_duration 1, unknown fails", Ed3kQuery{MinDuration: 1}, 2},
 			{"min_bitrate 1000", Ed3kQuery{MinBitrate: 1000}, 1},
 			{"codec xvid", Ed3kQuery{Codec: "xvid"}, 1},
+			{"lang de", Ed3kQuery{Langs: []string{"de"}}, 1},
+			{"lang pt finds pt-BR", Ed3kQuery{Langs: []string{"pt"}}, 1},
+			{"lang pt-br", Ed3kQuery{Langs: []string{"pt-br"}}, 1},
+			{"lang en-us, en does not match", Ed3kQuery{Langs: []string{"en-us"}}, 0},
+			{"lang fi, not fil", Ed3kQuery{Langs: []string{"fi"}}, 0},
+			{"lang br is no language of pt-BR", Ed3kQuery{Langs: []string{"br"}}, 0},
+			{"any of fr,de,en, unknown fails", Ed3kQuery{Langs: []string{"fr", "de", "en"}}, 2},
+			{"lang percent sign", Ed3kQuery{Langs: []string{"%"}}, 0},
+			{"word + lang", Ed3kQuery{All: []string{"sleep"}, Langs: []string{"fr", "en"}}, 1},
+			{"word + langs of both", Ed3kQuery{All: []string{"sleep"}, Langs: []string{"pt", "en"}}, 2},
+			{"word + none + lang", Ed3kQuery{All: []string{"sleep"}, None: []string{"1946"}, Langs: []string{"en"}}, 0},
+			{"word that is a language", Ed3kQuery{All: []string{"de"}}, 0},
+			{"word sleep is no language", Ed3kQuery{All: []string{"big"}, Langs: []string{"sleep"}}, 0},
 			{"codec + exts mismatch", Ed3kQuery{Codec: "xvid", Exts: []string{"mkv"}}, 0},
 		}
 		for _, c := range cases {
@@ -533,3 +549,27 @@ func testKeyword(target [16]byte, root, pub [32]byte, site string, expires time.
 
 func rnd16() (b [16]byte) { rand.Read(b[:]); return }
 func rnd32() (b [32]byte) { rand.Read(b[:]); return }
+
+func TestEd3kLangForms(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"fr, pt-BR", []string{"fr", "pt", "pt-br"}},
+		{"zh-Hant-TW,zh", []string{"zh", "zh-hant", "zh-hant-tw"}},
+		{"EN,en,,-,a--b,d\x1fe,é", []string{"en"}},
+	} {
+		got := Ed3kLangForms(c.in)
+		t.Logf("%q -> %q", c.in, got)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%q: got %q, want %q", c.in, got, c.want)
+		}
+	}
+	// the longest list 64 B of tags give fits the langs column
+	n := len(ed3kWordList(Ed3kLangForms("a" + strings.Repeat("-b", 31) + "c")))
+	t.Logf("longest stored list: %d B", n)
+	if n > 1100 {
+		t.Fatalf("%d B do not fit varbinary(1100)", n)
+	}
+}
