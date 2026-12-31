@@ -346,6 +346,9 @@ the running server hands every connection and its index to the new binary, which
 on serving them (Linux and macOS). `kill -USR2 <pid>` does the same by hand. See
 [docs/server-handoff.md](docs/server-handoff.md).
 
+To move the MySQL/MariaDB or MongoDB database to another server the same way, see
+[docs/migrate-database.md](docs/migrate-database.md).
+
 ## Build & Test
 
 The meta search contract module (`enodemeta`) is a git submodule, so clone with
