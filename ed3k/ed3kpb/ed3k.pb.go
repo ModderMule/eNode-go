@@ -1408,6 +1408,7 @@ type FileInfo struct {
 	Title         string                 `protobuf:"bytes,13,opt,name=title,proto3" json:"title,omitempty"`
 	Codec         string                 `protobuf:"bytes,14,opt,name=codec,proto3" json:"codec,omitempty"`                             // at most 32 B
 	AudioLangs    string                 `protobuf:"bytes,15,opt,name=audio_langs,json=audioLangs,proto3" json:"audio_langs,omitempty"` // BCP 47 tags of the audio tracks, separated by `,`, at most 64 B
+	SubLangs      string                 `protobuf:"bytes,16,opt,name=sub_langs,json=subLangs,proto3" json:"sub_langs,omitempty"`       // likewise of the subtitle tracks in the file, at most 64 B
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1543,6 +1544,13 @@ func (x *FileInfo) GetCodec() string {
 func (x *FileInfo) GetAudioLangs() string {
 	if x != nil {
 		return x.AudioLangs
+	}
+	return ""
+}
+
+func (x *FileInfo) GetSubLangs() string {
+	if x != nil {
+		return x.SubLangs
 	}
 	return ""
 }
@@ -2026,6 +2034,7 @@ type Query struct {
 	MinBitrate    uint32                 `protobuf:"varint,10,opt,name=min_bitrate,json=minBitrate,proto3" json:"min_bitrate,omitempty"`   // compared with FileInfo.bitrate; 0 = no limit; unknown bitrate fails
 	Codec         string                 `protobuf:"bytes,11,opt,name=codec,proto3" json:"codec,omitempty"`                                // equals FileInfo.codec, both normalised as §10.1 step 1; empty = any
 	AudioLangs    string                 `protobuf:"bytes,12,opt,name=audio_langs,json=audioLangs,proto3" json:"audio_langs,omitempty"`    // BCP 47 tags separated by `,`, at most 128 B: one of FileInfo.audio_langs is one of these or a regional form of it; empty = any; unknown languages fail   Protocol.md §10.3
+	SubLangs      string                 `protobuf:"bytes,13,opt,name=sub_langs,json=subLangs,proto3" json:"sub_langs,omitempty"`          // likewise for FileInfo.sub_langs, at most 128 B          Protocol.md §10.3
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2140,6 +2149,13 @@ func (x *Query) GetCodec() string {
 func (x *Query) GetAudioLangs() string {
 	if x != nil {
 		return x.AudioLangs
+	}
+	return ""
+}
+
+func (x *Query) GetSubLangs() string {
+	if x != nil {
+		return x.SubLangs
 	}
 	return ""
 }
@@ -15216,7 +15232,7 @@ const file_ed3k_proto_rawDesc = "" +
 	"\x03ep4\x18\x02 \x01(\fR\x03ep4\x12\x10\n" +
 	"\x03ep6\x18\x03 \x01(\fR\x03ep6\x12\x18\n" +
 	"\arelays4\x18\x04 \x01(\fR\arelays4\x12\x18\n" +
-	"\arelays6\x18\x05 \x01(\fR\arelays6J\x04\b\x06\x10\a\"\xf7\x02\n" +
+	"\arelays6\x18\x05 \x01(\fR\arelays6J\x04\b\x06\x10\a\"\x94\x03\n" +
 	"\bFileInfo\x12\x12\n" +
 	"\x04root\x18\x01 \x01(\fR\x04root\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x04R\x04size\x12\x12\n" +
@@ -15234,7 +15250,8 @@ const file_ed3k_proto_rawDesc = "" +
 	"\x05title\x18\r \x01(\tR\x05title\x12\x14\n" +
 	"\x05codec\x18\x0e \x01(\tR\x05codec\x12\x1f\n" +
 	"\vaudio_langs\x18\x0f \x01(\tR\n" +
-	"audioLangs\"\xc9\x01\n" +
+	"audioLangs\x12\x1b\n" +
+	"\tsub_langs\x18\x10 \x01(\tR\bsubLangs\"\xc9\x01\n" +
 	"\x05Hello\x12\x12\n" +
 	"\x04caps\x18\x01 \x01(\x04R\x04caps\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x12\x1a\n" +
@@ -15282,7 +15299,7 @@ const file_ed3k_proto_rawDesc = "" +
 	"\x06search\x18\x04 \x01(\v2\x0e.ed3k.v1.QueryR\x06search\x12$\n" +
 	"\x05store\x18\x05 \x01(\v2\x0e.ed3k.v1.StoreR\x05store\x12\x14\n" +
 	"\x05level\x18\x06 \x01(\rR\x05level\x12\x12\n" +
-	"\x04hops\x18\a \x01(\bR\x04hops\"\xbd\x02\n" +
+	"\x04hops\x18\a \x01(\bR\x04hops\"\xda\x02\n" +
 	"\x05Query\x12\x10\n" +
 	"\x03all\x18\x01 \x03(\tR\x03all\x12\x12\n" +
 	"\x04none\x18\x02 \x03(\tR\x04none\x12\x19\n" +
@@ -15299,7 +15316,8 @@ const file_ed3k_proto_rawDesc = "" +
 	"minBitrate\x12\x14\n" +
 	"\x05codec\x18\v \x01(\tR\x05codec\x12\x1f\n" +
 	"\vaudio_langs\x18\f \x01(\tR\n" +
-	"audioLangs\"\xde\x04\n" +
+	"audioLangs\x12\x1b\n" +
+	"\tsub_langs\x18\r \x01(\tR\bsubLangs\"\xde\x04\n" +
 	"\x05Store\x12%\n" +
 	"\x06source\x18\x01 \x01(\v2\r.ed3k.v1.PeerR\x06source\x12%\n" +
 	"\x05files\x18\x02 \x03(\v2\x0f.ed3k.v1.SignedR\x05files\x12#\n" +

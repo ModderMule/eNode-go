@@ -422,6 +422,43 @@ func TestAudioLangs(t *testing.T) {
 	}
 }
 
+// TestSubLangs is FileInfo.sub_langs against Query.sub_langs (§10.3), apart from
+// the audio languages, and the size limit of the query.
+func TestSubLangs(t *testing.T) {
+	x := newIndex()
+	a := newPub(t, "81.2.3.4:4662")
+	target := token.KeywordTarget(0, "movie")
+	for _, f := range []*ed3kpb.FileInfo{{AudioLangs: "en", SubLangs: "de,pt-BR"}, {AudioLangs: "de"}} {
+		f.Root, f.Size, f.Name = make([]byte, 32), 1000, "movie.mkv"
+		_, _ = rand.Read(f.Root)
+		body, _ := proto.Marshal(&ed3kpb.Record{Expires: uint64(now.Add(time.Hour).Unix()), File: f})
+		ans, e := handle(t, x, &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_KEYWORD,
+			Store: &ed3kpb.Store{Files: []*ed3kpb.Signed{sig.Sign(a.priv, ed3kpb.Kind_KEYWORD, target[:], body)}}}, a.peer)
+		if e != nil || len(ans.Results) != 0 {
+			t.Fatalf("store: %v %v", ans.GetResults(), e)
+		}
+	}
+	for _, c := range []struct {
+		audio, subs string
+		want        int
+	}{{"", "", 2}, {"", "DE", 1}, {"", "pt", 1}, {"", "en", 0}, {"en", "de", 1}, {"de", "de", 0}} {
+		ans, e := handle(t, x, &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_KEYWORD,
+			Search: &ed3kpb.Query{AudioLangs: c.audio, SubLangs: c.subs}}, a.peer)
+		t.Logf("audio %q, subtitles %q -> %d files", c.audio, c.subs, len(ans.GetFiles()))
+		if e != nil || len(ans.Files) != c.want {
+			t.Errorf("audio %q, subtitles %q: got %d (%v), want %d", c.audio, c.subs, len(ans.GetFiles()), e, c.want)
+		}
+	}
+	for n, want := range map[int]bool{128: true, 129: false} {
+		_, e := handle(t, x, &ed3kpb.KadRequest{Target: target[:], Kind: ed3kpb.Kind_KEYWORD,
+			Search: &ed3kpb.Query{SubLangs: strings.Repeat("y", n)}}, a.peer)
+		t.Logf("asked %d B -> %v", n, e)
+		if (e == nil) != want || (e != nil && e.Code != ed3kpb.Error_MALFORMED) {
+			t.Errorf("%d B of subtitle languages: %v", n, e)
+		}
+	}
+}
+
 // TestRecordSizeLimits is the Size row of §10.7: at the limit a record is
 // stored, a byte over it REJECTED.
 func TestRecordSizeLimits(t *testing.T) {
@@ -465,6 +502,7 @@ func TestRecordSizeLimits(t *testing.T) {
 		{"title", 128, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{Title: s}} }},
 		{"codec", 32, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{Codec: s}} }},
 		{"audio_langs", 64, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{AudioLangs: s}} }},
+		{"sub_langs", 64, func(s string) *ed3kpb.Record { return &ed3kpb.Record{File: &ed3kpb.FileInfo{SubLangs: s}} }},
 		{"note text", 512, func(s string) *ed3kpb.Record { return &ed3kpb.Record{Note: &ed3kpb.Note{Text: s}} }},
 		{"note nick", 64, func(s string) *ed3kpb.Record { return &ed3kpb.Record{Note: &ed3kpb.Note{Nick: s}} }},
 	} {

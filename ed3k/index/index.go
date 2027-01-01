@@ -46,8 +46,8 @@ const (
 	MaxNameBytes   = 255
 	MaxMediaTag    = 128 // bytes of FileInfo.artist, album and title each
 	MaxCodec       = 32  // bytes of FileInfo.codec
-	MaxAudioLangs  = 64  // bytes of FileInfo.audio_langs
-	MaxQueryLangs  = 128 // bytes of Query.audio_langs
+	MaxLangs       = 64  // bytes of FileInfo.audio_langs and sub_langs each
+	MaxQueryLangs  = 128 // bytes of Query.audio_langs and sub_langs each
 	// DefaultRequestsPerMinute is the request rate per (host group, kind,
 	// search/store) before a store is BUSY and a search Error{BUSY}.
 	DefaultRequestsPerMinute = 120
@@ -236,7 +236,7 @@ func (x *Index) layout(req *ed3kpb.KadRequest) *ed3kpb.Error {
 	if req.Search != nil && req.Store != nil {
 		return malformed
 	}
-	if q := req.Search; q != nil && (len(q.All)+len(q.None)+len(q.Exts) > MaxQueryTerms || len(q.AudioLangs) > MaxQueryLangs) {
+	if q := req.Search; q != nil && (len(q.All)+len(q.None)+len(q.Exts) > MaxQueryTerms || len(q.AudioLangs) > MaxQueryLangs || len(q.SubLangs) > MaxQueryLangs) {
 		return malformed
 	}
 	if s := req.Store; s != nil {
@@ -288,7 +288,7 @@ func (x *Index) search(ctx context.Context, req *ed3kpb.KadRequest, target [16]b
 		page, err := x.cfg.Store.SearchEd3kKeywords(ctx, target, storage.Ed3kQuery{
 			All: q.All, None: q.None, MinSize: q.MinSize, MaxSize: q.MaxSize, MinSources: q.MinSources, Ext: q.Ext,
 			Exts: q.Exts, MinDuration: q.MinDuration, MinBitrate: q.MinBitrate, Codec: codecOf(q.Codec),
-			Langs: storage.Ed3kLangTags(q.AudioLangs),
+			Langs: storage.Ed3kLangTags(q.AudioLangs), SubLangs: storage.Ed3kLangTags(q.SubLangs),
 		}, offset, MaxPerAnswer, now)
 		if err != nil {
 			return nil, nil, err
@@ -541,7 +541,8 @@ func (x *Index) prepareKeyword(s *ed3kpb.Signed, target [16]byte, level uint8, k
 	r := storage.Ed3kKeyword{Target: target, Signed: canonicalSigned(s), Words: split.Words, Ext: split.Ext,
 		Size: f.Size, Sources: f.Sources, ED2K: f.Ed2K, Host: host, Site: site,
 		Duration: f.Duration, Bitrate: f.Bitrate, Codec: codecOf(f.Codec), Langs: storage.Ed3kLangForms(f.AudioLangs),
-		Expires: time.Unix(int64(rec.Expires), 0), ViaSigner: viaSigner}
+		SubLangs: storage.Ed3kLangForms(f.SubLangs),
+		Expires:  time.Unix(int64(rec.Expires), 0), ViaSigner: viaSigner}
 	copy(r.Root[:], f.Root)
 	copy(r.PubKey[:], key)
 	r.PublisherID = ident.NodeIDOf(key)
@@ -643,7 +644,7 @@ func hasRecordOf(kind ed3kpb.Kind, s *ed3kpb.Store) bool {
 // mediaTagsFit applies the size limits of §10.7 to FileInfo's media tags.
 func mediaTagsFit(f *ed3kpb.FileInfo) bool {
 	return len(f.Artist) <= MaxMediaTag && len(f.Album) <= MaxMediaTag && len(f.Title) <= MaxMediaTag &&
-		len(f.Codec) <= MaxCodec && len(f.AudioLangs) <= MaxAudioLangs
+		len(f.Codec) <= MaxCodec && len(f.AudioLangs) <= MaxLangs && len(f.SubLangs) <= MaxLangs
 }
 
 // codecOf normalises FileInfo.codec for Query.codec; one longer than storage

@@ -156,11 +156,13 @@ type Ed3kKeyword struct {
 	Bitrate  uint32
 	Codec    string
 	// Langs are the languages of FileInfo.audio_langs as Ed3kLangForms gives them.
-	Langs   []string
-	ED2K    []byte // 16-byte MD4 hash from FileInfo.ed2k, or nil
-	Host    string
-	Site    string
-	Expires time.Time
+	Langs []string
+	// SubLangs are those of FileInfo.sub_langs, likewise.
+	SubLangs []string
+	ED2K     []byte // 16-byte MD4 hash from FileInfo.ed2k, or nil
+	Host     string
+	Site     string
+	Expires  time.Time
 	// ViaSigner is set when the Store carried signer (§10.8 rule on signer).
 	ViaSigner bool
 	// StoredAt is when this node last stored the record; set by the store.
@@ -195,9 +197,11 @@ type Ed3kQuery struct {
 	Codec       string
 	// Langs are lower-case language tags: one of them is in Ed3kKeyword.Langs.
 	Langs []string
+	// SubLangs likewise, in Ed3kKeyword.SubLangs.
+	SubLangs []string
 }
 
-// Ed3kLangTags splits a list of language tags (Query.audio_langs): lower case,
+// Ed3kLangTags splits a list of language tags (Query.audio_langs, sub_langs): lower case,
 // each once.
 func Ed3kLangTags(list string) []string {
 	var out []string
@@ -209,7 +213,7 @@ func Ed3kLangTags(list string) []string {
 	return out
 }
 
-// Ed3kLangForms is what a record's language tags (FileInfo.audio_langs) are found
+// Ed3kLangForms is what a record's language tags (FileInfo.audio_langs, sub_langs) are found
 // under: each tag and the shorter ones it is a regional form of, pt-BR as pt and
 // pt-br (§10.3), so that a store only tests membership. What is no tag is skipped.
 func Ed3kLangForms(list string) []string {
@@ -613,7 +617,7 @@ func ed3kMatches(r *Ed3kKeyword, q Ed3kQuery) bool {
 	if r.Duration < q.MinDuration || r.Bitrate < q.MinBitrate || (q.Codec != "" && r.Codec != q.Codec) {
 		return false
 	}
-	if len(q.Langs) > 0 && !slices.ContainsFunc(q.Langs, func(l string) bool { return slices.Contains(r.Langs, l) }) {
+	if !ed3kAnyLang(q.Langs, r.Langs) || !ed3kAnyLang(q.SubLangs, r.SubLangs) {
 		return false
 	}
 	has := func(w string) bool {
@@ -693,3 +697,9 @@ var (
 )
 
 var _ Ed3kStore = (*ManticoreEngine)(nil)
+
+// ed3kAnyLang reports whether a record's languages have one of those asked for;
+// none asked = any.
+func ed3kAnyLang(asked, stated []string) bool {
+	return len(asked) == 0 || slices.ContainsFunc(asked, func(l string) bool { return slices.Contains(stated, l) })
+}

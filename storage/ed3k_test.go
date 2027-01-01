@@ -309,18 +309,18 @@ func testEd3kStore(t *testing.T, s Ed3kStore) {
 
 	t.Run("keyword query", func(t *testing.T) {
 		target := rnd16()
-		mk := func(words []string, ext string, size uint64, sources, duration, bitrate uint32, codec, langs string) {
+		mk := func(words []string, ext string, size uint64, sources, duration, bitrate uint32, codec, langs, subs string) {
 			r := testKeyword(target, rnd32(), rnd32(), "q-site-"+fmt.Sprint(size), now.Add(time.Hour))
 			r.Words, r.Ext, r.Size, r.Sources = words, ext, size, sources
 			r.Duration, r.Bitrate, r.Codec = duration, bitrate, codec
-			r.Langs = Ed3kLangForms(langs)
+			r.Langs, r.SubLangs = Ed3kLangForms(langs), Ed3kLangForms(subs)
 			if res, _ := s.StoreEd3kKeyword(ctx, r, Ed3kLimits{}, now, nil); res != Ed3kStored {
 				t.Fatalf("store: %v", res)
 			}
 		}
-		mk([]string{"big", "sleep", "mkv"}, "mkv", 100, 5, 6000, 2000, "h264", "de,pt-BR")
-		mk([]string{"big", "lebowski", "avi"}, "avi", 200, 1, 0, 0, "", "")
-		mk([]string{"big", "sleep", "1946", "avi"}, "avi", 300, 9, 3000, 900, "xvid", "fil,en")
+		mk([]string{"big", "sleep", "mkv"}, "mkv", 100, 5, 6000, 2000, "h264", "de,pt-BR", "en,fr-CA")
+		mk([]string{"big", "lebowski", "avi"}, "avi", 200, 1, 0, 0, "", "", "")
+		mk([]string{"big", "sleep", "1946", "avi"}, "avi", 300, 9, 3000, 900, "xvid", "fil,en", "de")
 		cases := []struct {
 			name string
 			q    Ed3kQuery
@@ -352,6 +352,12 @@ func testEd3kStore(t *testing.T, s Ed3kStore) {
 			{"word + lang", Ed3kQuery{All: []string{"sleep"}, Langs: []string{"fr", "en"}}, 1},
 			{"word + langs of both", Ed3kQuery{All: []string{"sleep"}, Langs: []string{"pt", "en"}}, 2},
 			{"word + none + lang", Ed3kQuery{All: []string{"sleep"}, None: []string{"1946"}, Langs: []string{"en"}}, 0},
+			{"subs de, not the audio of the first", Ed3kQuery{SubLangs: []string{"de"}}, 1},
+			{"subs fr finds fr-CA", Ed3kQuery{SubLangs: []string{"fr"}}, 1},
+			{"subs any of en,de, unknown fails", Ed3kQuery{SubLangs: []string{"en", "de"}}, 2},
+			{"subs pt is audio only", Ed3kQuery{SubLangs: []string{"pt"}}, 0},
+			{"audio de + subs en", Ed3kQuery{Langs: []string{"de"}, SubLangs: []string{"en"}}, 1},
+			{"audio en + subs en, both must match", Ed3kQuery{Langs: []string{"en"}, SubLangs: []string{"en"}}, 0},
 			{"word that is a language", Ed3kQuery{All: []string{"de"}}, 0},
 			{"word sleep is no language", Ed3kQuery{All: []string{"big"}, Langs: []string{"sleep"}}, 0},
 			{"codec + exts mismatch", Ed3kQuery{Codec: "xvid", Exts: []string{"mkv"}}, 0},

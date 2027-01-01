@@ -70,6 +70,7 @@ message FileInfo {
   string title = 13;
   string codec = 14;          // at most 32 B
   string audio_langs = 15;    // BCP 47 tags of the audio tracks, separated by `,`, at most 64 B
+  string sub_langs = 16;      // likewise of the subtitle tracks in the file, at most 64 B
 }
 
 // ---------------------------------------------------------------------------------------
@@ -179,6 +180,7 @@ message Query {
   uint32 min_bitrate = 10;    // compared with FileInfo.bitrate; 0 = no limit; unknown bitrate fails
   string codec = 11;          // equals FileInfo.codec, both normalised as §10.1 step 1; empty = any
   string audio_langs = 12;    // BCP 47 tags separated by `,`, at most 128 B: one of FileInfo.audio_langs is one of these or a regional form of it; empty = any; unknown languages fail   Protocol.md §10.3
+  string sub_langs = 13;      // likewise for FileInfo.sub_langs, at most 128 B          Protocol.md §10.3
 }
 
 message Store {

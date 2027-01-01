@@ -552,7 +552,7 @@ func (m *ManticoreEngine) ed3kReplace(ctx context.Context, secret []byte, recs [
 		tHi, tLo, _ := splitHash128(r.Target[:])
 		args = append(args,
 			m.ed3kDocID(r),
-			ed3kTerms(r.Words, r.Langs),
+			ed3kTerms(r.Words, r.Langs, r.SubLangs),
 			hex.EncodeToString(r.Root[:]),
 			hex.EncodeToString(r.PubKey[:]),
 			base64.RawStdEncoding.EncodeToString(r.Signed),
@@ -597,11 +597,10 @@ func (m *ManticoreEngine) ed3kSearch(ctx context.Context, src ed3kMirrorSource, 
 		match = append(match, "-"+ed3kTerm(w))
 	}
 	if len(q.Langs) > 0 {
-		langs := make([]string, len(q.Langs))
-		for i, l := range q.Langs {
-			langs[i] = ed3kLangTerm(l)
-		}
-		match = append(match, "("+strings.Join(langs, " | ")+")")
+		match = append(match, "("+strings.Join(ed3kLangTerms("l", q.Langs), " | ")+")")
+	}
+	if len(q.SubLangs) > 0 {
+		match = append(match, "("+strings.Join(ed3kLangTerms("s", q.SubLangs), " | ")+")")
 	}
 	tHi, tLo, _ := splitHash128(target[:])
 	where := []string{"MATCH(?)", "target_hi=?", "target_lo=?", "expires>?"}
@@ -698,8 +697,9 @@ func (m *ManticoreEngine) ed3kFileKey(target [16]byte, root [32]byte) uint64 {
 	return m.key([]byte("ed3k_file"), target[:], root[:])
 }
 
-// ed3kTerms is the indexed field: one token per distinct word and per language.
-func ed3kTerms(words, langs []string) string {
+// ed3kTerms is the indexed field: one token per distinct word and per audio
+// and subtitle language.
+func ed3kTerms(words, langs, subLangs []string) string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(words))
 	for _, w := range words {
@@ -708,16 +708,19 @@ func ed3kTerms(words, langs []string) string {
 			out = append(out, t)
 		}
 	}
-	for _, l := range langs {
-		out = append(out, ed3kLangTerm(l))
-	}
+	out = append(out, ed3kLangTerms("l", langs)...)
+	out = append(out, ed3kLangTerms("s", subLangs)...)
 	return strings.Join(out, " ")
 }
 
-// ed3kLangTerm is the token of an audio language: "l" where a word has "w", so
-// that the word "de" and the language de stay apart.
-func ed3kLangTerm(l string) string {
-	return "l" + ed3kTerm(l)[1:]
+// ed3kLangTerms are the tokens of languages: prefix "l" (audio) or "s" (subtitles)
+// where a word has "w", so that the word "de" and the language de stay apart.
+func ed3kLangTerms(prefix string, langs []string) []string {
+	out := make([]string, len(langs))
+	for i, l := range langs {
+		out[i] = prefix + ed3kTerm(l)[1:]
+	}
+	return out
 }
 
 // ed3kTerm is the token of one word: "w" and 16 hex digits of its BLAKE3 hash,

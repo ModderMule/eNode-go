@@ -41,6 +41,7 @@
 #   --refill-delay N      seconds from the restart to that rebuild. Default: 90
 #   -h, --help
 #
+# ./migrate-mysql.sh   --target root@newhost --enode-dir /opt/enode
 # Environment: NEW_DB_PASS, ADMIN_PASS, ENODE_PIDFILE, ENODE_HANDOFF_WAIT (see update.sh)
 #
 # See docs/migrate-database.md.

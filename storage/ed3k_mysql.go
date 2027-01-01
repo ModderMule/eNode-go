@@ -626,7 +626,7 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 	p.Spill = fullAt > 0 && now.Sub(time.UnixMilli(fullAt)) < ed3kFullMemory(Ed3kKindKeyword)
 	where, args := ed3kKeywordWhere(target, q, now)
 	args = append(args, limit+1, offset)
-	rows, err := m.queryContext(ctx, `SELECT root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, langs, ed2k,
+	rows, err := m.queryContext(ctx, `SELECT root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, langs, sub_langs, ed2k,
 		host, site, stored_at, expires FROM ed3k_keywords WHERE `+where+` ORDER BY page_key LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return p, err
@@ -635,9 +635,9 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 	for rows.Next() {
 		r := Ed3kKeyword{Target: target}
 		var root, pub, pid, ed2k []byte
-		var words, langs string
+		var words, langs, subLangs string
 		var stored, exp int64
-		if err := rows.Scan(&root, &pub, &pid, &r.Signed, &words, &r.Ext, &r.Size, &r.Sources, &r.Duration, &r.Bitrate, &r.Codec, &langs, &ed2k,
+		if err := rows.Scan(&root, &pub, &pid, &r.Signed, &words, &r.Ext, &r.Size, &r.Sources, &r.Duration, &r.Bitrate, &r.Codec, &langs, &subLangs, &ed2k,
 			&r.Host, &r.Site, &stored, &exp); err != nil {
 			return p, err
 		}
@@ -645,7 +645,7 @@ func (m *MySQLEngine) SearchEd3kKeywords(ctx context.Context, target [16]byte, q
 		copy(r.PubKey[:], pub)
 		copy(r.PublisherID[:], pid)
 		r.ED2K = ed2k
-		r.Words, r.Langs = ed3kParseWordList(words), ed3kParseWordList(langs)
+		r.Words, r.Langs, r.SubLangs = ed3kParseWordList(words), ed3kParseWordList(langs), ed3kParseWordList(subLangs)
 		r.StoredAt, r.Expires = time.UnixMilli(stored), time.UnixMilli(exp)
 		p.Records = append(p.Records, r)
 	}
@@ -1191,9 +1191,15 @@ func ed3kKeywordWhere(target [16]byte, q Ed3kQuery, now time.Time) (string, []an
 	if q.Codec != "" {
 		where, args = append(where, "codec=?"), append(args, q.Codec)
 	}
-	if len(q.Langs) > 0 {
-		where = append(where, "(langs LIKE ?"+strings.Repeat(" OR langs LIKE ?", len(q.Langs)-1)+")")
-		for _, l := range q.Langs {
+	for _, c := range []struct {
+		col   string
+		langs []string
+	}{{"langs", q.Langs}, {"sub_langs", q.SubLangs}} {
+		if len(c.langs) == 0 {
+			continue
+		}
+		where = append(where, "("+c.col+" LIKE ?"+strings.Repeat(" OR "+c.col+" LIKE ?", len(c.langs)-1)+")")
+		for _, l := range c.langs {
 			args = append(args, ed3kWordPattern(l))
 		}
 	}
@@ -1247,7 +1253,7 @@ func (m *MySQLEngine) ed3kPageSecret(ctx context.Context, now time.Time) ([]byte
 	return m.ed3kSecret(ctx, now, false)
 }
 
-const ed3kMySQLKeywordCols = `target, root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, langs, ed2k, host, site, via_signer, stored_at, expires`
+const ed3kMySQLKeywordCols = `target, root, pubkey, publisher_id, signed, words, ext, size, sources, duration, bitrate, codec, langs, sub_langs, ed2k, host, site, via_signer, stored_at, expires`
 
 func (m *MySQLEngine) ed3kFileKeywords(ctx context.Context, target [16]byte, root [32]byte) ([]Ed3kKeyword, error) {
 	rows, err := m.queryContext(ctx, `SELECT `+ed3kMySQLKeywordCols+` FROM ed3k_keywords WHERE target=? AND root=?`, target[:], root[:])
@@ -1353,9 +1359,9 @@ func scanEd3kKeyword(rows rowScanner2) (Ed3kKeyword, error) {
 func scanEd3kKeywordWithID(rows rowScanner2, id *uint64) (Ed3kKeyword, error) {
 	var r Ed3kKeyword
 	var target, root, pub, pid, ed2k []byte
-	var words, langs string
+	var words, langs, subLangs string
 	var stored, exp int64
-	dest := []any{&target, &root, &pub, &pid, &r.Signed, &words, &r.Ext, &r.Size, &r.Sources, &r.Duration, &r.Bitrate, &r.Codec, &langs, &ed2k,
+	dest := []any{&target, &root, &pub, &pid, &r.Signed, &words, &r.Ext, &r.Size, &r.Sources, &r.Duration, &r.Bitrate, &r.Codec, &langs, &subLangs, &ed2k,
 		&r.Host, &r.Site, &r.ViaSigner, &stored, &exp}
 	if id != nil {
 		dest = append([]any{id}, dest...)
@@ -1368,7 +1374,7 @@ func scanEd3kKeywordWithID(rows rowScanner2, id *uint64) (Ed3kKeyword, error) {
 	copy(r.PubKey[:], pub)
 	copy(r.PublisherID[:], pid)
 	r.ED2K = ed2k
-	r.Words, r.Langs = ed3kParseWordList(words), ed3kParseWordList(langs)
+	r.Words, r.Langs, r.SubLangs = ed3kParseWordList(words), ed3kParseWordList(langs), ed3kParseWordList(subLangs)
 	r.StoredAt, r.Expires = time.UnixMilli(stored), time.UnixMilli(exp)
 	return r, nil
 }
@@ -1381,6 +1387,7 @@ func (m *MySQLEngine) ed3kAddColumns(ctx context.Context) error {
 		{"bitrate", "int(10) unsigned NOT NULL DEFAULT '0' AFTER `duration`"},
 		{"codec", "varbinary(255) NOT NULL DEFAULT '' AFTER `bitrate`"},
 		{"langs", "varbinary(1100) NOT NULL DEFAULT '' AFTER `codec`"},
+		{"sub_langs", "varbinary(1100) NOT NULL DEFAULT '' AFTER `langs`"},
 	} {
 		var n int
 		if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.COLUMNS
@@ -1724,21 +1731,21 @@ func (m *MySQLEngine) storeEd3kKeywordsSingleTarget(ctx context.Context, items [
 			}
 		}
 		if len(finalIns) > 0 {
-			insArgs := make([]any, 0, len(finalIns)*24)
+			insArgs := make([]any, 0, len(finalIns)*25)
 			for _, p := range finalIns {
 				r := p.rec
 				page := Ed3kPageKey(secret, r.Root[:], r.PubKey[:])
 				insArgs = append(insArgs,
 					r.Target[:], r.Root[:], r.Root[:16], r.PubKey[:], r.PublisherID[:],
 					r.Signed, p.hash[:], ed3kWordList(r.Words),
-					r.Ext, r.Size, r.Sources, r.Duration, r.Bitrate, r.Codec, ed3kWordList(r.Langs),
+					r.Ext, r.Size, r.Sources, r.Duration, r.Bitrate, r.Codec, ed3kWordList(r.Langs), ed3kWordList(r.SubLangs),
 					nullBytes(r.ED2K), r.Host, r.Site, r.ViaSigner,
 					nowMs, r.Expires.UnixMilli(), page[:], nowUTC, nowUTC)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO ed3k_keywords
-				(target,root,root_target,pubkey,publisher_id,signed,signed_hash,words,ext,size,sources,duration,bitrate,codec,langs,
+				(target,root,root_target,pubkey,publisher_id,signed,signed_hash,words,ext,size,sources,duration,bitrate,codec,langs,sub_langs,
 				 ed2k,host,site,via_signer,stored_at,expires,page_key,created_at,updated_at)
-				VALUES `+sqlRows("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", len(finalIns)),
+				VALUES `+sqlRows("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", len(finalIns)),
 				insArgs...); err != nil {
 				return err
 			}

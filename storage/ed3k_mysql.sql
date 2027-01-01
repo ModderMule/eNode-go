@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS `ed3k_keywords` (
   `codec` varbinary(255) NOT NULL DEFAULT '',
   -- Audio languages with their shorter forms, as `words`; 64 B of tags give 1,057 at most.
   `langs` varbinary(1100) NOT NULL DEFAULT '',
+  -- Subtitle languages, likewise.
+  `sub_langs` varbinary(1100) NOT NULL DEFAULT '',
   `ed2k` binary(16) DEFAULT NULL,
   `host` varchar(64) NOT NULL,
   `site` varchar(64) NOT NULL,

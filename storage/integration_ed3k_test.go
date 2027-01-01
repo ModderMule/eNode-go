@@ -32,15 +32,15 @@ func TestMariaDBEd3kStore(t *testing.T) {
 	engine := startMariaDB(t, "enode")
 	testEd3kStore(t, engine)
 
-	// a table of an older build gets the langs column; its records match a
+	// a table of an older build gets the language columns; its records match a
 	// language once republished
 	ctx, now, target := context.Background(), time.Now().Truncate(time.Second), rnd16()
 	r := testKeyword(target, rnd32(), rnd32(), "up-site", now.Add(time.Hour))
-	r.Langs = Ed3kLangForms("pt-BR")
+	r.Langs, r.SubLangs = Ed3kLangForms("pt-BR"), Ed3kLangForms("de")
 	if res, err := engine.StoreEd3kKeyword(ctx, r, Ed3kLimits{}, now, nil); res != Ed3kStored || err != nil {
 		t.Fatalf("store: %v %v", res, err)
 	}
-	if _, err := engine.db.ExecContext(ctx, "ALTER TABLE ed3k_keywords DROP COLUMN langs"); err != nil {
+	if _, err := engine.db.ExecContext(ctx, "ALTER TABLE ed3k_keywords DROP COLUMN langs, DROP COLUMN sub_langs"); err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.InitEd3k(ctx); err != nil {
@@ -53,11 +53,11 @@ func TestMariaDBEd3kStore(t *testing.T) {
 		}
 		return len(p.Records)
 	}
-	all, pt := find(Ed3kQuery{}), find(Ed3kQuery{Langs: []string{"pt"}})
+	all, pt := find(Ed3kQuery{}), find(Ed3kQuery{Langs: []string{"pt"}, SubLangs: []string{"de"}})
 	r.Signed, r.Expires = []byte("republished"), r.Expires.Add(time.Hour)
 	res, err := engine.StoreEd3kKeyword(ctx, r, Ed3kLimits{}, now, nil)
-	again := find(Ed3kQuery{Langs: []string{"pt"}})
-	t.Logf("upgraded: %d held, %d in pt; republished (%v, %v): %d in pt", all, pt, res, err, again)
+	again := find(Ed3kQuery{Langs: []string{"pt"}, SubLangs: []string{"de"}})
+	t.Logf("upgraded: %d held, %d in pt with de subtitles; republished (%v, %v): %d", all, pt, res, err, again)
 	if all != 1 || pt != 0 || again != 1 {
 		t.Fatalf("upgrade: %d %d %d", all, pt, again)
 	}
@@ -144,6 +144,7 @@ func TestManticoreEd3kStore(t *testing.T) {
 		k.Size = uint64(r.IntN(1000))
 		k.Ext = []string{"mkv", "avi"}[r.IntN(2)]
 		k.Langs = Ed3kLangForms([]string{"", "en", "pt-BR,en", "de,fil"}[r.IntN(4)])
+		k.SubLangs = Ed3kLangForms([]string{"", "de", "en,pt-BR", "fi"}[r.IntN(4)])
 		if res, err := m.StoreEd3kKeyword(ctx, k, Ed3kLimits{}, now, nil); res != Ed3kStored || err != nil {
 			t.Fatalf("store %d: %v %v", i, res, err)
 		}
@@ -162,6 +163,9 @@ func TestManticoreEd3kStore(t *testing.T) {
 		}
 		if r.IntN(3) == 0 {
 			q.Langs = [][]string{{"pt"}, {"en", "de"}, {"fi"}}[r.IntN(3)]
+		}
+		if r.IntN(3) == 0 {
+			q.SubLangs = [][]string{{"pt"}, {"en", "de"}, {"fi"}}[r.IntN(3)]
 		}
 		for off := 0; off < 30; off += 7 {
 			got, err := m.SearchEd3kKeywords(ctx, target, q, off, 7, now)
