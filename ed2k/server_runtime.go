@@ -2495,11 +2495,11 @@ func (c *tcpClient) buildIDChange(id uint32) *Buffer {
 	if IsLANIP(c.peerIP) && !HasHighID(id) {
 		observed = 0
 	}
-	var natPorts *IDChangeNatPorts
+	ports := IDChangePorts{ObfuscationTCPPort: c.server.udp().TCPPortObf}
 	if c.wantsLongIDChange() {
-		natPorts = c.idChangeNatPorts(id)
+		ports = c.idChangeNatPorts(id)
 	}
-	packet, err := BuildIDChangePacket(id, c.server.tcp().Flags, c.server.tcp().Port, observed, natPorts)
+	packet, err := BuildIDChangePacket(id, c.server.tcp().Flags, c.server.tcp().Port, observed, ports)
 	if err != nil {
 		return nil
 	}

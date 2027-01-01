@@ -222,14 +222,20 @@ prefixes you cannot tell locally *which* of your IPv6 addresses egressed.
 
 ### Your IPv4 — `OP_IDCHANGE`
 
-eNode-go sends `OP_IDCHANGE` in eMule's full documented 16-byte layout:
+eNode-go sends `OP_IDCHANGE` in eMule's full documented 16-byte layout, plus one or two
+words that clients may skip:
 
 ```
 uint32  newClientID
 uint32  serverTCPFlags
 uint32  primaryTCPPort     // the server's own listening port; eMule ignores this word
 uint32  observedClientIPv4 // the IPv4 the server sees you on, packed as an ed2k ID
+uint32  obfuscatedTCPPort  // only when the server has one (supportCrypt on)
+uint32  clientTCPPort      // only with the Lugdunum NAT callback
 ```
+
+The payload is 16, 20 or 24 bytes. Only 24 announces the NAT callback; 20 says nothing
+about it.
 
 Read `observedClientIPv4` only when the packet is at least 16 bytes — older servers
 send 8. This is what stock eMule already does (`srchybrid/ServerSocket.cpp:306-315`),

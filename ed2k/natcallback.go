@@ -787,7 +787,7 @@ func (c *tcpClient) wantsLongIDChange() bool {
 }
 
 // idChangeNatPorts fills the two extra words of the 24-byte OP_IDCHANGE.
-func (c *tcpClient) idChangeNatPorts(id uint32) *IDChangeNatPorts {
+func (c *tcpClient) idChangeNatPorts(id uint32) IDChangePorts {
 	obf := c.server.udp().TCPPortObf
 	if obf == 0 {
 		obf = c.server.tcp().Port
@@ -798,7 +798,7 @@ func (c *tcpClient) idChangeNatPorts(id uint32) *IDChangeNatPorts {
 			clientPort = uint16(addr.Port)
 		}
 	}
-	return &IDChangeNatPorts{ObfuscationTCPPort: obf, ClientTCPPort: clientPort}
+	return IDChangePorts{ObfuscationTCPPort: obf, NatCallback: true, ClientTCPPort: clientPort}
 }
 
 func (n *natCallbackState) allow(requesterID uint32) bool {

@@ -2,6 +2,7 @@ package ed2k
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"testing"
 
 	"enode/storage"
@@ -42,7 +43,7 @@ func TestBuildServerPackets(t *testing.T) {
 		t.Fatalf("opcode mismatch")
 	}
 
-	idc, err := BuildIDChangePacket(123, 0x10, 4661, 0, nil)
+	idc, err := BuildIDChangePacket(123, 0x10, 4661, 0, IDChangePorts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestIDChangeCarriesObservedIPv4(t *testing.T) {
 			t.Logf("input: id=0x%08x flags=0x%08x primaryPort=%d observedIPv4=0x%08x",
 				tc.id, flags, primaryPort, tc.observed)
 
-			buf, err := BuildIDChangePacket(tc.id, flags, primaryPort, tc.observed, nil)
+			buf, err := BuildIDChangePacket(tc.id, flags, primaryPort, tc.observed, IDChangePorts{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -177,6 +178,35 @@ func TestIDChangeCarriesObservedIPv4(t *testing.T) {
 				t.Fatalf("HighID session: reported IP 0x%08x != clientID 0x%08x", got, tc.id)
 			}
 		})
+	}
+}
+
+// The length of OP_IDCHANGE tells a client what the server offers: 20 bytes carry the
+// obfuscated TCP port, and only the NAT callback may reach 24 (issue #7).
+func TestIDChangeLengthFollowsPorts(t *testing.T) {
+	const head = "7b00000019050000b3150000cb007109"
+	cases := []struct {
+		name  string
+		ports IDChangePorts
+		want  string
+	}{
+		{"no obfuscated port", IDChangePorts{}, head},
+		{"a client port alone is not sent", IDChangePorts{ClientTCPPort: 4662}, head},
+		{"obfuscated port", IDChangePorts{ObfuscationTCPPort: 5565}, head + "bd150000"},
+		{"the client port stays out of 20 bytes", IDChangePorts{ObfuscationTCPPort: 5565, ClientTCPPort: 4662}, head + "bd150000"},
+		{"nat callback", IDChangePorts{ObfuscationTCPPort: 5565, NatCallback: true, ClientTCPPort: 4662}, head + "bd15000036120000"},
+	}
+	for _, tc := range cases {
+		buf, err := BuildIDChangePacket(123, 0x519, 5555, 0x097100cb, tc.ports)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opcode, payload := tcpFoundSourcesPayload(t, buf)
+		got := hex.EncodeToString(payload)
+		t.Logf("input: %s %+v, output: opcode=%#x len=%d payload=%s", tc.name, tc.ports, opcode, len(payload), got)
+		if opcode != OpIDChange || got != tc.want {
+			t.Errorf("%s: payload %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }
 

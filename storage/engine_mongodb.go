@@ -1273,6 +1273,9 @@ func mongoFilterNode(expr *SearchExpr) (filter bson.M, needsFile, prune bool) {
 		if expr.TagType == searchTypeText {
 			return mongoFilterNode(&SearchExpr{Kind: SearchText, Text: expr.ValueString})
 		}
+		if isCollectionLeaf(expr) {
+			return bson.M{"name": bson.M{"$regex": `\.` + collectionExt + `$`, "$options": "i"}}, false, false
+		}
 		switch expr.TagType {
 		case searchTypeFileType:
 			return bson.M{"type": NormalizeSearchFileType(expr.ValueString)}, false, false

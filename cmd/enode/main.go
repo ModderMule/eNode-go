@@ -993,12 +993,26 @@ func startServerMetPersistence(ctx context.Context, path string, every time.Dura
 // Clients read the same field, so they are told this port as well; the gossip socket runs
 // the obfuscated client handler, and tcp+12 stays bound for the bootstrap crypt-ping.
 //
-// With gossip off the client obfuscated port is published exactly as before.
+// With gossip off it is the client obfuscated port, or 0 when supportCrypt is off and
+// nothing listens there. The gossip socket is bound either way.
 func advertisedUDPObfPort(cfg config.Config) uint16 {
 	if cfg.Gossip.EnabledOrDefault() && cfg.UDP.PortGossip != 0 {
 		return cfg.UDP.PortGossip
 	}
+	if !cfg.SupportCrypt {
+		return 0
+	}
 	return cfg.UDP.PortObfuscated
+}
+
+// advertisedTCPObfPort is the obfuscated TCP port told to clients and servers: 0 when
+// supportCrypt is off, because the listener is then not bound. Some clients take any
+// nonzero port as an offer without looking at the flags.
+func advertisedTCPObfPort(cfg config.Config) uint16 {
+	if !cfg.SupportCrypt {
+		return 0
+	}
+	return cfg.TCP.PortObfuscated
 }
 
 // maxmindAccount converts the configured credentials, or nil when either half is

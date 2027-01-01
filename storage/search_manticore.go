@@ -31,6 +31,15 @@ func manticoreFileTypeName(code uint32) string {
 	return ""
 }
 
+// manticoreExt is the indexed extension. Manticore's column has no width, so unlike
+// NormalizeExt it keeps the one long extension searches ask for.
+func manticoreExt(name string) string {
+	if Ext(name) == collectionExt {
+		return collectionExt
+	}
+	return NormalizeExt(name)
+}
+
 // splitHash128 encodes a 16-byte hash into two signed bigints for Manticore.
 func splitHash128(h []byte) (hi, lo int64, ok bool) {
 	if len(h) != hashLen {
@@ -230,6 +239,9 @@ func manticoreNode(expr *SearchExpr) mNode {
 	case SearchString:
 		if expr.TagType == searchTypeText {
 			return manticoreTextLeaf("name", expr.ValueString)
+		}
+		if isCollectionLeaf(expr) {
+			return mNode{filter: "ext = ?", args: []any{collectionExt}}
 		}
 		switch expr.TagType {
 		case searchTypeFileType:

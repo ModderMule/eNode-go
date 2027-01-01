@@ -131,12 +131,12 @@ const (
 	kindProgram
 )
 
-// executableExts are the program extensions storage.GetFileType does not know: it
-// lists archives and disc images under "Pro" and nothing that runs.
-var executableExts = map[string]struct{}{
-	"exe": {}, "com": {}, "bat": {}, "cmd": {}, "scr": {}, "msi": {}, "pif": {}, "vbs": {},
-	"lnk": {}, "apk": {}, "jar": {}, "dll": {},
-}
+// executableExts are the program extensions storage.GetFileType does not know.
+var executableExts = map[string]struct{}{"lnk": {}, "pif": {}}
+
+// repairExts are typed "Pro" but hold recovery data: the small par2 volumes posted with
+// a video release carry its name and are not bait.
+var repairExts = map[string]struct{}{"par": {}, "par2": {}}
 
 // videoReleaseWords say a name describes a video release. Audio words are left out: a
 // zipped album of a few megabytes is an ordinary file.
@@ -211,6 +211,9 @@ func kindOfType(typ string) kind {
 }
 
 func kindOfName(name string) kind {
+	if _, ok := repairExts[storage.Ext(name)]; ok {
+		return kindUnknown
+	}
 	switch storage.GetFileType(name) {
 	case "Video", "Audio":
 		return kindMedia

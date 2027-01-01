@@ -1504,7 +1504,7 @@ func (m *ManticoreEngine) sourceDoc(s IndexedSource) manticoreDoc {
 		artist:    f.Artist,
 		album:     f.Album,
 		typeCode:  typeCode,
-		ext:       NormalizeExt(f.Name),
+		ext:       manticoreExt(f.Name),
 		codec:     strings.ToLower(f.Codec),
 		length:    f.Runtime,
 		bitrate:   f.Bitrate,

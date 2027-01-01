@@ -57,7 +57,7 @@ the share away.
 
 | Reason | Rule | Points |
 |---|---|---|
-| `publisher_bait_programs` | half the share or more is programs or archives between 100 KiB and 10 MiB whose names carry a video release word (`1080p`, `BluRay`, `XviD`, …) | 30 |
+| `publisher_bait_programs` | half the share or more is programs or archives between 100 KiB and 10 MiB whose names carry a video release word (`1080p`, `BluRay`, `XviD`, …); `.par`/`.par2` recovery volumes do not count | 30 |
 | `publisher_name_template` | four fifths of the share ends in the same three words, starts with a different word nearly every time, and is the same size within a tenth: one name with the keyword swapped | 30 |
 
 Two shares that look similar are deliberately not flagged: the episodes of a series end

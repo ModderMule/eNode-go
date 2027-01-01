@@ -391,7 +391,7 @@ func buildRuntimeConfigs(cfg config.Config, d bootDerived) (ed2k.TCPRuntimeConfi
 		GetSources:     cfg.UDP.GetSources,
 		GetFiles:       cfg.UDP.GetFiles,
 		UDPPortObf:     advertisedUDPObfPort(cfg),
-		TCPPortObf:     cfg.TCP.PortObfuscated,
+		TCPPortObf:     advertisedTCPObfPort(cfg),
 		UDPSecret:      d.udpSecret,
 		MaxConnections: uint32(cfg.TCP.MaxConnections),
 		// Read from the same accessors as the TCP half above. Advertising a cap we
@@ -432,7 +432,7 @@ func buildGossipConfig(cfg config.Config, advertisedIP string, serverIPv6 []byte
 		AllowPrivatePeers: cfg.Gossip.AllowPrivatePeers,
 		PublishIPv6:       cfg.IPv6.EnabledOrDefault() && cfg.Gossip.PublishIPv6OrDefault(),
 		UDPPortObf:        cfg.UDP.PortGossip,
-		TCPPortObf:        cfg.TCP.PortObfuscated,
+		TCPPortObf:        advertisedTCPObfPort(cfg),
 	}
 	if ip := net.ParseIP(advertisedIP); ip != nil {
 		gossipCfg.SelfIPv4 = ip

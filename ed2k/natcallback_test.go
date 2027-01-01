@@ -241,9 +241,10 @@ func TestLoginNatCallbackParityAndIDChange(t *testing.T) {
 		parityBound bool
 	}{
 		{"nat+crypt", on, SrvCapNatTraversal | FlagSupportCrypt, 24, true, true},
-		{"nat only", on, SrvCapNatTraversal, 16, true, true},
-		{"crypt only", on, FlagSupportCrypt, 16, false, true},
-		{"feature off", FlagTcpObfusc, SrvCapNatTraversal | FlagSupportCrypt, 16, false, false},
+		{"nat only", on, SrvCapNatTraversal, 20, true, true},
+		{"crypt only", on, FlagSupportCrypt, 20, false, true},
+		{"feature off", FlagTcpObfusc, SrvCapNatTraversal | FlagSupportCrypt, 20, false, false},
+		{"plain client", on, 0, 20, false, true},
 	}
 	for _, tc := range cases {
 		c, idc := natLogin(t, tc.server, tc.login, "203.0.113.9")
@@ -261,11 +262,12 @@ func TestLoginNatCallbackParityAndIDChange(t *testing.T) {
 		if got := binary.LittleEndian.Uint32(idc[12:16]); got != binary.LittleEndian.Uint32(net.ParseIP("203.0.113.9").To4()) {
 			t.Fatalf("%s: observed IP %#x at +12", tc.name, got)
 		}
+		if obf := binary.LittleEndian.Uint32(idc[16:20]); obf != 4665 {
+			t.Fatalf("%s: +16=%d, want the obfuscated port 4665", tc.name, obf)
+		}
 		if tc.wantLen == 24 {
-			obf := binary.LittleEndian.Uint32(idc[16:20])
-			port := binary.LittleEndian.Uint32(idc[20:24])
-			if obf != 4665 || port != 50000 {
-				t.Fatalf("%s: +16=%d +20=%d, want 4665 / 50000 (source port)", tc.name, obf, port)
+			if port := binary.LittleEndian.Uint32(idc[20:24]); port != 50000 {
+				t.Fatalf("%s: +20=%d, want 50000 (source port)", tc.name, port)
 			}
 		}
 		c.infoMu.RLock()

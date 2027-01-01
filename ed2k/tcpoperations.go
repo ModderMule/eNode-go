@@ -356,13 +356,16 @@ func BuildServerStatusPacket(clients, files int) (*Buffer, error) {
 	return MaybeCompressTCPPacket(packet, minZlibPayloadOnSend)
 }
 
-// IDChangeNatPorts are the two words Lugdunum appends to OP_IDCHANGE for a client
-// that set crypt support and SrvCapNatTraversal. ObfuscationTCPPort is the server's
-// obfuscated TCP port; ClientTCPPort is the client's TCP port as the server sees it:
-// the connection's source port for a LowID, the listen port for a HighID.
-type IDChangeNatPorts struct {
+// IDChangePorts are the words of OP_IDCHANGE after the observed IP.
+type IDChangePorts struct {
+	// ObfuscationTCPPort is the server's obfuscated TCP port, 0 when it has none.
 	ObfuscationTCPPort uint16
-	ClientTCPPort      uint16
+	// NatCallback adds ClientTCPPort, for a client that set crypt support and
+	// SrvCapNatTraversal on a server offering the callback.
+	NatCallback bool
+	// ClientTCPPort is the client's TCP port as the server sees it: the connection's
+	// source port for a LowID, the listen port for a HighID.
+	ClientTCPPort uint16
 }
 
 // BuildIDChangePacket builds OP_IDCHANGE in eMule's full documented layout,
@@ -380,12 +383,15 @@ type IDChangeNatPorts struct {
 // primaryTCPPort is annotated "(unused)" in the reference and is ignored by both
 // surveyed clients; it carries the server's own listening port to match the name.
 //
-// natPorts, when not nil, appends Lugdunum's two NAT words and makes the packet 24
-// bytes: <obfuscation TCP port 4><client TCP port 4>. Lugdunum sends that form to a
-// client that set both crypt support and SrvCapNatTraversal, and clients take the
-// 24-byte length as the sign that the NAT callback is really offered
-// (docs/lugdunum-nat-callback.local.md#op_idchange).
-func BuildIDChangePacket(id, tcpFlags uint32, primaryPort uint16, observedClientIPv4 uint32, natPorts *IDChangeNatPorts) (*Buffer, error) {
+// ports decides the length after that:
+//
+//	16 — the server has no obfuscated TCP port.
+//	20 — <obfuscation TCP port 4>, as ed2k-server sends. aMule up to 3.2.0 reads the
+//	     observed IP only from 20 bytes on, and aMule learns the port from here.
+//	24 — and <client TCP port 4>: Lugdunum's NAT form. Clients take this length as the
+//	     sign that the NAT callback is really offered, so nothing else may reach it
+//	     (docs/lugdunum-nat-callback.local.md#op_idchange).
+func BuildIDChangePacket(id, tcpFlags uint32, primaryPort uint16, observedClientIPv4 uint32, ports IDChangePorts) (*Buffer, error) {
 	// eMule zeroes a reported IP that looks like a LowID and ASSERTs on it
 	// (ServerSocket.cpp:309-312), so send 0 rather than a value the client will
 	// reject anyway. HasHighID also covers the v6-only session, whose IPv4 is 0
@@ -400,11 +406,11 @@ func BuildIDChangePacket(id, tcpFlags uint32, primaryPort uint16, observedClient
 		{Type: TypeUint32, Value: uint32(primaryPort)},
 		{Type: TypeUint32, Value: observedClientIPv4},
 	}
-	if natPorts != nil {
-		pack = append(pack,
-			PacketItem{Type: TypeUint32, Value: uint32(natPorts.ObfuscationTCPPort)},
-			PacketItem{Type: TypeUint32, Value: uint32(natPorts.ClientTCPPort)},
-		)
+	if ports.ObfuscationTCPPort != 0 || ports.NatCallback {
+		pack = append(pack, PacketItem{Type: TypeUint32, Value: uint32(ports.ObfuscationTCPPort)})
+	}
+	if ports.NatCallback {
+		pack = append(pack, PacketItem{Type: TypeUint32, Value: uint32(ports.ClientTCPPort)})
 	}
 	packet, err := MakePacket(PrED2K, pack)
 	if err != nil {

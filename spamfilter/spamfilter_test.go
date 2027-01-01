@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -472,5 +473,21 @@ func TestVerdictLogTruncates(t *testing.T) {
 	t.Logf("input: %d entries, limit 1 MB, rotation off output: %d bytes, %d files, first line %q", entries, len(raw), len(files), first)
 	if len(raw) > 1<<20 || len(files) != 1 || first != `{"type":"truncated"}` {
 		t.Errorf("size=%d files=%d first=%q, want one bounded file starting with the JSON marker", len(raw), len(files), first)
+	}
+}
+
+// Recovery volumes are typed "Pro" and small, and carry the name of the video they
+// repair; a share full of them is an ordinary one.
+func TestRepairVolumesAreNotBait(t *testing.T) {
+	for ext, want := range map[string]bool{"par2": false, "PAR": false, "exe": true, "pif": true} {
+		var p Profile
+		for i := range 12 {
+			p.Add(Record{Name: fmt.Sprintf("Film%d.1080p.x264.vol%d.%s", i, i*7, ext), Size: uint64(1<<20 + i*300_000)})
+		}
+		bait := slices.ContainsFunc(p.Reasons(), func(r ReasonPoints) bool { return r.Reason == ReasonPublisherBait })
+		t.Logf("input: 12 release-named .%s files, output: reasons=%v", ext, p.Reasons())
+		if bait != want {
+			t.Errorf(".%s: bait=%t, want %t", ext, bait, want)
+		}
 	}
 }

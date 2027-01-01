@@ -76,7 +76,7 @@ func TestNormalizeFileTypeMapsToEnum(t *testing.T) {
 		{"Iso maps to Pro", "Iso", "disc.iso", "Pro"},
 		// The one eMule sends routinely for collection files.
 		{"EmuleCollection falls back to the filename", "EmuleCollection", "pack.mp3", "Audio"},
-		{"EmuleCollection with no usable extension", "EmuleCollection", "pack.emulecollection", ""},
+		{"a collection is stored without a type", "EmuleCollection", "pack.emulecollection", ""},
 		{"an invented type falls back", "TotallyMadeUp", "clip.avi", "Video"},
 	}
 
@@ -130,6 +130,9 @@ func TestNormalizeExtDropsOverlongExtensions(t *testing.T) {
 func TestGetFileTypeOnlyProducesEnumMembers(t *testing.T) {
 	names := []string{
 		"a.avi", "a.mp3", "a.jpg", "a.zip", "a.iso", "a.unknownext", "a", "a.txt",
+	}
+	for ext := range extFileType {
+		names = append(names, "a."+ext)
 	}
 	for _, n := range names {
 		got := GetFileType(n)

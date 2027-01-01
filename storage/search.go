@@ -197,6 +197,9 @@ func (q sqlSearch) node(expr *SearchExpr) whereNode {
 		if expr.TagType == searchTypeText {
 			return q.nameLeaf(expr.ValueString)
 		}
+		if isCollectionLeaf(expr) {
+			return whereNode{sql: "(s.name LIKE ?)", args: []any{"%." + collectionExt}}
+		}
 		switch expr.TagType {
 		case searchTypeFileType:
 			return whereNode{sql: "(s.type = ?)", args: []any{NormalizeSearchFileType(expr.ValueString)}}
@@ -307,6 +310,10 @@ func (sm *searchMatcher) matchNode(expr *SearchExpr, file File, lowerName string
 	case SearchString:
 		if expr.TagType == searchTypeText {
 			return sm.needle(expr, expr.ValueString).match(lowerName), false
+		}
+		// The type is checked too: a meta result for a whole release keeps the daemon's.
+		if isCollectionLeaf(expr) {
+			return fileExt(file.Name) == collectionExt || strings.EqualFold(file.Type, collectionFileType), false
 		}
 		switch expr.TagType {
 		case searchTypeFileType:
@@ -685,6 +692,7 @@ func hasIndexableWord(terms []string, minLen int) bool {
 //	           exactly as combineWhereNodes removes it.
 //
 // Type, ext, codec and numeric leaves are neutral: neither anchored nor scanning.
+// The exception is a search for collections, a name suffix on MySQL and MongoDB.
 // Artist/album/title scan (a leading-wildcard LIKE/regex on MySQL/MongoDB) unless
 // mediaIndexed says the engine looks them up in its full-text index, where they
 // anchor like a name keyword. An OR anchors only when both branches do: an
@@ -707,6 +715,10 @@ func searchAnchor(expr *SearchExpr, indexed func(terms []string) bool, mediaInde
 	case SearchString:
 		if expr.TagType == searchTypeText {
 			return searchAnchor(&SearchExpr{Kind: SearchText, Text: expr.ValueString}, indexed, mediaIndexed)
+		}
+		if isCollectionLeaf(expr) && !mediaIndexed {
+			// The end of the name, which no MySQL or MongoDB index finds.
+			return false, true, false
 		}
 		switch expr.TagType {
 		case searchTypeFileType, searchTypeExt, searchTypeCodec:

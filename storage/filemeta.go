@@ -29,12 +29,19 @@ var enumFileTypes = map[string]struct{}{
 // ed2kTypeAliases maps eMule's ED2KFTSTR_* values that are not ENUM members onto
 // ones that are (srchybrid/opcodes.h:459-468, src/core/utils/Opcodes.h:516-524).
 // Arc and Iso both land in Pro, which is also where GetFileType classifies their
-// extensions. EmuleCollection has no reasonable member and is resolved from the
-// filename instead.
+// extensions. EmuleCollection has no reasonable member: a collection is stored without
+// a type and searched by its filename (isCollectionLeaf).
 var ed2kTypeAliases = map[string]string{
 	"Arc": "Pro",
 	"Iso": "Pro",
 }
+
+// collectionFileType is ED2KFTSTR_EMULECOLLECTION, the type eMule publishes and searches
+// collections under, and collectionExt their extension.
+const (
+	collectionFileType = "EmuleCollection"
+	collectionExt      = "emulecollection"
+)
 
 var canonicalFileTypes = [...]string{"Image", "Audio", "Video", "Pro", "Doc"}
 
@@ -104,42 +111,17 @@ func Ext(name string) string {
 	return strings.ToLower(strings.TrimPrefix(ext, "."))
 }
 
-// extFileType maps lower-case extensions to their eD2K ENUM type. Built once at
-// package init so GetFileType does not allocate four maps per call.
-// Video precedes Audio for shared extensions ("ogg", "asf") to preserve prior precedence.
-var extFileType = map[string]string{
-	// Video
-	"3gp": "Video", "aaf": "Video", "asf": "Video", "avchd": "Video", "avi": "Video",
-	"fla": "Video", "flv": "Video", "m1v": "Video", "m2v": "Video", "m4v": "Video",
-	"mp4": "Video", "mpg": "Video", "mpe": "Video", "mpeg": "Video", "mov": "Video",
-	"mkv": "Video", "ogg": "Video", "rm": "Video", "svi": "Video",
-	// Audio
-	"aiff": "Audio", "au": "Audio", "wav": "Audio", "flac": "Audio", "la": "Audio",
-	"pac": "Audio", "m4a": "Audio", "ape": "Audio", "rka": "Audio", "shn": "Audio",
-	"tta": "Audio", "wv": "Audio", "wma": "Audio", "brstm": "Audio", "amr": "Audio",
-	"mp2": "Audio", "mp3": "Audio", "aac": "Audio", "mpc": "Audio", "ra": "Audio",
-	"ots": "Audio", "vox": "Audio", "voc": "Audio", "mid": "Audio", "mod": "Audio",
-	"s3m": "Audio", "xm": "Audio", "it": "Audio",
-	// Image
-	"cr2": "Image", "pdn": "Image", "pgm": "Image", "pict": "Image", "bmp": "Image",
-	"png": "Image", "dib": "Image", "djvu": "Image", "gif": "Image", "psd": "Image",
-	"pdd": "Image", "icns": "Image", "ico": "Image", "rle": "Image", "tga": "Image",
-	"jpeg": "Image", "jpg": "Image", "tiff": "Image", "tif": "Image", "jp2": "Image",
-	"jps": "Image", "mng": "Image", "xbm": "Image", "xcf": "Image", "pcx": "Image",
-	// Pro
-	"7z": "Pro", "ace": "Pro", "arc": "Pro", "arj": "Pro", "bzip2": "Pro",
-	"cab": "Pro", "gzip": "Pro", "rar": "Pro", "tar": "Pro", "zip": "Pro",
-	"iso": "Pro", "nrg": "Pro", "img": "Pro", "adf": "Pro", "dmg": "Pro",
-	"cue": "Pro", "bin": "Pro", "cif": "Pro", "ccd": "Pro", "sub": "Pro",
-	"raw": "Pro",
-}
-
-func GetFileType(name string) string {
-	ext := Ext(name)
-	if ext == "" {
-		return ""
+// isCollectionLeaf reports whether a type or extension leaf asks for eMule collections.
+// Neither sources.type nor sources.ext can hold theirs, so the engines match the end of
+// the filename instead.
+func isCollectionLeaf(expr *SearchExpr) bool {
+	switch expr.TagType {
+	case searchTypeFileType:
+		return strings.EqualFold(expr.ValueString, collectionFileType)
+	case searchTypeExt:
+		return strings.EqualFold(expr.ValueString, collectionExt)
 	}
-	return extFileType[ext]
+	return false
 }
 
 func normalizeFileType(typ, name string) string {
