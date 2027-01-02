@@ -350,6 +350,8 @@ func (p *PendingResultsShedder) Shed(keep float64) int64 {
 type udpTCPJob struct {
 	client *tcpClient
 	packet *Buffer
+	// punch times the writes of a hole punch; nil for anything else.
+	punch *punchWrites
 }
 
 const (
@@ -361,6 +363,11 @@ const (
 // enqueueUDPTCPWrite dispatches a TCP write from a UDP handler asynchronously.
 // Returns false when the queue is saturated or the target is closing/parking.
 func (s *ServerRuntime) enqueueUDPTCPWrite(c *tcpClient, packet *Buffer) bool {
+	return s.enqueueTCPJob(udpTCPJob{client: c, packet: packet})
+}
+
+func (s *ServerRuntime) enqueueTCPJob(job udpTCPJob) bool {
+	c, packet := job.client, job.packet
 	if c == nil || packet == nil || c.closing() || s.parking.Load() != nil {
 		return false
 	}
@@ -370,7 +377,10 @@ func (s *ServerRuntime) enqueueUDPTCPWrite(c *tcpClient, packet *Buffer) bool {
 			go func() {
 				for job := range s.udpTCPJobs {
 					if !job.client.closing() && s.parking.Load() == nil {
-						_ = job.client.writePacketBounded(job.packet, udpTCPWriteTimeout)
+						err := job.client.writePacketBounded(job.packet, udpTCPWriteTimeout)
+						if err == nil && job.punch != nil {
+							job.punch.written()
+						}
 					}
 					s.udpTCPWG.Done()
 				}
@@ -379,7 +389,7 @@ func (s *ServerRuntime) enqueueUDPTCPWrite(c *tcpClient, packet *Buffer) bool {
 	})
 	s.udpTCPWG.Add(1)
 	select {
-	case s.udpTCPJobs <- udpTCPJob{client: c, packet: packet}:
+	case s.udpTCPJobs <- job:
 		return true
 	default:
 		s.udpTCPWG.Done()

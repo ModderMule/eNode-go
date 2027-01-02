@@ -82,6 +82,10 @@ func (f *fakeViews) SpamDecide(hash, list string) error {
 	f.decided = hash + "/" + list
 	return nil
 }
+func (f *fakeViews) Stats() StatsView { return StatsView{UptimeSeconds: 9} }
+func (f *fakeViews) StatsHistory(minutes int) []StatsPoint {
+	return []StatsPoint{{Clients: uint64(minutes)}}
+}
 func (f *fakeViews) Blocks() []BlockRow   { return []BlockRow{{Reason: "rate limit", Count: 4}} }
 func (f *fakeViews) Health() HealthView   { return HealthView{} }
 func (f *fakeViews) Runtime() RuntimeView { return RuntimeView{GoVersion: "go-test"} }
@@ -110,7 +114,7 @@ func write(body string) func(*http.Request) {
 
 // viewReadRoutes are every GET route of the tabs.
 var viewReadRoutes = []string{
-	"/api/clients", "/api/clients/summary", "/api/files", "/api/files/aa/sources", "/api/peers",
+	"/api/stats", "/api/stats/history", "/api/clients", "/api/clients/summary", "/api/files", "/api/files/aa/sources", "/api/peers",
 	"/api/filter", "/api/bans", "/api/bots", "/api/spam", "/api/blocks", "/api/health", "/api/runtime", "/api/config",
 }
 

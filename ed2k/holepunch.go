@@ -105,8 +105,9 @@ func BuildHolePunchFailPacket(targetID uint32, reason uint8) (*Buffer, error) {
 // extension requests waiting for their target's keepalive. The zero value is ready.
 // Everything in it goes with its timers, within holePunchWait plus the resends.
 type holePunchState struct {
-	mu      sync.Mutex
-	pending map[holePunchPair]struct{}
+	mu sync.Mutex
+	// pending is the pairs running, with the endpoints their last 0x61 carried.
+	pending map[holePunchPair]punchEnds
 	waiters map[*tcpClient][]*holePunchWaiter
 	// afterFunc arms a timer; nil is time.AfterFunc. Tests replace it.
 	afterFunc func(time.Duration, func())
@@ -115,6 +116,26 @@ type holePunchState struct {
 type holePunchPair struct {
 	requester *tcpClient
 	targetID  uint32
+}
+
+// punchEnd is the IPv4 UDP endpoint one side was described with. at is when its keepalive
+// arrived, zero for a port the client only announced; udp is 0 when none is known.
+type punchEnd struct {
+	ipv4 uint32
+	udp  uint16
+	at   time.Time
+}
+
+// punchEnds are both sides of a coordinated pair, for the statistics. v6 is set when
+// each was also given the other's IPv6 endpoint.
+type punchEnds struct {
+	requester, target punchEnd
+	v6                bool
+}
+
+// moved reports whether the endpoint changed since e.
+func (e punchEnd) moved(now punchEnd) bool {
+	return e.udp != 0 && (e.ipv4 != now.ipv4 || e.udp != now.udp)
 }
 
 // holePunchWaiter releases one extension request, once: on the target's keepalive or on
@@ -186,6 +207,7 @@ func (c *tcpClient) handleHolePunchRequest(data *Buffer) {
 		logging.Debugf("tcp hole punch rate limited remote=%s target=%d", c.remoteHost(), targetID)
 		return
 	}
+	c.server.stats.punch.requests.Add(1)
 	// Last resort of the port choice, also for when this client is the target later.
 	c.server.natCallback.announceUDPPort(c, port)
 	c.server.requestHolePunch(c, targetID)
@@ -205,8 +227,9 @@ func (s *ServerRuntime) requestHolePunch(c *tcpClient, targetID uint32) {
 	wakeable := ok && requester.ipv4 != 0 && target.ipv4 != 0
 	if wakeable && s.usesHolePunchExt(requester) && s.usesHolePunchExt(target) {
 		if wake := holePunchWake(requester, target); wake != nil {
-			started, busy := s.holePunch.begin(pair)
+			started, busy := s.holePunch.begin(pair, punchEnds{})
 			if !started && !busy {
+				s.stats.punch.repeats.Add(1)
 				return // already running for this pair
 			}
 			if started {
@@ -215,7 +238,7 @@ func (s *ServerRuntime) requestHolePunch(c *tcpClient, targetID uint32) {
 			}
 		}
 	}
-	reason := s.coordinateHolePunch(c, targetID, nil)
+	ends, reason := s.coordinateHolePunch(c, targetID, nil)
 	if wakeable && target.natt && s.natCallbackEnabled() && !s.usesHolePunchExt(target) &&
 		!s.natCallback.sentKeepalive(target.client) {
 		if wake := holePunchWake(requester, target); wake != nil {
@@ -223,9 +246,16 @@ func (s *ServerRuntime) requestHolePunch(c *tcpClient, targetID uint32) {
 		}
 	}
 	if reason != 0 {
+		s.stats.punch.refused[reason].Add(1)
 		return
 	}
-	if started, _ := s.holePunch.begin(pair); started {
+	started, busy := s.holePunch.begin(pair, ends)
+	if started || busy {
+		s.stats.punch.began(ends, time.Now())
+	} else {
+		s.stats.punch.repeats.Add(1)
+	}
+	if started {
 		s.resendHolePunch(pair, view.client, 0)
 	}
 }
@@ -233,7 +263,15 @@ func (s *ServerRuntime) requestHolePunch(c *tcpClient, targetID uint32) {
 // wakeForHolePunch sends the target the 0x37 and coordinates on its keepalive. The
 // waiter is in place before the wake, so a quick keepalive cannot slip past.
 func (s *ServerRuntime) wakeForHolePunch(pair holePunchPair, target *tcpClient, wake *Buffer) {
+	woken := time.Now()
+	s.stats.punch.woken.Add(1)
 	w := &holePunchWaiter{run: func(fresh bool) {
+		if fresh {
+			s.stats.punch.fresh.Add(1)
+			s.stats.punch.wakeTime.observe(time.Since(woken))
+		} else {
+			s.stats.punch.timedOut.Add(1)
+		}
 		logging.Debugf("hole punch wake done requester=%s target=%d fresh=%t", pair.requester.remoteHost(), pair.targetID, fresh)
 		s.repeatHolePunch(pair, target, 0)
 	}}
@@ -261,19 +299,34 @@ func (s *ServerRuntime) resendHolePunch(pair holePunchPair, target *tcpClient, n
 // It ends the pair when the requester is gone or was just refused.
 func (s *ServerRuntime) repeatHolePunch(pair holePunchPair, target *tcpClient, next int) {
 	c := pair.requester
-	if c.closing() || s.sessionByHash(c.snapshotInfo().Hash) != c ||
-		s.coordinateHolePunch(c, pair.targetID, target) != 0 {
+	if c.closing() || s.sessionByHash(c.snapshotInfo().Hash) != c {
+		s.stats.punch.lost.Add(1)
 		s.holePunch.end(pair)
 		return
+	}
+	ends, reason := s.coordinateHolePunch(c, pair.targetID, target)
+	if reason != 0 {
+		if next == 0 {
+			s.stats.punch.refused[reason].Add(1)
+		} else {
+			s.stats.punch.lost.Add(1)
+		}
+		s.holePunch.end(pair)
+		return
+	}
+	if prev := s.holePunch.swap(pair, ends); next == 0 {
+		s.stats.punch.began(ends, time.Now())
+	} else {
+		s.stats.punch.resent(prev, ends)
 	}
 	s.resendHolePunch(pair, target, next)
 }
 
-// coordinateHolePunch sends both sides their 0x61 and returns 0, or sends the requester a
+// coordinateHolePunch sends both sides their 0x61 and returns the endpoints and 0, or sends the requester a
 // 0x62 and returns its reason. want, when
 // not nil, is the session the ID named at first: a LowID handed to someone else since
 // counts as not connected.
-func (s *ServerRuntime) coordinateHolePunch(c *tcpClient, targetID uint32, want *tcpClient) uint8 {
+func (s *ServerRuntime) coordinateHolePunch(c *tcpClient, targetID uint32, want *tcpClient) (punchEnds, uint8) {
 	requester := s.holePunchPeerOf(c)
 	target, reason := s.holePunchTarget(requester, targetID, want)
 	if reason != 0 {
@@ -282,7 +335,7 @@ func (s *ServerRuntime) coordinateHolePunch(c *tcpClient, targetID uint32, want 
 		if packet, err := BuildHolePunchFailPacket(targetID, reason); err == nil {
 			s.enqueueUDPTCPWrite(c, packet)
 		}
-		return reason
+		return punchEnds{}, reason
 	}
 	// Role 0 is the side with the lower ID, so both agree who starts.
 	requesterRole, targetRole := uint8(1), uint8(0)
@@ -291,19 +344,23 @@ func (s *ServerRuntime) coordinateHolePunch(c *tcpClient, targetID uint32, want 
 	}
 	toTarget, err := BuildHolePunchInfoPacket(holePunchInfoFor(target, requester, targetRole))
 	if err != nil {
-		return 0
+		return punchEnds{}, 0
 	}
 	toRequester, err := BuildHolePunchInfoPacket(holePunchInfoFor(requester, target, requesterRole))
 	if err != nil {
-		return 0
+		return punchEnds{}, 0
 	}
-	s.enqueueUDPTCPWrite(target.client, toTarget)
-	s.enqueueUDPTCPWrite(c, toRequester)
+	writes := &punchWrites{stats: &s.stats.punch, queued: time.Now()}
+	s.enqueueTCPJob(udpTCPJob{client: target.client, packet: toTarget, punch: writes})
+	s.enqueueTCPJob(udpTCPJob{client: c, packet: toRequester, punch: writes})
 	s.blocks.holePunchSent.Add(1)
 	logging.Debugf("hole punch coordinated requester=%d %s:%d target=%d %s:%d ipv6=%t", requester.id,
 		v4FromUint32(requester.ipv4), requester.udp, targetID, v4FromUint32(target.ipv4), target.udp,
 		requester.udp6.IsValid() && target.udp6.IsValid())
-	return 0
+	return punchEnds{
+		requester: requester.end(), target: target.end(),
+		v6: requester.udp6.IsValid() && target.udp6.IsValid(),
+	}, 0
 }
 
 // holePunchTarget finds the target, or the OpHolePunchFail reason, in ed2k-server's order.
@@ -358,6 +415,11 @@ func (s *ServerRuntime) holePunchPeerOf(c *tcpClient) holePunchPeer {
 	return p
 }
 
+// end is the IPv4 endpoint p is described with.
+func (p holePunchPeer) end() punchEnd {
+	return punchEnd{ipv4: p.ipv4, udp: p.udp, at: p.own.at}
+}
+
 // usesHolePunchExt reports whether p set both extension login bits and the server
 // offers it now.
 func (s *ServerRuntime) usesHolePunchExt(p holePunchPeer) bool {
@@ -395,9 +457,9 @@ func holePunchInfoFor(to, peer holePunchPeer, role uint8) HolePunchInfo {
 	return info
 }
 
-// begin marks a pair as running. busy is the cap reached; neither means that the pair
+// begin marks a pair as running, last described with ends. busy is the cap reached; neither means that the pair
 // runs already.
-func (h *holePunchState) begin(pair holePunchPair) (started, busy bool) {
+func (h *holePunchState) begin(pair holePunchPair, ends punchEnds) (started, busy bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.pending[pair]; ok {
@@ -407,10 +469,21 @@ func (h *holePunchState) begin(pair holePunchPair) (started, busy bool) {
 		return false, true
 	}
 	if h.pending == nil {
-		h.pending = map[holePunchPair]struct{}{}
+		h.pending = map[holePunchPair]punchEnds{}
 	}
-	h.pending[pair] = struct{}{}
+	h.pending[pair] = ends
 	return true, false
+}
+
+// swap keeps what a running pair was described with now and returns what it was before.
+func (h *holePunchState) swap(pair holePunchPair, ends punchEnds) punchEnds {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	prev, ok := h.pending[pair]
+	if ok {
+		h.pending[pair] = ends
+	}
+	return prev
 }
 
 func (h *holePunchState) end(pair holePunchPair) {

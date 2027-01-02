@@ -125,11 +125,15 @@ type natWakePending struct {
 	// graced is set once the target's IPv4 arrived and the timer was cut to
 	// natWakeIPv6Grace, waiting for its IPv6.
 	graced bool
+	// woken is when the wake was sent.
+	woken time.Time
 }
 
 type NATTraversalHandler struct {
-	mu  sync.RWMutex
-	ttl time.Duration
+	// stats counts the rendezvous for the dashboard (stats.go).
+	stats natStats
+	mu    sync.RWMutex
+	ttl   time.Duration
 	// epoch is when the handler was made; natSlot.seen counts milliseconds from it.
 	epoch   time.Time
 	entries map[[16]byte]natStoredEntry
@@ -376,6 +380,7 @@ func (h *NATTraversalHandler) processPacketFrom(data []byte, remote *net.UDPAddr
 	}
 	sock := h.socketIndex(conn, localPort)
 	if len(data) == 1 {
+		h.stats.in[OpNatKeepAlive].Add(1)
 		hash, matched := h.touchByAddr(remote, sock)
 		logging.Debugf(
 			"[module=nat] dir=recv, remote=%s, opcode=KEEPALIVE(1-byte), value=0x%02x, matched=%t",
@@ -412,6 +417,7 @@ func (h *NATTraversalHandler) processPacketFrom(data []byte, remote *net.UDPAddr
 		)
 		return nil
 	}
+	h.stats.in[opcode].Add(1)
 	switch opcode {
 	case OpNatRegister:
 		return h.handleRegister(remote, payload, localPort, sock, false)
@@ -1158,6 +1164,9 @@ func (h *NATTraversalHandler) send(conn, fallback UDPReplyConn, remote *net.UDPA
 		if out.to == nil || len(out.packet) == 0 {
 			continue
 		}
+		if len(out.packet) > natOpcodeOffset {
+			h.stats.out[out.packet[natOpcodeOffset]].Add(1)
+		}
 		switch {
 		case out.via != nil:
 			LogNATRaw("nat", "send", out.to.String(), out.packet)
@@ -1184,6 +1193,9 @@ func (h *NATTraversalHandler) send(conn, fallback UDPReplyConn, remote *net.UDPA
 		}
 	}
 }
+
+// natOpcodeOffset is where encodeNATPacket puts the opcode: after PrNat and the size.
+const natOpcodeOffset = 5
 
 // socketIndex returns conn's natSlot.sock value, learning the socket on first sight. It
 // is keyed by local port; a socket replaced on the same port replaces the entry. 0 when

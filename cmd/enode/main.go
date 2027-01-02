@@ -570,6 +570,7 @@ func run(ctx context.Context, configPath string) error {
 			memGuard:   memGuard,
 		}
 		adminSrv.SetViews(views)
+		go runtime.RunStats(ctx)
 	} else {
 		logging.Infof("admin dashboard: disabled")
 	}

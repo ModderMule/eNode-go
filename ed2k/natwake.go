@@ -125,7 +125,7 @@ func (h *NATTraversalHandler) wakeTarget(src natClientEntry, dstHash [16]byte, c
 	}
 	// Insert into h.pending BEFORE sending the TCP wake so a fast target REGISTER
 	// arriving immediately after wake() never misses the pending entry.
-	p := &natWakePending{families: families, waiters: []natWakeWaiter{waiter}}
+	p := &natWakePending{families: families, waiters: []natWakeWaiter{waiter}, woken: time.Now()}
 	p.timer = time.AfterFunc(natWakeTimeout, func() { h.expireWake(dstHash, p) })
 	h.pending[dstHash] = p
 	h.mu.Unlock()
@@ -158,6 +158,7 @@ func (h *NATTraversalHandler) wakeTarget(src natClientEntry, dstHash [16]byte, c
 		}
 		return false
 	}
+	h.stats.woken.Add(1)
 	logging.Debugf("[module=nat] dir=send, opcode=OP_NAT_WAKE(0x%02x), target=%x, families=0x%02x, requester=%x",
 		OpNatWake, dstHash[:], families, src.hash[:])
 	return true
@@ -229,11 +230,14 @@ func (h *NATTraversalHandler) wakeOutbound(hash [16]byte, p *natWakePending) []n
 			pair = pairOutbound(src, dst, w.connAck[:], v6Enabled)
 		}
 		if pair == nil {
+			h.stats.unmet.Add(1)
 			f := h.natFailed(w.remote, hash, natFailReasonNotRegistered)
 			f.via = w.conn
 			out = append(out, f)
 			continue
 		}
+		h.stats.paired.Add(1)
+		h.stats.wakeTime.observe(time.Since(p.woken))
 		pair[0].via = w.conn // pair[0] goes to the requester
 		out = append(out, pair...)
 	}

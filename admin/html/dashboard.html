@@ -91,6 +91,7 @@ tr.sel{outline:2px solid var(--accent);outline-offset:-2px}
 
 {{if .Tabs}}<nav id="tabs">
 <a href="#status" data-tab="status">Status</a>
+<a href="#stats" data-tab="stats">Stats</a>
 <a href="#clients" data-tab="clients">Clients</a>
 <a href="#files" data-tab="files">Files</a>
 <a href="#peers" data-tab="peers">Peers</a>
@@ -157,6 +158,7 @@ tr.sel{outline:2px solid var(--accent);outline-offset:-2px}
 
 </div>
 {{if .Tabs}}
+{{template "tab-stats" .}}
 {{template "tab-clients" .}}
 {{template "tab-files" .}}
 {{template "tab-peers" .}}
@@ -701,6 +703,7 @@ function showTab(name){
   runTab(name);
 }
 {{if .Tabs}}
+{{template "js-stats" .}}
 {{template "js-clients" .}}
 {{template "js-files" .}}
 {{template "js-peers" .}}

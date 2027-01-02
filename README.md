@@ -61,7 +61,7 @@ Protocol doc: [Server <=> Client Communication (OP_ meanings)](docs/server-clien
 - Admin dashboard: a self-contained tabbed HTML page served over HTTP with only the
   Go standard library (zero third-party deps). The Status tab shows live client / file /
   LowID / peer-server counts, listening ports, enabled features, version and uptime;
-  further tabs list clients, files, peer servers, filters, bans, automated queriers,
+  further tabs show statistics since the start and list clients, files, peer servers, filters, bans, automated queriers,
   refusals, health, runtime, accounts and the effective configuration (secrets hidden).
   Default on and bound to `127.0.0.1` only; everything beyond the Status tab needs
   loopback or `admin.username` / `admin.password`. See [`docs/admin-status-dashboard.md`](docs/admin-status-dashboard.md).

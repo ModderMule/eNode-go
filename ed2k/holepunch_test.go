@@ -316,7 +316,7 @@ func TestHolePunchPendingCap(t *testing.T) {
 	r := newPunchRig(t, holePunchFlags, true, true)
 	r.rt.natCallback.announceUDPPort(r.b, 7005)
 	for i := range uint32(holePunchMaxPending) {
-		r.rt.holePunch.begin(holePunchPair{r.b, 1000 + i})
+		r.rt.holePunch.begin(holePunchPair{r.b, 1000 + i}, punchEnds{})
 	}
 	r.ask(r.a, 5, 7003)
 	n, wakes := natPacketCount(r.aTCP.written(), OpHolePunchInfo), natPacketCount(r.bTCP.written(), OpNatCallbackRequested)

@@ -449,6 +449,7 @@ func (s *ServerRuntime) udpForeignCallbackRequest(b *Buffer, remote *net.UDPAddr
 		return
 	}
 	if s.enqueueUDPTCPWrite(target.client, packet) {
+		s.stats.foreignWoken.Add(1)
 		logging.Debugf("foreign callback 0x37 queued target=%d requester=%s flags=%d hash=%t", targetID, remote, crypt, hash != nil)
 	}
 }
@@ -523,6 +524,8 @@ func (s *ServerRuntime) udpForeignCallbackRequestIPv6(b *Buffer, remote *net.UDP
 	if err != nil || !s.enqueueUDPTCPWrite(target.client, wake) {
 		return // the target would not punch, so the requester's dial would miss
 	}
+	s.stats.foreignWoken.Add(1)
+	s.stats.foreignFresh.Add(1) // over IPv6 only a fresh endpoint is handed out
 	flags, useCrypt, _ := NatCallbackCrypt(target.crypt, crypt)
 	if useCrypt {
 		flags |= natCallbackNoticeFlagHash
@@ -583,9 +586,16 @@ func (s *ServerRuntime) udpNatKeepalive(b *Buffer, remote *net.UDPAddr, obfuscat
 	}
 	endpoint := natCallbackRecent{ipv4: srcIPv4, port: uint16(remote.Port), at: now, owner: c, proven: proven}
 	s.natCallback.rememberKeepalive(id, endpoint)
-	s.sendForeignNotices(target, id, endpoint, s.natCallback.takeForeign(id, now), "keepalive", module)
+	s.sendForeignNotices(target, id, endpoint, s.natCallback.takeForeign(id, now), foreignViaKeepalive, module)
 	s.holePunch.keepaliveArrived(c)
 }
+
+// How a foreign requester got its target's endpoint: on the target's keepalive, or the
+// last one known after natForeignFallback.
+const (
+	foreignViaKeepalive = "keepalive"
+	foreignViaFallback  = "fallback"
+)
 
 // foreignFallback runs natForeignFallback after a target's first pending request.
 // Requesters still waiting get the 0xa7 with the target's last known UDP endpoint:
@@ -611,7 +621,7 @@ func (s *ServerRuntime) foreignFallback(targetID uint32, gen uint64, module stri
 		logging.Debugf("foreign callback fallback without a target port target=%d requesters=%d", targetID, len(pending))
 		return
 	}
-	s.sendForeignNotices(target, targetID, endpoint, pending, "fallback", module)
+	s.sendForeignNotices(target, targetID, endpoint, pending, foreignViaFallback, module)
 }
 
 // sendForeignNotices sends each pending requester UDP 0xa7 with the target's
@@ -641,6 +651,11 @@ func (s *ServerRuntime) sendForeignNotices(target natCallbackPeerView, targetID 
 	}
 	if len(outs) == 0 {
 		return
+	}
+	if via == foreignViaKeepalive {
+		s.stats.foreignFresh.Add(uint64(len(outs)))
+	} else {
+		s.stats.foreignOld.Add(uint64(len(outs)))
 	}
 	send := func() {
 		for _, o := range outs {

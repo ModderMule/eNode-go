@@ -20,6 +20,10 @@ type Views interface {
 	// Features says which optional tabs and buttons this server has.
 	Features() Features
 
+	// Stats is the counters since the start, StatsHistory the last minutes of them.
+	Stats() StatsView
+	StatsHistory(minutes int) []StatsPoint
+
 	Clients() []ClientRow
 	// DisconnectClient closes the session of a user hash (32 hex digits).
 	DisconnectClient(hash string) error
@@ -400,6 +404,9 @@ const (
 	defaultFilePage   = 100
 	maxFilePage       = 500
 	maxBanMinutes     = 60 * 24 * 365
+	// defaultStatsMinutes and maxStatsMinutes are the range of the statistics history.
+	defaultStatsMinutes = 60
+	maxStatsMinutes     = 24 * 60
 	// defaultBanReason is listed for a dashboard ban given without a reason.
 	defaultBanReason = "manual"
 )
@@ -416,6 +423,8 @@ func (s *Server) registerViews(mux *http.ServeMux) {
 	get := func(pattern string, h func(Views, http.ResponseWriter, *http.Request)) {
 		mux.HandleFunc(pattern, s.guard(true, s.withViews(h)))
 	}
+	get("GET /api/stats", func(v Views, w http.ResponseWriter, _ *http.Request) { writeJSON(w, v.Stats()) })
+	get("GET /api/stats/history", handleStatsHistory)
 	get("GET /api/clients", handleClients)
 	get("GET /api/clients/summary", handleClientSummary)
 	get("POST /api/clients/{hash}/disconnect", handleClientDisconnect)
@@ -455,6 +464,14 @@ func (s *Server) withViews(h func(Views, http.ResponseWriter, *http.Request)) ht
 		}
 		h(v, w, r)
 	}
+}
+
+func handleStatsHistory(v Views, w http.ResponseWriter, r *http.Request) {
+	minutes, _ := strconv.Atoi(r.URL.Query().Get("minutes"))
+	if minutes <= 0 {
+		minutes = defaultStatsMinutes
+	}
+	writeJSON(w, orEmpty(v.StatsHistory(min(minutes, maxStatsMinutes))))
 }
 
 func handleClients(v Views, w http.ResponseWriter, r *http.Request) {

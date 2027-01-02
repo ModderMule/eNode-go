@@ -176,6 +176,8 @@ func RunUDPServer(cfg UDPServerConfig, handler func([]byte, *net.UDPAddr, UDPRep
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
+			udpIO.inPackets.Add(1)
+			udpIO.inBytes.Add(uint64(n))
 			var dst net.IP
 			if oobn > 0 {
 				dst = arrivalAddress(oob[:oobn])
@@ -197,6 +199,7 @@ func RunUDPServer(cfg UDPServerConfig, handler func([]byte, *net.UDPAddr, UDPRep
 				// Never block here. Blocking stalls ReadFromUDP, which turns a
 				// flood into total UDP unavailability — worse than shedding load.
 				total := dropped.Add(1)
+				udpIO.dropped.Add(1)
 				if time.Since(lastReport) >= udpDropReportEvery {
 					lastReport = time.Now()
 					logging.Warnf("udp queue full, dropping datagrams: total=%d queue=%d workers=%d",
@@ -315,6 +318,15 @@ func (c *udpReplyConn) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
 // sends. An IPv4 send leaves from src when src is IPv4 (the arrival address), else
 // from the listener's SourceIPv4.
 func (c *udpReplyConn) writeFrom(b []byte, addr *net.UDPAddr, src net.IP) (int, error) {
+	n, err := c.writePinned(b, addr, src)
+	if err == nil {
+		udpIO.outPackets.Add(1)
+		udpIO.outBytes.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (c *udpReplyConn) writePinned(b []byte, addr *net.UDPAddr, src net.IP) (int, error) {
 	if addr != nil && addr.IP.To4() != nil {
 		return c.writeFromIPv4(b, addr, src)
 	}

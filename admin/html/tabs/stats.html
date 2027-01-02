@@ -1,0 +1,247 @@
+{{define "tab-stats"}}
+<div class="tab" id="tab-stats" hidden>
+<style>
+#tab-stats{--s1:#338ced;--s2:#e76624}
+@media (prefers-color-scheme:light){#tab-stats{--s1:#257de0;--s2:#f47230}}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+.chart svg{display:block;width:100%;height:120px;margin-top:6px;overflow:visible}
+.chart .line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.chart .grid0{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
+.chart .cross{stroke:var(--muted);stroke-width:1;vector-effect:non-scaling-stroke}
+.chart .axis{display:flex;justify-content:space-between;font-size:12px;color:var(--muted)}
+.chart .read{font-size:13px;min-height:1.5em;font-variant-numeric:tabular-nums}
+.chart .key{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+#tab-stats .meter{grid-template-columns:11em 1fr 8em}
+</style>
+<div class="grid">
+<div class="card"><div class="label">Online now</div><div class="value" id="stOnline">…</div><div class="desc" id="stPeak" style="margin:0"></div></div>
+<div class="card"><div class="label">Received</div><div class="value" id="stIn">…</div><div class="desc" id="stInSub" style="margin:0"></div></div>
+<div class="card"><div class="label">Sent</div><div class="value" id="stOut">…</div><div class="desc" id="stOutSub" style="margin:0"></div></div>
+<div class="card"><div class="label">Logins</div><div class="value" id="stLogins">…</div><div class="desc" id="stLoginsSub" style="margin:0"></div></div>
+<div class="card"><div class="label">Searches</div><div class="value" id="stSearch">…</div><div class="desc" id="stSearchSub" style="margin:0"></div></div>
+</div>
+<p class="desc tabmsg" id="msg-stats"></p>
+<div class="tools"><h2 style="margin:0">History</h2>
+<select id="stRange" aria-label="Time range"><option value="60">last hour</option><option value="360">last 6 hours</option><option value="1440">last 24 hours</option></select>
+<span class="desc" id="stHistNote" style="margin:0"></span></div>
+<div class="charts" id="stCharts"></div>
+<details style="margin-top:10px"><summary class="desc" style="margin:0;cursor:pointer">History as a table</summary>
+<div class="scroll"><table><thead><tr><th>Time</th><th>Clients</th><th>Received/min</th><th>Sent/min</th><th>Logins/min</th><th>Searches/min</th><th>Source requests/min</th><th>Hole punches/min</th></tr></thead><tbody id="stHistRows"></tbody></table></div></details>
+
+<h2>Traffic</h2>
+<div class="scroll"><table><thead><tr><th></th><th>Received</th><th>Sent</th><th>Packets in</th><th>Packets out</th><th>Average in</th><th>Average out</th></tr></thead><tbody id="stTraffic"></tbody></table></div>
+<h2>Sessions</h2>
+<table id="stSessions"></table>
+<h2>Searches and sources</h2>
+<div class="scroll"><table><thead><tr><th></th><th>Requests</th><th>Without result</th><th>Results sent</th><th>Per answered request</th></tr></thead><tbody id="stQueries"></tbody></table></div>
+<div class="mgrid" style="margin-top:14px">
+<div class="card"><div class="label">Search time on the server</div><div class="desc" id="stSearchTime" style="margin:0"></div><div id="stSearchHist" class="meters"></div></div>
+<div class="card"><div class="label">Connections closed</div><div id="stClosed" class="meters"></div></div>
+</div>
+<h2>Requests by type</h2>
+<div class="mgrid">
+<div class="card"><div class="label">TCP</div><div id="stTCPReq" class="meters"></div></div>
+<div class="card"><div class="label">UDP</div><div id="stUDPReq" class="meters"></div></div>
+</div>
+
+<h2>LowID callbacks</h2>
+<table id="stCallbacks"></table>
+<h2>LowID hole punch</h2>
+<p class="desc" style="margin:0 0 10px">What the server sees of it. Only the two clients know whether they connected.</p>
+<table id="stPunch"></table>
+<div class="mgrid" style="margin-top:14px">
+<div class="card"><div class="label">Wake to keepalive</div><div class="desc" id="stWakeSub" style="margin:0"></div><div id="stWake" class="meters"></div></div>
+<div class="card"><div class="label">Endpoint age at the first message</div><div class="desc" id="stAgeSub" style="margin:0"></div><div id="stAge" class="meters"></div></div>
+<div class="card"><div class="label">Gap between the two writes</div><div class="desc" id="stSkewSub" style="margin:0"></div><div id="stSkew" class="meters"></div></div>
+<div class="card"><div class="label">Queue delay per write</div><div class="desc" id="stQueuedSub" style="margin:0"></div><div id="stQueued" class="meters"></div></div>
+<div class="card"><div class="label">Refused</div><div id="stRefused" class="meters"></div></div>
+</div>
+<section id="stNat" hidden>
+<h2>PR_NAT rendezvous</h2>
+<table id="stNatTable"></table>
+<div class="mgrid" style="margin-top:14px">
+<div class="card"><div class="label">Packets received</div><div id="stNatIn" class="meters"></div></div>
+<div class="card"><div class="label">Packets sent</div><div id="stNatOut" class="meters"></div></div>
+<div class="card"><div class="label">Wake to pairing</div><div class="desc" id="stNatWakeSub" style="margin:0"></div><div id="stNatWake" class="meters"></div></div>
+</div>
+</section>
+<p class="desc" style="margin-top:20px">Counted since the server started and kept in memory only: a restart sets everything to zero. Traffic leaves out IP and TCP/UDP headers, the Meta API, ed3k and this dashboard.</p>
+</div>
+{{end}}
+
+{{define "js-stats"}}
+(function(){
+  var prev = null, histAt = 0, histSeq = 0;
+  var charts = [
+    {title: 'Clients online', series: [['Clients', 'clients', '--s1']], fmt: num},
+    {title: 'Traffic per minute', series: [
+      ['Received', function(p){ return p.tcpIn + p.udpIn; }, '--s1'],
+      ['Sent', function(p){ return p.tcpOut + p.udpOut; }, '--s2']], fmt: fmtBytes},
+    {title: 'Logins per minute', series: [['Logins', 'logins', '--s1']], fmt: num},
+    {title: 'Searches per minute', series: [['Searches', 'searches', '--s1']], fmt: num},
+    {title: 'Source requests per minute', series: [['Source requests', 'sourceAsks', '--s1']], fmt: num},
+    {title: 'Hole punches per minute', series: [['Hole punches', 'holePunches', '--s1']], fmt: num}
+  ];
+  function pct(part, all){ return all ? ' (' + (100 * part / all).toFixed(1) + '%)' : ''; }
+  function ms(n){ return n >= 1000 ? (n / 1000).toFixed(2) + ' s' : n.toFixed(n < 10 ? 2 : 0) + ' ms'; }
+  function read(p, key){ return typeof key === 'function' ? key(p) : p[key]; }
+  function svg(tag, attrs){
+    var e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.keys(attrs).forEach(function(k){ e.setAttribute(k, attrs[k]); });
+    return e;
+  }
+  function bars(id, rows, total){
+    meters(id, rows, total, 20);
+    if(!rows.length){ document.getElementById(id).replaceChildren(el('div', 'none yet', 'off')); }
+  }
+  function sum(rows){ return rows.reduce(function(n, r){ return n + r.count; }, 0); }
+  function hist(id, h){
+    bars(id, h.total ? h.buckets : [], h.total);
+    setText(id + 'Sub', h.total ? num(h.total) + ' measured · mean ' + ms(h.meanMs) + ' · longest ' + ms(h.maxMs) : '');
+  }
+  // chart draws one plot over 0..100 x 0..100 stretched to the card, with the newest
+  // point's values above it, replaced by the hovered point's.
+  function chart(spec, points){
+    var card = el('div', undefined, 'card chart');
+    card.appendChild(el('div', spec.title, 'label'));
+    var line = el('div', undefined, 'read');
+    card.appendChild(line);
+    var top = 1;
+    points.forEach(function(p){ spec.series.forEach(function(s){ top = Math.max(top, read(p, s[1])); }); });
+    var plot = svg('svg', {viewBox: '0 0 100 100', preserveAspectRatio: 'none', role: 'img', 'aria-label': spec.title});
+    [0, 50, 100].forEach(function(y){ plot.appendChild(svg('line', {x1: 0, x2: 100, y1: y, y2: y, 'class': 'grid0'})); });
+    function x(i){ return 100 * i / (points.length - 1); }
+    spec.series.forEach(function(s){
+      plot.appendChild(svg('polyline', {'class': 'line', style: 'stroke:var(' + s[2] + ')',
+        points: points.map(function(p, i){ return x(i).toFixed(2) + ',' + (100 - 100 * read(p, s[1]) / top).toFixed(2); }).join(' ')}));
+    });
+    var cross = svg('line', {y1: 0, y2: 100, 'class': 'cross', visibility: 'hidden'});
+    plot.appendChild(cross);
+    card.appendChild(plot);
+    var axis = el('div', undefined, 'axis');
+    axis.appendChild(el('span', clock(points[0])));
+    axis.appendChild(el('span', 'top ' + spec.fmt(top)));
+    axis.appendChild(el('span', clock(points[points.length - 1])));
+    card.appendChild(axis);
+    function show(i, hover){
+      var p = points[i];
+      line.replaceChildren();
+      spec.series.forEach(function(s){
+        if(spec.series.length > 1){ var k = el('span', undefined, 'key'); k.style.background = 'var(' + s[2] + ')'; line.appendChild(k); }
+        line.appendChild(el('span', (spec.series.length > 1 ? s[0] + ' ' : '') + spec.fmt(read(p, s[1])) + '  '));
+      });
+      line.appendChild(el('span', hover ? ' at ' + clock(p) : '', 'off'));
+      cross.setAttribute('visibility', hover ? 'visible' : 'hidden');
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i));
+    }
+    plot.onpointermove = function(e){
+      var box = plot.getBoundingClientRect();
+      var i = Math.round((e.clientX - box.left) / box.width * (points.length - 1));
+      show(Math.max(0, Math.min(points.length - 1, i)), true);
+    };
+    plot.onpointerleave = function(){ show(points.length - 1, false); };
+    show(points.length - 1, false);
+    return card;
+  }
+  function clock(p){ return new Date(p.time).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); }
+  async function loadHistory(){
+    var seq = ++histSeq;
+    var points = await api('/api/stats/history?minutes=' + document.getElementById('stRange').value);
+    if(seq !== histSeq){ return; }
+    histAt = Date.now();
+    var box = document.getElementById('stCharts');
+    setText('stHistNote', points.length < 2 ? 'one sample per minute; the first chart appears after two' : '');
+    box.replaceChildren();
+    if(points.length > 1){ charts.forEach(function(c){ box.appendChild(chart(c, points)); }); }
+    fillTable('stHistRows', points.slice().reverse(), function(p){
+      return [clock(p), num(p.clients), fmtBytes(p.tcpIn + p.udpIn), fmtBytes(p.tcpOut + p.udpOut),
+        num(p.logins), num(p.searches), num(p.sourceAsks), num(p.holePunches)];
+    }, 'no samples yet');
+  }
+  function render(d){
+    var s = d.sessions, now = Date.now(), up = Math.max(1, d.uptimeSeconds);
+    var bytesIn = d.tcp.bytesIn + d.udp.bytesIn, bytesOut = d.tcp.bytesOut + d.udp.bytesOut;
+    // The current rate is what came in between two polls of this page.
+    var rate = function(){ return ''; };
+    if(prev && now > prev.at && d.uptimeSeconds >= prev.up){
+      var secs = (now - prev.at) / 1000;
+      rate = function(cur, key){ return fmtBytes(Math.round((cur - prev[key]) / secs)) + '/s now · '; };
+    }
+    setText('stOnline', num(s.online));
+    setText('stPeak', s.peak ? 'most ' + num(s.peak) + ', ' + fmtAge(s.peakAt) + ' ago' : '');
+    setText('stIn', fmtBytes(bytesIn));
+    setText('stInSub', rate(bytesIn, 'bytesIn') + fmtBytes(Math.round(bytesIn / up)) + '/s average');
+    setText('stOut', fmtBytes(bytesOut));
+    setText('stOutSub', rate(bytesOut, 'bytesOut') + fmtBytes(Math.round(bytesOut / up)) + '/s average');
+    prev = {at: now, up: d.uptimeSeconds, bytesIn: bytesIn, bytesOut: bytesOut};
+    setText('stLogins', num(s.logins));
+    setText('stLoginsSub', num(s.loginsLowId) + ' LowID' + pct(s.loginsLowId, s.logins));
+    var asked = d.searches.tcp.asked + d.searches.udp.asked;
+    setText('stSearch', num(asked));
+    setText('stSearchSub', d.searches.time.total ? 'mean ' + ms(d.searches.time.meanMs) : '');
+
+    function traffic(name, t){
+      return [name, fmtBytes(t.bytesIn), fmtBytes(t.bytesOut), num(t.packetsIn), num(t.packetsOut),
+        fmtBytes(Math.round(t.bytesIn / up)) + '/s', fmtBytes(Math.round(t.bytesOut / up)) + '/s'];
+    }
+    fillTable('stTraffic', [traffic('TCP', d.tcp), traffic('UDP', d.udp)], function(r){ return r; });
+    kvTable('stSessions', [
+      ['Connections', num(s.connections) + ' accepted · ' + num(s.open) + ' open'],
+      ['Obfuscated logins', num(s.loginsObfuscated) + pct(s.loginsObfuscated, s.logins)],
+      ['Logins', num(s.logins) + ' · ' + num(s.logins - s.loginsLowId) + ' HighID · ' + num(s.loginsLowId) + ' LowID'],
+      ['Logged in over IPv6', num(s.loginsIPv6) + pct(s.loginsIPv6, s.logins)],
+      ['Average session', s.ended ? fmtUptime(s.meanSeconds) + ' over ' + num(s.ended) + ' ended' : '—'],
+      ['File records offered', num(d.files.offered) + ' · ' + num(d.files.indexed) + ' passed to the index'],
+      ['UDP datagrams dropped', num(d.udpDropped) + ' with the queue full']
+    ]);
+    function query(name, q){
+      var answered = q.asked - q.empty;
+      return [name, num(q.asked), num(q.empty) + pct(q.empty, q.asked), num(q.rows), answered ? (q.rows / answered).toFixed(1) : '—'];
+    }
+    fillTable('stQueries', [query('Searches, TCP', d.searches.tcp), query('Searches, UDP', d.searches.udp),
+      query('Sources, TCP', d.sources.tcp), query('Sources, UDP', d.sources.udp)], function(r){ return r; });
+    var t = d.searches.time;
+    bars('stSearchHist', t.total ? t.buckets : [], t.total);
+    setText('stSearchTime', t.total ? 'mean ' + ms(t.meanMs) + ' · longest ' + ms(t.maxMs) : '');
+    bars('stClosed', s.closed, sum(s.closed));
+    bars('stTCPReq', d.tcpRequests, sum(d.tcpRequests));
+    bars('stUDPReq', d.udpRequests, sum(d.udpRequests));
+
+    var c = d.callbacks;
+    kvTable('stCallbacks', [
+      ['Same server', num(c.forwarded) + ' forwarded · ' + num(c.refused) + ' refused'],
+      ['From other servers', num(c.foreignWoken) + ' targets woken · ' + num(c.foreignFresh) + ' answered with a fresh endpoint · '
+        + num(c.foreignOld) + ' with the last known one']
+    ]);
+    var h = d.holePunch;
+    kvTable('stPunch', [
+      ['Requests', num(h.requests) + ' · ' + num(h.repeats) + ' for a pair still running'],
+      ['Pairs coordinated', num(h.pairs) + ' · ' + num(h.pairsIPv6) + ' also with IPv6'],
+      ['Target woken first', num(h.woken) + ' · ' + num(h.wakeFresh) + ' answered' + pct(h.wakeFresh, h.woken) + ' · ' + num(h.wakeTimedOut) + ' timed out'],
+      ['Resends', num(h.resends) + ' · ' + num(h.moved) + ' with a changed endpoint' + pct(h.moved, h.resends)],
+      ['A side left before the last copy', num(h.lost)]
+    ]);
+    hist('stWake', h.wakeTime); hist('stSkew', h.skew); hist('stQueued', h.queued);
+    var ages = h.endpointAge.buckets.concat([{name: 'announced port only', count: h.announced}]);
+    var agesTotal = h.endpointAge.total + h.announced;
+    bars('stAge', agesTotal ? ages : [], agesTotal);
+    setText('stAgeSub', agesTotal ? 'both sides of each pair' : '');
+    var refused = sum(h.refused);
+    bars('stRefused', refused ? h.refused : [], refused);
+    document.getElementById('stNat').hidden = !d.nat;
+    if(d.nat){
+      kvTable('stNatTable', [['Targets woken', num(d.nat.woken) + ' · ' + num(d.nat.wakePaired) + ' requesters paired · ' + num(d.nat.wakeUnmet) + ' not']]);
+      bars('stNatIn', d.nat['in'], sum(d.nat['in']));
+      bars('stNatOut', d.nat.out, sum(d.nat.out));
+      hist('stNatWake', d.nat.wakeTime);
+    }
+  }
+  document.getElementById('stRange').onchange = function(){
+    loadHistory().catch(function(e){ tabMsg('stats', e.message, true); });
+  };
+  tabs.stats = {poll: true, load: async function(){
+    render(await api('/api/stats'));
+    if(Date.now() - histAt > 55000){ await loadHistory(); }
+  }};
+})();
+{{end}}

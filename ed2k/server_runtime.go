@@ -235,6 +235,8 @@ type ServerRuntime struct {
 	asks *askDetector
 	// blocks counts what the runtime itself refused, for the admin surface.
 	blocks blockCounters
+	// stats are the counters of the dashboard's Stats tab (stats.go).
+	stats runtimeStats
 	// liveMu guards live, every TCP session with a running read loop, logged in or
 	// not: what a handover has to park. sessionsByHash holds only logged-in ones.
 	liveMu sync.Mutex
@@ -525,6 +527,7 @@ func (s *ServerRuntime) registerSession(hash []byte, client *tcpClient) {
 		s.sessionsByHash = make(map[[16]byte]*tcpClient)
 	}
 	s.sessionsByHash[key] = client
+	s.stats.notePeak(len(s.sessionsByHash))
 	if id, ok := client.ed3kNodeID(); ok {
 		if s.sessionsByEd3k == nil {
 			s.sessionsByEd3k = make(map[[16]byte][]*tcpClient)
@@ -745,6 +748,7 @@ func (s *ServerRuntime) UDPHandler(enableCrypt bool) func([]byte, *net.UDPAddr, 
 		// opcode still identifies where its sender listens. A no-op unless
 		// udp.trackClientPorts is on.
 		s.NoteClientUDPPort(remote)
+		s.stats.udpOps[code].Add(1)
 		// Gated per opcode, not by one shared switch: each is advertised by its
 		// own flag, and the two below are deliberately ungated because they carry
 		// no such flag — refusing them would make the server invisible in server
@@ -1410,6 +1414,7 @@ func (c *tcpClient) handleED2K(opcode uint8, data *Buffer) {
 			return
 		}
 	}
+	c.server.stats.tcpOps[opcode].Add(1)
 	switch opcode {
 	case OpLoginRequest:
 		c.handleLoginRequest(data)
@@ -1771,6 +1776,7 @@ func (c *tcpClient) handShake() {
 	// Before the OP_SERVERIDENT below, which carries it.
 	c.issueSessionToken()
 	c.server.registerSession(info.Hash, c)
+	c.server.stats.loggedIn(info.LowID, c.connectedV6, c.encrypted())
 
 	c.sendServerMessage(c.server.tcp().MessageLogin)
 	c.sendServerMessage("server version " + LoginVersionStr)
@@ -2117,6 +2123,8 @@ func (c *tcpClient) handleOfferFiles(data *Buffer) {
 		c.spamSession = c.server.Spam.ObserveOffer(c.spamSession, info.Hash, c.peerIP, batch)
 	}
 	batch, skipped := c.withinSoftLimit(batch, info, softLimit)
+	c.server.stats.filesOffered.Add(uint64(len(records)))
+	c.server.stats.filesIndexed.Add(uint64(len(batch)))
 	if skipped > 0 && !c.softLimitWarned {
 		c.softLimitWarned = true
 		logging.Warnf("offer files soft limit remote=%s id=%d softLimit=%d skipped=%d of=%d: ignoring excess",
@@ -2159,6 +2167,7 @@ func (c *tcpClient) handleGetSources(data *Buffer, obfuscated bool) {
 	if !c.server.withheldHash(hash) {
 		sources = c.lookupGetSources(hash, fileSize)
 	}
+	c.server.stats.tcpSources.answered(len(sources))
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=%s sourcesFound=%d", c.remoteHost(), opNameGetSources(obfuscated), len(sources))
 	// A v6-capable session (connected over IPv6, or having sent CT_MOD_IP_V6) can
 	// parse the sentinel, so IPv6-only sources are published to it inline. Every
@@ -2184,6 +2193,7 @@ func (c *tcpClient) handleGetSourcesIPv6(data *Buffer) {
 	if !c.server.withheldHash(hash) {
 		sources = c.server.v6PublishableSources(c.lookupGetSources(hash, fileSize))
 	}
+	c.server.stats.tcpSources.answered(len(sources))
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_GETSOURCES_IPV6 sourcesFound=%d", c.remoteHost(), len(sources))
 	packet, err := BuildFoundSourcesIPv6Packet(hash, sources)
 	if err != nil {
@@ -2259,9 +2269,12 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 	}
 	// After the content filter, which judges every term the client sent.
 	expr = storage.NarrowHashSearch(expr)
+	started := time.Now()
 	if seeds, ok := storage.FindRelated(expr); ok {
 		// Not merged with meta or mirrored rows: those have no users to relate.
 		files := c.server.relatedSearch(expr, seeds)
+		c.server.stats.tcpSearch.answered(len(files))
+		c.server.stats.searchTime.observe(time.Since(started))
 		c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_SEARCHREQUEST related resultCount=%d", c.remoteHost(), len(files))
 		c.sendSearchPage(files)
 		return
@@ -2269,6 +2282,8 @@ func (c *tcpClient) handleSearchRequest(data *Buffer) {
 	metaCh, cancelMeta := c.server.startMetaSearch(expr, c.metaCapable, false)
 	local := c.server.withholdFiles(c.server.readCache.findBySearch(c.server.Storage, expr))
 	files := c.server.withholdFiles(mergeMetaResultsCapped(local, metaCh, cancelMeta, storage.MaxSearchResults))
+	c.server.stats.tcpSearch.answered(len(files))
+	c.server.stats.searchTime.observe(time.Since(started))
 	c.debugPayloadf("tcp payload parsed remote=%s opcode=OP_SEARCHREQUEST resultCount=%d", c.remoteHost(), len(files))
 	// A zero-result reply must still be sent. OP_SEARCHRESULT is the only packet
 	// that reaches eMule's LocalEd2kSearchEnd, which is what cancels the 50 s
@@ -2377,7 +2392,9 @@ func (c *tcpClient) handleCallbackRequest(data *Buffer) {
 	err = target.sendCallbackRequested(self.IPv4, self.Port, self.CryptOptions, self.Hash)
 	if err != nil {
 		c.sendCallbackRefused(lowID, IPv6CallbackRefusedTargetUnreachable)
+		return
 	}
+	c.server.stats.callbacksSent.Add(1)
 }
 
 func (c *tcpClient) sendFoundSources(hash []byte, sources []storage.Source, obfuscated bool, format SourceFormat) {
@@ -2508,6 +2525,7 @@ func (c *tcpClient) buildIDChange(id uint32) *Buffer {
 
 // sendCallbackFailed sends the empty OP_CALLBACK_FAIL, which names no target.
 func (c *tcpClient) sendCallbackFailed() {
+	c.server.stats.callbacksRefused.Add(1)
 	packet, err := BuildCallbackFailedPacket()
 	if err != nil {
 		return
@@ -2521,6 +2539,7 @@ func (c *tcpClient) sendCallbackFailed() {
 // right one at once. Old clients ignore the payload; MLDonkey reads the ID. Unlike
 // refuseIPv6Callback it does not count as an IPv6 callback refusal.
 func (c *tcpClient) sendCallbackRefused(targetID uint32, reason uint8) {
+	c.server.stats.callbacksRefused.Add(1)
 	packet, err := BuildIPv6CallbackFailPacket(targetID, reason)
 	if err != nil {
 		return
@@ -2676,7 +2695,9 @@ func (c *tcpClient) writeRawLockedTimeout(data []byte, timeout time.Duration) er
 	// too: without a deadline a peer that stops reading blocks its own session forever
 	// and every peer that sends it OP_CALLBACKREQUESTED along with it.
 	_ = c.conn.SetWriteDeadline(time.Now().Add(timeout))
-	_, err := c.conn.Write(data)
+	n, err := c.conn.Write(data)
+	c.server.stats.tcpOutBytes.Add(uint64(n))
+	c.server.stats.tcpOutPackets.Add(1)
 	if err != nil {
 		// A partial write leaves the peer mid-packet, and on an obfuscated session the
 		// RC4 keystream has already advanced past bytes it never received. Neither can
@@ -3369,6 +3390,7 @@ func (s *ServerRuntime) udpGlobGetSources(b *Buffer, remote *net.UDPAddr, conn U
 		var hk [16]byte
 		copy(hk[:], hash)
 		sources := byHash[hk]
+		s.stats.udpSources.answered(len(sources))
 		if len(sources) == 0 {
 			continue
 		}
@@ -3389,6 +3411,7 @@ func (s *ServerRuntime) udpGlobGetSources2(b *Buffer, remote *net.UDPAddr, conn 
 	byKey := s.readCache.getSourcesBatch(s.Storage, keys)
 	for _, k := range keys {
 		sources := byKey[k]
+		s.stats.udpSources.answered(len(sources))
 		if len(sources) == 0 {
 			continue
 		}
@@ -3411,6 +3434,7 @@ func (s *ServerRuntime) udpGlobGetSourcesIPv6(b *Buffer, remote *net.UDPAddr, co
 	byKey := s.readCache.getSourcesBatch(s.Storage, keys)
 	for _, k := range keys {
 		sources := s.v6PublishableSources(byKey[k])
+		s.stats.udpSources.answered(len(sources))
 		if len(sources) == 0 {
 			continue
 		}
@@ -3599,10 +3623,13 @@ func (s *ServerRuntime) udpGlobSearchReq(b *Buffer, remote *net.UDPAddr, conn UD
 	if isRelatedSearch(expr) {
 		return
 	}
+	started := time.Now()
 	metaCh, cancelMeta := s.startMetaSearch(expr, false, true)
 	// Withheld before the cap, or refused rows would use up result slots.
 	local := s.withholdFiles(s.readCache.findBySearch(s.Storage, expr))
 	files := capUDPSearchResults(s.withholdFiles(mergeMetaResultsCapped(local, metaCh, cancelMeta, maxUDPSearchResults)))
+	s.stats.udpSearch.answered(len(files))
+	s.stats.searchTime.observe(time.Since(started))
 	if len(files) == 0 {
 		return
 	}
@@ -3646,11 +3673,14 @@ func (s *ServerRuntime) udpGlobSearchReq3(b *Buffer, remote *net.UDPAddr, conn U
 		metaCh     <-chan []storage.File
 		cancelMeta context.CancelFunc
 	)
+	started := time.Now()
 	if flags&SrvCapUDPNoMeta == 0 {
 		metaCh, cancelMeta = s.startMetaSearch(expr, metaCapable, true)
 	}
 	local := s.withholdFiles(s.readCache.findBySearch(s.Storage, expr))
 	files := capUDPSearchResults(s.withholdFiles(mergeMetaResultsCapped(local, metaCh, cancelMeta, maxUDPSearchResults)))
+	s.stats.udpSearch.answered(len(files))
+	s.stats.searchTime.observe(time.Since(started))
 	if len(files) == 0 {
 		return
 	}
@@ -4193,6 +4223,7 @@ func (c *tcpClient) releaseSession() {
 		}
 		c.storeMu.Unlock()
 		_ = c.conn.Close()
+		c.server.stats.ended(c.getCloseReason(), wasLogged, time.Since(c.connectedAt))
 		logging.Infof("tcp session closed remote=%s id=%d lowID=%t storeID=%d reason=%s",
 			c.remoteHost(), info.ID, info.LowID, info.StoreID, c.getCloseReason())
 	})
@@ -4411,6 +4442,7 @@ func (c *tcpClient) readAndHandle() error {
 	if n == 0 {
 		return errReadZero
 	}
+	c.server.stats.tcpInBytes.Add(uint64(n))
 	c.handleBytes((*bp)[:n])
 	return nil
 }
@@ -4488,6 +4520,7 @@ func (s *ServerRuntime) admitTCP(conn net.Conn, enableCrypt bool) (*tcpClient, s
 		}
 		slot = key
 	}
+	s.stats.connections.Add(1)
 	client := newTCPClient(s, conn, enableCrypt)
 	s.trackSession(client)
 	return client, slot
@@ -4501,6 +4534,16 @@ func (s *ServerRuntime) endTCP(client *tcpClient, slot string) {
 	if slot != "" {
 		s.releaseConnSlot(slot)
 	}
+}
+
+// encrypted reports whether the client obfuscates this session. The plain port takes
+// obfuscated connections too, so the listener does not tell.
+func (c *tcpClient) encrypted() bool {
+	if c.crypt == nil {
+		return false
+	}
+	_, encrypting := c.crypt.SendCipher()
+	return encrypting
 }
 
 // module is the session's log module: "tcp-obfs" for the obfuscated listener, where

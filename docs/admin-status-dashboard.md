@@ -3,7 +3,8 @@
 A small, self-contained HTTP admin page for a running eNode server. Its first tab,
 **Status**, shows the live server state at a glance — online clients, indexed files,
 LowID registrations, advertised peer servers, uptime — alongside the server's identity,
-listening ports and enabled features. The other tabs list the connected clients, the
+listening ports and enabled features. The other tabs show the statistics since the
+start and list the connected clients, the
 shared files, the peer servers, the filters, bans, automated queriers, refusals, data
 files and recent warnings, the Go runtime, Meta API accounts and the effective
 configuration. See [Tabs](#tabs).
@@ -199,6 +200,7 @@ Meta API accounts.
 | Tab | Shows | Endpoints |
 |---|---|---|
 | Status | the page described above | `GET /stats.json` |
+| Stats | traffic, logins, searches, requests by type, LowID callbacks and hole punches since the start, with a history of up to 24 hours; see [server-stats.md](server-stats.md) | `GET /api/stats`, `GET /api/stats/history?minutes=` |
 | Clients | software and country distribution; the connected clients with address, country, software, nick, published files, High/Low ID, IPv6 and connected time. Filtered, sorted and paged by the server. | `GET /api/clients?q=&country=&software=&id=high\|low&sort=&dir=&offset=&limit=`, `GET /api/clients/summary` |
 | Files | the shared file index: browse, or search file names; click a file for its sources and the client software and version of each; the link icon in front of a row copies its `ed2k://|file|…|/` link | `GET /api/files?q=&cursor=&limit=`, `GET /api/files/{hash}/sources` |
 | Peers | the gossip peer table (name, address, users, files, state, last seen, who told us) and the static server list | `GET /api/peers` |
